@@ -701,6 +701,20 @@ pub const WindowRegistry = struct {
     }
 };
 
+/// `SizeConstraintsDto` → the min/max sizes handed to `core.Host`; `null` clears that side.
+/// A half-specified side keeps the other axis unconstrained (`0` for min, `16384` for max).
+pub fn constraintBounds(dto: SizeConstraintsDto) struct { min: ?core.LogicalSize, max: ?core.LogicalSize } {
+    const min: ?core.LogicalSize = if (dto.min_width != null or dto.min_height != null)
+        .wh(dto.min_width orelse 0, dto.min_height orelse 0)
+    else
+        null;
+    const max: ?core.LogicalSize = if (dto.max_width != null or dto.max_height != null)
+        .wh(dto.max_width orelse 16384, dto.max_height orelse 16384)
+    else
+        null;
+    return .{ .min = min, .max = max };
+}
+
 fn resolveTarget(
     ctx: *rpc.Ctx,
     reg: *WindowRegistry,
@@ -871,8 +885,9 @@ pub const Commands = struct {
     }
 
     /// `plugin:window|available_monitors` — all displays in physical pixels.
-    pub fn available_monitors(ctx: *rpc.Ctx, reg: *WindowRegistry) Allocator.Error![]const monitor.Monitor {
-        return (monitorsOf(reg) catch return error.OutOfMemory).all(ctx.scratch);
+    /// Without a `MonitorRegistry` this answers `MonitorsUnavailable`, not a misleading `OutOfMemory`.
+    pub fn available_monitors(ctx: *rpc.Ctx, reg: *WindowRegistry) WindowPluginError![]const monitor.Monitor {
+        return (try monitorsOf(reg)).all(ctx.scratch);
     }
 
     /// `plugin:window|primary_monitor` — the first display.
@@ -1127,11 +1142,8 @@ pub const Commands = struct {
     pub fn get_all_windows(ctx: *rpc.Ctx, reg: *WindowRegistry) Allocator.Error![]const []const u8 {
         reg.mu.lockUncancelable(reg.io);
         defer reg.mu.unlock(reg.io);
-        if (reg.entries.items.len == 0) {
-            const single = try ctx.scratch.alloc([]const u8, 1);
-            single[0] = "main";
-            return single;
-        }
+        // Zero open windows answer `[]`: fabricating a `"main"` label would point JS at a window
+        // that does not exist.
         const out = try ctx.scratch.alloc([]const u8, reg.entries.items.len);
         for (reg.entries.items, 0..) |e, i| {
             out[i] = try ctx.scratch.dupe(u8, e.label);
@@ -1371,12 +1383,11 @@ pub const Commands = struct {
         args: struct { label: ?[]const u8 = null, value: SizeConstraintsDto },
     ) WindowPluginError!void {
         const t = try resolveTarget(ctx, reg, args.label);
-        if (args.value.min_width != null or args.value.min_height != null) {
-            try t.host.setWindowMinSize(t.win_id, .wh(args.value.min_width orelse 0, args.value.min_height orelse 0));
-        }
-        if (args.value.max_width != null or args.value.max_height != null) {
-            try t.host.setWindowMaxSize(t.win_id, .wh(args.value.max_width orelse 16384, args.value.max_height orelse 16384));
-        }
+        const bounds = constraintBounds(args.value);
+        // Both sides are always pushed: a side whose fields are all `null` clears that constraint
+        // on the host instead of silently keeping the previous one.
+        try t.host.setWindowMinSize(t.win_id, bounds.min);
+        try t.host.setWindowMaxSize(t.win_id, bounds.max);
     }
 
     /// `plugin:window|set_position` — moves the window (logical or physical).
@@ -1595,6 +1606,76 @@ test "plugin:window handles Tauri Size external tagging, HiDPI scaling, drag & d
     var r3 = h.dispatch(arena.allocator(), &ctx, "plugin:window|internal_toggle_maximize", "{}");
     defer r3.deinit();
     try testing.expect(reg.entries.items[0].maximized);
+}
+
+test "M6-14: get_all_windows answers [] with zero windows instead of a fabricated main" {
+    var reg = WindowRegistry.init(testing.allocator, testing.io);
+    defer reg.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var ctx = rpc.Ctx.init(testing.io, arena.allocator());
+    const labels = try Commands.get_all_windows(&ctx, &reg);
+    try testing.expectEqual(@as(usize, 0), labels.len);
+}
+
+test "M6-14: available_monitors without a MonitorRegistry is MonitorsUnavailable, not OOM" {
+    var reg = WindowRegistry.init(testing.allocator, testing.io);
+    defer reg.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var ctx = rpc.Ctx.init(testing.io, arena.allocator());
+    try testing.expectError(error.MonitorsUnavailable, Commands.available_monitors(&ctx, &reg));
+}
+
+test "M6-14: set_size_constraints clears sides passed as null" {
+    const Rec = struct {
+        min: ?core.LogicalSize = .wh(1, 1),
+        max: ?core.LogicalSize = .wh(2, 2),
+        min_calls: usize = 0,
+        max_calls: usize = 0,
+        fn setMin(ud: ?*anyopaque, _: core.WindowId, size: ?core.LogicalSize) core.HostError!void {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.min = size;
+            self.min_calls += 1;
+        }
+        fn setMax(ud: ?*anyopaque, _: core.WindowId, size: ?core.LogicalSize) core.HostError!void {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.max = size;
+            self.max_calls += 1;
+        }
+        const vtable: core.Host.VTable = .{ .setWindowMinSize = setMin, .setWindowMaxSize = setMax };
+    };
+    var rec: Rec = .{};
+    const host: core.Host = .{ .userdata = &rec, .vtable = &Rec.vtable };
+
+    var reg = WindowRegistry.init(testing.allocator, testing.io);
+    defer reg.deinit();
+    var minter = core.RecordingHost.init(testing.allocator);
+    defer minter.deinit();
+    const win_id = try minter.host().createWindow(.{ .label = "main" });
+    try reg.registerWindow(win_id, .{ .label = "main" });
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var call_ctx: core.CallContext = .{ .host = host, .window_id = win_id };
+    var ctx = rpc.Ctx.init(testing.io, arena.allocator()).withEnv(&call_ctx);
+
+    try Commands.set_size_constraints(&ctx, &reg, .{ .value = .{ .min_width = 300, .max_height = 900 } });
+    try testing.expectEqual(@as(f64, 300), rec.min.?.width.v);
+    try testing.expectEqual(@as(f64, 0), rec.min.?.height.v);
+    try testing.expectEqual(@as(f64, 16384), rec.max.?.width.v);
+    try testing.expectEqual(@as(f64, 900), rec.max.?.height.v);
+
+    // Explicit nulls clear both sides on the host.
+    try Commands.set_size_constraints(&ctx, &reg, .{ .value = .{} });
+    try testing.expect(rec.min == null);
+    try testing.expect(rec.max == null);
+    try testing.expectEqual(@as(usize, 2), rec.min_calls);
+    try testing.expectEqual(@as(usize, 2), rec.max_calls);
+
+    const bounds = constraintBounds(.{ .max_width = 500 });
+    try testing.expect(bounds.min == null);
+    try testing.expectEqual(@as(f64, 500), bounds.max.?.width.v);
 }
 
 test "M5-22 ②: all 19 applyExtras setters push a complete snapshot through core.Host" {
