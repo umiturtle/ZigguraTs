@@ -2,6 +2,16 @@
 
 <!-- One sentence each. Link the task sheet under docs/tasks/ if there is one. -->
 
+Closes #<issue>
+
+## Author / Reviewer
+
+<!-- Issue-Driven Development: the author and the independent reviewer must be different agents/people.
+     The author never merges their own PR. -->
+
+- Author:
+- Reviewer:
+
 ## Branch model
 
 The branch names are validated by `bash scripts/gitflow.sh --check <name>` and CI runs its
@@ -23,6 +33,7 @@ source branch:
 
 - [ ] `./zigw quick-test`
 - [ ] `python3 scripts/check-docs.py`
+- [ ] `python3 scripts/check-os-boundary.py`
 - [ ] `./zigw fmt --check src/ build.zig build.zig.zon`
 - [ ] `bash scripts/gitflow.sh --self-test`
 - [ ] 3 OS CI green

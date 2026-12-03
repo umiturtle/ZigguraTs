@@ -1,0 +1,54 @@
+name: Task
+description: A milestone task (one Issue → one `docs/tasks/<ID>-<slug>.md` shard → one `feature/<slug>` PR).
+title: "[M?-??] "
+labels: ["task"]
+body:
+  - type: input
+    id: task_id
+    attributes:
+      label: Task ID
+      description: Milestone task id, e.g. `M6-10`.
+      placeholder: M6-10
+    validations:
+      required: true
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal / Why
+      description: One or two sentences on what changes and why.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope
+      description: Directories and files the change may touch.
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: Definition of Done
+      description: Checklist that must be green before review.
+      value: |
+        - [ ] `./zigw quick-test`
+        - [ ] `python3 scripts/check-docs.py`
+        - [ ] `python3 scripts/check-os-boundary.py`
+        - [ ] `bash scripts/gitflow.sh --self-test`
+        - [ ] `./zigw fmt --check src/ tests/ examples/ build.zig build.zig.zon`
+    validations:
+      required: true
+  - type: input
+    id: branch
+    attributes:
+      label: Branch
+      description: Must pass `bash scripts/gitflow.sh --check <name>` (usually `feature/<slug>` off `develop`).
+      placeholder: feature/<slug>
+  - type: textarea
+    id: roles
+    attributes:
+      label: Author / Reviewer
+      description: The author agent and the independent reviewer must be different.
+      value: |
+        - Author:
+        - Reviewer:

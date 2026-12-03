@@ -1,0 +1,6 @@
+# Issue-Driven Development: every change starts from an Issue opened with one of the forms below.
+blank_issues_enabled: false
+contact_links:
+  - name: Agent rules (AGENTS.md)
+    url: https://github.com/umiturtle/ZigguraTs/blob/develop/AGENTS.md
+    about: Read the repository rules and gitflow model before opening a task.

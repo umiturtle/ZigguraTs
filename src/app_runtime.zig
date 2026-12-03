@@ -1,7 +1,7 @@
 //! High-Level Desktop & Headless Integration Runtime (`src/app_runtime.zig`).
 //!
 //! Wires together:
-//! - `zts_webview.Engine` (`LinuxGtkBackend`, `HeadlessMock`, future macOS/Windows backends)
+//! - `zts_webview.Engine` (`LinuxGtkBackend`, `MacOsBackend`, `WindowsWebView2Backend`, `HeadlessMock`)
 //! - `WebviewHost` (`zts_core.Host` VTable implementation)
 //! - `zts_tauri.ProtocolRouter` (`tauri://`, `ipc://`, `asset://`, and `postMessage` fallback)
 //! - `zts_tauri.js_bootstrap` (`AT_DOCUMENT_START` injection of `window.__TAURI_INTERNALS__`)

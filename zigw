@@ -144,6 +144,8 @@ if [[ "${1:-}" == "quick-test" ]]; then
   # Packager (`M5-03`): `.deb` writer, AppDir/`.app` plans, `.ico`/PE resource injection. Pure Zig,
   # so the whole bundler is in the fast loop instead of only being exercised by `zts package`.
   "$ZIG_BIN" test -Mroot=src/bundler/mod.zig "$@"
+  # Build-time asset pipeline (`M5-01`): pure Zig, covered here as its own header states.
+  "$ZIG_BIN" test -Mroot=src/build_tools/assets.zig "$@"
   exec "$ZIG_BIN" test --dep zts_foundation --dep zts_web --dep zts_core --dep zts_rpc --dep zts_bridge --dep zts_webview --dep zts_tauri --dep zts_wasm --dep zts_ssg -Mroot=src/root.zig "${FULL_DEPS[@]}" "$@"
 fi
 
