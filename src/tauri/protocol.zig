@@ -29,6 +29,7 @@ const core = @import("zts_core");
 const rpc = @import("zts_rpc");
 const js_bootstrap = @import("js_bootstrap.zig");
 const isolation = @import("isolation.zig");
+const acl = @import("acl.zig");
 const asset_scope = @import("asset_scope.zig");
 
 /// A request/response header. Values are borrowed slices, never NUL terminated.
@@ -132,6 +133,8 @@ pub const ProtocolConfig = struct {
     assets: ?*const web.Assets = null,
     /// Whether to inject the IPC bootstrap into served HTML.
     inject_bootstrap_into_html: bool = false,
+    /// Whether the inline bootstrap freezes built-in JavaScript prototypes.
+    freeze_prototype: bool = false,
     /// Label assumed when a request arrives without a window.
     default_window_label: []const u8 = "main",
     /// CSP applied to HTML responses.
@@ -147,6 +150,12 @@ pub const ProtocolConfig = struct {
     isolation_key: ?isolation.Key = null,
     /// Asset path prefix that backs `isolation://localhost/` (the encrypted iframe).
     isolation_asset_prefix: []const u8 = "/isolation/",
+    /// Optional fail-closed Tauri capability policy for incoming IPC commands.
+    acl_policy: ?*const acl.Policy = null,
+    /// Resolves a native window id to the registered Tauri window label.
+    acl_window_label: ?*const fn (?*anyopaque, Allocator, core.WindowId) Allocator.Error!?[]const u8 = null,
+    /// Context passed to `acl_window_label`.
+    acl_window_label_ctx: ?*anyopaque = null,
     /// P1 #12 — mutable grants added at runtime (e.g. after a file dialog). Checked in addition
     /// to the immutable `asset_allow_globs`.
     asset_scope: ?*asset_scope.AssetScope = null,
@@ -349,6 +358,35 @@ pub const ProtocolRouter = struct {
         var rpc_ctx = rpc.Ctx.init(self.io, scratch).withEnv(&call_ctx);
         if (req.header("Origin")) |orig| rpc_ctx.origin = orig;
 
+        if (self.config.acl_policy) |policy| {
+            const resolver = self.config.acl_window_label orelse return .{
+                .status_code = 403,
+                .content_type = "application/json",
+                .tauri_response = "error",
+                .body = core.OwnedBytes.static("{\"code\":\"ForbiddenAclWindow\"}"),
+            };
+            const label_opt = resolver(self.config.acl_window_label_ctx, scratch, req.window_id) catch {
+                return .{
+                    .status_code = 403,
+                    .content_type = "application/json",
+                    .tauri_response = "error",
+                    .body = core.OwnedBytes.static("{\"code\":\"ForbiddenAclWindow\"}"),
+                };
+            };
+            const label = label_opt orelse return .{
+                .status_code = 403,
+                .content_type = "application/json",
+                .tauri_response = "error",
+                .body = core.OwnedBytes.static("{\"code\":\"ForbiddenAclWindow\"}"),
+            };
+            if (!policy.authorizeCall(&rpc_ctx, cmd_name, label)) return .{
+                .status_code = 403,
+                .content_type = "application/json",
+                .tauri_response = "error",
+                .body = core.OwnedBytes.static("{\"code\":\"Forbidden\"}"),
+            };
+        }
+
         // P0-3: in isolation mode the custom-protocol body is an AES-GCM envelope. Open it with
         // the Pure-Zig key before the command table ever sees the plaintext. A missing / tampered
         // envelope is a hard 403 — there is no silent fallback to plaintext.
@@ -391,6 +429,10 @@ pub const ProtocolRouter = struct {
     }
 
     fn handleTauriAsset(self: *const ProtocolRouter, req: IncomingSchemeRequest, raw_path: []const u8) RoutedResponse {
+        return self.handleTauriAssetWithInjection(req, raw_path, null);
+    }
+
+    fn handleTauriAssetWithInjection(self: *const ProtocolRouter, req: IncomingSchemeRequest, raw_path: []const u8, explicit_injection: ?[]const u8) RoutedResponse {
         const catalog = self.config.assets orelse {
             return .{
                 .status_code = 404,
@@ -407,11 +449,12 @@ pub const ProtocolRouter = struct {
             const hex = isolation.keyHex(key);
             break :blk scratch.dupe(u8, &hex) catch "";
         } else "";
-        const head_inject: ?[]const u8 = if (self.config.inject_bootstrap_into_html)
+        const head_inject: ?[]const u8 = explicit_injection orelse if (self.config.inject_bootstrap_into_html)
             js_bootstrap.renderInlineHtmlTagAlloc(scratch, .{
                 .label = self.config.default_window_label,
                 .invoke_key = self.config.invoke_key,
                 .isolation_key_hex = isolation_hex,
+                .freeze_prototype = self.config.freeze_prototype,
             }) catch null
         else
             null;
@@ -447,6 +490,16 @@ pub const ProtocolRouter = struct {
         return resp;
     }
 
+    fn renderIsolationInlineScript(scratch: Allocator, key: isolation.Key) ?[]u8 {
+        const hex = isolation.keyHex(key);
+        var aw: std.Io.Writer.Allocating = .init(scratch);
+        defer aw.deinit();
+        aw.writer.writeAll("<script>const __TAURI_ISOLATION_KEY__=") catch return null;
+        html_escape.writeJsonString(&aw.writer, &hex, true) catch return null;
+        aw.writer.writeAll(";const __tauriIsolationBytes=Uint8Array.from(__TAURI_ISOLATION_KEY__.match(/../g),h=>parseInt(h,16));const __tauriIsolationB64=b=>{let s='';for(let i=0;i<b.length;i+=8192)s+=String.fromCharCode(...b.subarray(i,i+8192));return btoa(s)};window.addEventListener('message',async e=>{if(e.source!==parent||!e.ports||!e.ports[0])return;const port=e.ports[0];try{const key=await crypto.subtle.importKey('raw',__tauriIsolationBytes,{name:'AES-GCM'},false,['encrypt']);const nonce=crypto.getRandomValues(new Uint8Array(12));const value=e.data.data;const bytes=typeof value==='string'?new TextEncoder().encode(value):value instanceof ArrayBuffer?new Uint8Array(value):new Uint8Array(value.buffer,value.byteOffset,value.byteLength);const ct=new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv:nonce,tagLength:128,additionalData:new TextEncoder().encode('ziggurats-isolation-v1')},key,bytes));port.postMessage({payload:JSON.stringify({nonce:__tauriIsolationB64(nonce),ct:__tauriIsolationB64(ct)})})}catch(_){port.postMessage({error:'IsolationEncryptionFailed'})}});</script>") catch return null;
+        return aw.toOwnedSlice() catch null;
+    }
+
     /// Serves the encrypted iframe. `isolation://localhost/index.html` resolves to
     /// `/isolation/index.html` inside the embedded `Assets` catalog, so the same deterministic
     /// bundle carries both the app and its isolation frame on all three OSes.
@@ -474,7 +527,13 @@ pub const ProtocolRouter = struct {
             .content_type = "text/plain",
             .body = core.OwnedBytes.static("Isolation Asset Error"),
         };
-        return self.handleTauriAsset(req, mapped);
+        const key = self.config.isolation_key.?;
+        const injection = renderIsolationInlineScript(scratch, key) orelse return .{
+            .status_code = 500,
+            .content_type = "text/plain",
+            .body = core.OwnedBytes.static("Isolation Script Error"),
+        };
+        return self.handleTauriAssetWithInjection(req, mapped, injection);
     }
 
     fn handleFilesystemAsset(self: *const ProtocolRouter, req: IncomingSchemeRequest, raw_path: []const u8) RoutedResponse {
@@ -667,6 +726,46 @@ fn extractFieldRawJson(doc: []const u8, field_name: []const u8) ?[]const u8 {
     }
 }
 
+test "ProtocolRouter freezes prototypes in the inline HTML bootstrap when enabled" {
+    var rec = core.RecordingHost.init(testing.allocator);
+    defer rec.deinit();
+    const win = try rec.host().createWindow(.{ .label = "main" });
+
+    const S = rpc.Schema(.{});
+    var bound = S.bind(.{});
+    const assets: web.Assets = .{
+        .entries = &.{.{
+            .path = "/index.html",
+            .bytes = "<html><head><script>appStart()</script></head><body></body></html>",
+        }},
+    };
+
+    for ([_]bool{ false, true }) |freeze_prototype| {
+        const router = ProtocolRouter.init(testing.allocator, testing.io, .{
+            .invoke_key = "k",
+            .assets = &assets,
+            .inject_bootstrap_into_html = true,
+            .freeze_prototype = freeze_prototype,
+        }, bound.handler());
+
+        var response = router.handleRequest(rec.host(), .{
+            .window_id = win,
+            .method = "GET",
+            .uri = "tauri://localhost/index.html",
+        });
+        defer response.body.deinit();
+        try testing.expectEqual(@as(u16, 200), response.status_code);
+        const html = response.body.slice();
+        try testing.expect(std.mem.indexOf(u8, html, "__TAURI_INTERNALS__") != null);
+        const freeze_at = std.mem.indexOf(u8, html, "Object.freeze(Object.prototype)");
+        try testing.expectEqual(freeze_prototype, freeze_at != null);
+        if (freeze_at) |at| {
+            const app_at = std.mem.indexOf(u8, html, "<script>appStart()</script>").?;
+            try testing.expect(at < app_at);
+        }
+    }
+}
+
 test "ProtocolRouter enforces Invoke-Key & Origin, percent-decodes plugin commands, and blocks asset traversal" {
     var rec = core.RecordingHost.init(testing.allocator);
     defer rec.deinit();
@@ -851,6 +950,67 @@ test "P0-3: isolation mode decrypts envelopes, rejects plaintext, and serves the
 
     // 5. Windows-style sub-origin URL for the same scheme.
     try testing.expectEqual(SchemeKind.isolation, classifyUri("http://isolation.localhost/index.html").kind);
+}
+
+test "ACL policy gates IPC commands by window label and fails closed without a resolver" {
+    var rec = core.RecordingHost.init(testing.allocator);
+    defer rec.deinit();
+    const win = try rec.host().createWindow(.{ .label = "main" });
+
+    const AppCmds = struct {
+        pub fn greet(args: struct { who: []const u8 }) []const u8 {
+            return args.who;
+        }
+    };
+    const S = rpc.Schema(.{ .root = AppCmds });
+    var bound = S.bind(.{});
+
+    var policy = try acl.Policy.init(testing.allocator, .{
+        .files = &.{.{ .file_name = "acl.json", .json = "{\"identifier\":\"main\",\"windows\":[\"main\"],\"permissions\":[\"allow-greet\"]}" }},
+    });
+    defer policy.deinit();
+
+    const Resolver = struct {
+        fn resolve(ud: ?*anyopaque, allocator: Allocator, _: core.WindowId) Allocator.Error!?[]const u8 {
+            const label: *const []const u8 = @ptrCast(@alignCast(ud.?));
+            return try allocator.dupe(u8, label.*);
+        }
+    };
+    var label: []const u8 = "main";
+    const headers = [_]HeaderPair{.{ .name = "Tauri-Invoke-Key", .value = "k" }};
+    const req: IncomingSchemeRequest = .{
+        .window_id = win,
+        .method = "POST",
+        .uri = "ipc://localhost/greet",
+        .headers = &headers,
+        .body = "{\"who\":\"acl\"}",
+    };
+
+    const router = ProtocolRouter.init(testing.allocator, testing.io, .{
+        .invoke_key = "k",
+        .acl_policy = &policy,
+        .acl_window_label = Resolver.resolve,
+        .acl_window_label_ctx = @ptrCast(&label),
+    }, bound.handler());
+
+    var ok = router.handleRequest(rec.host(), req);
+    defer ok.body.deinit();
+    try testing.expectEqual(@as(u16, 200), ok.status_code);
+
+    label = "settings";
+    var denied = router.handleRequest(rec.host(), req);
+    defer denied.body.deinit();
+    try testing.expectEqual(@as(u16, 403), denied.status_code);
+    try testing.expectEqualStrings("{\"code\":\"Forbidden\"}", denied.body.slice());
+
+    const no_resolver = ProtocolRouter.init(testing.allocator, testing.io, .{
+        .invoke_key = "k",
+        .acl_policy = &policy,
+    }, bound.handler());
+    var nr = no_resolver.handleRequest(rec.host(), req);
+    defer nr.body.deinit();
+    try testing.expectEqual(@as(u16, 403), nr.status_code);
+    try testing.expectEqualStrings("{\"code\":\"ForbiddenAclWindow\"}", nr.body.slice());
 }
 
 test "P0-4: Accept-Encoding gzip is served from the embedded twin with Vary and Range coexistence" {

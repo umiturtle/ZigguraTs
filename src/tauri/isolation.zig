@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 const testing = std.testing;
 
 const Aes256Gcm = std.crypto.aead.aes_gcm.Aes256Gcm;
@@ -36,6 +37,20 @@ pub const Key = [Aes256Gcm.key_length]u8;
 pub const Nonce = [Aes256Gcm.nonce_length]u8;
 /// AES-GCM authentication tag (16 bytes).
 pub const Tag = [Aes256Gcm.tag_length]u8;
+
+/// Runtime isolation settings. Omitting `key` creates a fresh cryptographically random key.
+pub const Config = struct {
+    /// AES-256-GCM key for this app launch.
+    key: Key,
+
+    /// Uses the supplied key, or fills a new key from the host's secure random source.
+    pub fn init(io: Io, key: ?Key) Io.RandomSecureError!Config {
+        if (key) |provided| return .{ .key = provided };
+        var generated: Key = undefined;
+        try io.randomSecure(&generated);
+        return .{ .key = generated };
+    }
+};
 
 /// Errors returned while opening an envelope. All of them map to HTTP 403 in `protocol.zig`.
 pub const OpenError = error{
@@ -196,6 +211,15 @@ test "P0-3: wrong key, tampered ciphertext, malformed envelope and truncated tag
     const short = try std.fmt.allocPrint(testing.allocator, "{{\"nonce\":\"{s}\",\"ct\":\"\"}}", .{parsed.nonce});
     defer testing.allocator.free(short);
     try testing.expectError(error.TruncatedCiphertext, open(testing.allocator, key, short));
+}
+
+test "runtime isolation config preserves supplied keys and generates a launch key" {
+    const supplied: Key = @splat(0x5a);
+    const explicit = try Config.init(testing.io, supplied);
+    try testing.expectEqualSlices(u8, &supplied, &explicit.key);
+
+    const generated = try Config.init(testing.io, null);
+    try testing.expect(!std.mem.eql(u8, &supplied, &generated.key));
 }
 
 test "P0-3: key derivation and hex serialisation are deterministic" {

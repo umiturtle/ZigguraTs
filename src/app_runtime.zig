@@ -42,6 +42,10 @@ pub const DesktopConfig = struct {
     isolation_key: ?tauri.IsolationKey = null,
     /// Asset path prefix backing `isolation://localhost/`.
     isolation_asset_prefix: []const u8 = "/isolation/",
+    /// Enables prototype freezing in every window's earliest initialization script.
+    freeze_prototype: bool = false,
+    /// Optional Tauri capability policy enforced on each incoming IPC command.
+    acl_policy: ?*const tauri.acl.Policy = null,
 };
 
 fn noopRpcDispatch(
@@ -90,6 +94,8 @@ pub const DesktopRuntime = struct {
     invoke_key: []const u8,
     /// Serves `tauri://` / `ipc://` / `asset://` and owns the RPC handler.
     router: tauri.ProtocolRouter,
+    /// Whether each window's bootstrap freezes JavaScript prototypes.
+    freeze_prototype: bool = false,
     /// Optional observer used by `zts_runtime_native` (and similar wrappers) to track windows.
     window_observer: WindowObserver = .{},
 
@@ -114,6 +120,7 @@ pub const DesktopRuntime = struct {
             .invoke_key_storage = key_buf,
             .invoke_key = &.{},
             .router = undefined,
+            .freeze_prototype = cfg.freeze_prototype,
             .window_observer = .{},
         };
         self.host_adapter = webview_host.WebviewHost.init(&self.engine);
@@ -125,12 +132,16 @@ pub const DesktopRuntime = struct {
             .invoke_key = self.invoke_key,
             .assets = cfg.assets,
             .inject_bootstrap_into_html = false,
+            .freeze_prototype = cfg.freeze_prototype,
             .csp = cfg.csp,
             .asset_root_dir = cfg.paths.resource_dir,
             .asset_allow_globs = cfg.asset_allow_globs,
             .extra_allowed_origins = cfg.extra_allowed_origins,
             .isolation_key = cfg.isolation_key,
             .isolation_asset_prefix = cfg.isolation_asset_prefix,
+            .acl_policy = cfg.acl_policy,
+            .acl_window_label = if (cfg.acl_policy != null) resolveAclWindowLabel else null,
+            .acl_window_label_ctx = if (cfg.acl_policy != null) self else null,
         }, .{ .userdata = null, .dispatchFn = noopRpcDispatch });
 
         const scheme_handler: webview.SchemeHandler = .{
@@ -185,6 +196,7 @@ pub const DesktopRuntime = struct {
             .label = spec.label,
             .invoke_key = self.invoke_key,
             .isolation_key_hex = iso_hex,
+            .freeze_prototype = self.freeze_prototype,
         });
         defer self.allocator.free(boot_js);
 
@@ -243,6 +255,11 @@ pub const DesktopRuntime = struct {
     /// Runs the loop until the app quits.
     pub fn run(self: *DesktopRuntime) void {
         while (self.engine.step(.blocking)) {}
+    }
+
+    fn resolveAclWindowLabel(ud: ?*anyopaque, allocator: Allocator, win_id: core.WindowId) Allocator.Error!?[]const u8 {
+        const self: *DesktopRuntime = @ptrCast(@alignCast(ud orelse return null));
+        return self.plugins.windows.labelForIdAlloc(allocator, win_id);
     }
 
     fn onWindowClosed(ud: ?*anyopaque, win_id: webview.WindowId) void {
