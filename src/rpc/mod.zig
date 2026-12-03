@@ -18,6 +18,8 @@ pub const types = @import("types.zig");
 pub const AuthorizeFn = ctx.AuthorizeFn;
 pub const CommandMeta = schema.CommandMeta;
 pub const Ctx = ctx.Ctx;
+/// Borrowed raw request header view exposed through `Ctx.header`.
+pub const HeaderView = ctx.HeaderView;
 pub const Handler = ctx.Handler;
 pub const NamespaceMeta = schema.NamespaceMeta;
 pub const Responses = ctx.Responses;

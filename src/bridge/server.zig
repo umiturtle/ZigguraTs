@@ -71,6 +71,8 @@ const ExtractedHeaders = struct {
     range: ?[]const u8 = null,
     /// `Accept-Encoding` for pre-compressed asset twins (P0-4).
     accept_encoding: ?[]const u8 = null,
+    /// Every request header (scratch-owned copies) for `rpc.Ctx.raw_headers`.
+    all: []const rpc.HeaderView = &.{},
 };
 
 /// The Live Preview server: static assets + `206` range + `ipc://` RPC + SSE, all in pure Zig with no
@@ -356,18 +358,24 @@ pub const BridgeServer = struct {
             // Copy request metadata BEFORE reading body (`readerExpectContinue` invalidates `req.head` strings!).
             const method = req.head.method;
             const content_length = req.head.content_length;
+            const req_keep_alive = req.head.keep_alive;
             const target = scratch.dupe(u8, req.head.target) catch return;
             const hdrs = extractHeaders(scratch, &req) catch return;
 
             const keep_alive = self.routeRequest(stream, &req, scratch, method, content_length, target, hdrs) catch return;
-            if (!keep_alive) return;
+            if (!keep_alive or !req_keep_alive) return;
         }
     }
 
     fn extractHeaders(scratch: Allocator, req: *http.Server.Request) Allocator.Error!ExtractedHeaders {
         var out: ExtractedHeaders = .{};
+        var all: std.ArrayList(rpc.HeaderView) = .empty;
         var it = req.iterateHeaders();
         while (it.next()) |h| {
+            try all.append(scratch, .{
+                .name = try scratch.dupe(u8, h.name),
+                .value = try scratch.dupe(u8, h.value),
+            });
             if (std.ascii.eqlIgnoreCase(h.name, "origin")) {
                 out.origin = try scratch.dupe(u8, h.value);
             } else if (std.ascii.eqlIgnoreCase(h.name, "host")) {
@@ -382,6 +390,7 @@ pub const BridgeServer = struct {
                 out.accept_encoding = try scratch.dupe(u8, h.value);
             }
         }
+        out.all = all.items;
         return out;
     }
 
@@ -494,6 +503,7 @@ pub const BridgeServer = struct {
                 .scratch = scratch,
                 .origin = hdrs.origin orelse "",
                 .raw_body = body_bytes,
+                .raw_headers = hdrs.all,
                 .env_ptr = self.config.env_ptr,
                 .env_type_id = self.config.env_type_id,
             };
@@ -803,4 +813,65 @@ test "P1 regression: NoRpcHandler 404 sets connection: close and closes socket w
         std.mem.indexOf(u8, raw, "connection: close") != null or
             std.mem.indexOf(u8, raw, "Connection: close") != null,
     );
+}
+
+test "M6-17: ipc POST exposes raw body and case-insensitive headers on rpc.Ctx" {
+    const RawCmds = struct {
+        pub fn echo_raw(ctx: *rpc.Ctx) error{MissingHeader}![]const u8 {
+            const trace = ctx.header("x-trace-id") orelse return error.MissingHeader;
+            const ctype = ctx.header("CONTENT-TYPE") orelse return error.MissingHeader;
+            return std.fmt.allocPrint(ctx.scratch, "{s}|{s}|{s}", .{ trace, ctype, ctx.raw_body.? }) catch
+                return error.MissingHeader;
+        }
+    };
+    const S = rpc.Schema(.{ .root = RawCmds });
+    var router = S.bind(.{});
+
+    const srv = try BridgeServer.start(testing.allocator, testing.io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .rpc_handler = router.handler(),
+    });
+    defer srv.stopAndDeinit();
+
+    const port = srv.port();
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+    const stream = try addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+    defer stream.close(testing.io);
+
+    const post_body = "raw-bytes-123";
+    var write_buf: [1024]u8 = undefined;
+    var writer = stream.writer(testing.io, &write_buf);
+    try writer.interface.print(
+        "POST /__zts_ipc__/echo_raw HTTP/1.1\r\n" ++
+            "Host: 127.0.0.1:{d}\r\n" ++
+            "Origin: http://127.0.0.1:{d}\r\n" ++
+            "Cookie: {s}={s}\r\n" ++
+            "Tauri-Invoke-Key: {s}\r\n" ++
+            "Connection: close\r\n" ++
+            "Content-Type: application/octet-stream\r\n" ++
+            "X-Trace-Id: trace-7\r\n" ++
+            "Content-Length: {d}\r\n\r\n{s}",
+        .{
+            port,
+            port,
+            auth.cookie_name,
+            &srv.security.session_token,
+            &srv.security.invoke_key,
+            post_body.len,
+            post_body,
+        },
+    );
+    try writer.interface.flush();
+
+    var read_buf: [4096]u8 = undefined;
+    var reader = stream.reader(testing.io, &read_buf);
+    var resp: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer resp.deinit();
+    _ = try reader.interface.streamRemaining(&resp.writer);
+
+    const raw = resp.written();
+    const expected = "\"trace-7|application/octet-stream|raw-bytes-123\"";
+    try testing.expect(std.mem.indexOf(u8, raw, "200 OK") != null);
+    try testing.expect(std.mem.indexOf(u8, raw, expected) != null);
 }

@@ -424,6 +424,9 @@ pub const Policy = struct {
     /// **The** decision point. Fail-closed: no capability, no allow, or any explicit deny → false.
     pub fn allows(self: *const Policy, command: []const u8, window: []const u8, origin: []const u8) bool {
         if (command.len == 0) return false;
+        // Like upstream Tauri, the internal channel-fetch command is never ACL-gated: it only
+        // returns payloads the backend itself queued for an already-authorized `Channel`.
+        if (std.mem.startsWith(u8, command, "plugin:__TAURI_CHANNEL__|")) return true;
         var allowed = false;
         for (self.capabilities) |capability| {
             if (!capability.matchesPlatform(self.platform)) continue;
@@ -889,6 +892,8 @@ test "every command of the real core schema maps onto a distinct permission iden
     // `CorePluginsSchema` is the schema `withCorePlugins` ships, so this covers `window`, `event`,
     // `path`, `app`, `resources`, `menu` and `tray` exactly as an app would bind them.
     inline for (mod.CorePluginsSchema.commands) |command| {
+        // The internal `plugin:__TAURI_CHANNEL__|fetch` is ACL-exempt (see `Policy.allows`).
+        if (comptime std.mem.startsWith(u8, command.wire_name, "plugin:__TAURI_CHANNEL__|")) continue;
         const id = permissionIdFor(command.wire_name, true, false, &buf) orelse {
             std.debug.print("no permission id for {s}\n", .{command.wire_name});
             return error.TestUnexpectedResult;
@@ -1033,6 +1038,11 @@ test "P0-1: window/webview creation needs an explicit capability, getters stay i
     try testing.expect(!permissionResolves("webview:default", "plugin:webview|create_webview_window", false));
     try testing.expect(!permissionResolves("core:default", "plugin:window|create", false));
     try testing.expect(!permissionResolves("core:default", "plugin:webview|create_webview", false));
+    // M6-17: the internal channel fetch is reachable without any capability, like upstream.
+    var empty_policy = try Policy.init(testing.allocator, .{});
+    defer empty_policy.deinit();
+    try testing.expect(empty_policy.allows("plugin:__TAURI_CHANNEL__|fetch", "main", "tauri://localhost"));
+    try testing.expect(!empty_policy.allows("plugin:window|close", "main", "tauri://localhost"));
 
     // The exact upstream permission identifier does grant it; deny still wins.
     try testing.expect(permissionResolves("core:webview:allow-create-webview-window", "plugin:webview|create_webview_window", false));

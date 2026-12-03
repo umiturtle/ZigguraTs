@@ -306,6 +306,19 @@ const bootstrap_body_js =
     \\    sendIpcMessage({ cmd, callback, error, payload, options });
     \\  });
     \\}
+    \\function channelFetch(channelId, index, fetchId, kind) {
+    \\  return invoke("plugin:__TAURI_CHANNEL__|fetch", { id: fetchId }, {
+    \\    headers: { "Tauri-Channel-Id": String(fetchId) }
+    \\  }).then((buf) => {
+    \\    const bytes = buf instanceof ArrayBuffer
+    \\      ? new Uint8Array(buf)
+    \\      : ArrayBuffer.isView(buf)
+    \\        ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+    \\        : new Uint8Array(buf || []);
+    \\    const message = kind === "json" ? JSON.parse(new TextDecoder().decode(bytes)) : bytes;
+    \\    runCallback(channelId, { index, message });
+    \\  });
+    \\}
     \\const eventRegistry = Object.create(null);
     \\const directListeners = new Map();
     \\function registerEventListener(eventName, eventId, handlerId, target) {
@@ -329,6 +342,7 @@ const bootstrap_body_js =
     \\  transformCallback,
     \\  unregisterCallback,
     \\  runCallback,
+    \\  channelFetch,
     \\  callbacks,
     \\  convertFileSrc,
     \\  postMessage: sendIpcMessage,
@@ -466,6 +480,15 @@ test "isolation iframe URL uses isolation://localhost/ on POSIX and http://isola
         try testing.expect(std.mem.indexOf(u8, script, "isolationFrame.src = schemeUrl(\"isolation\");") != null);
         try testing.expect(std.mem.indexOf(u8, script, "return schemeUrl(protocol, encodeURIComponent(filePath));") != null);
     }
+}
+
+test "channelFetch invokes plugin:__TAURI_CHANNEL__|fetch" {
+    const script = try renderScriptAlloc(testing.allocator, .{ .invoke_key = "k" });
+    defer testing.allocator.free(script);
+    try testing.expect(std.mem.indexOf(u8, script, "function channelFetch(channelId, index, fetchId, kind)") != null);
+    try testing.expect(std.mem.indexOf(u8, script, "\"plugin:__TAURI_CHANNEL__|fetch\"") != null);
+    try testing.expect(std.mem.indexOf(u8, script, "\"Tauri-Channel-Id\"") != null);
+    try testing.expect(std.mem.indexOf(u8, script, "  channelFetch,\n") != null);
 }
 
 test "isolation bootstrap mounts a sandboxed iframe and keeps the key and WebCrypto out of the app realm" {

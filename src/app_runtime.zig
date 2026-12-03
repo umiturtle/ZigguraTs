@@ -391,6 +391,7 @@ test "DesktopRuntime + HeadlessMock runs end-to-end Tauri v2 custom commands, Ch
         .tauri_menu = &rt.plugins.menu_state,
         .tauri_tray = &rt.plugins.tray_state,
         .tauri_image = &rt.plugins.image,
+        .tauri_channel = &rt.plugins.channel_queue,
     });
     rt.setRpcHandler(bound.handler());
 
@@ -485,6 +486,7 @@ test "P0-1: JS WebviewWindow creation goes through the runtime factory and injec
         .tauri_menu = &rt.plugins.menu_state,
         .tauri_tray = &rt.plugins.tray_state,
         .tauri_image = &rt.plugins.image,
+        .tauri_channel = &rt.plugins.channel_queue,
     });
     rt.setRpcHandler(bound.handler());
     const main = try rt.openWindow(.{ .label = "main" });
