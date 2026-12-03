@@ -108,7 +108,10 @@ fn runInit(
     opts: args_mod.Init,
 ) !u8 {
     const name = opts.name orelse blk: {
-        const derived = template.defaultName(opts.dir) orelse {
+        // `zts init` with no directory means `.`, whose own basename is useless: resolve it to the
+        // absolute directory first so the package is named after the folder it lives in.
+        const resolved: ?[]const u8 = Io.Dir.cwd().realPathFileAlloc(io, opts.dir, arena) catch null;
+        const derived = project.initNameSource(opts.dir, resolved) orelse {
             printErr(io, "zts init: cannot derive a package name from '{s}' — pass --name <name>\n", .{opts.dir});
             return exit_usage;
         };
@@ -126,13 +129,13 @@ fn runInit(
     //
     // `build.zig.zon` refuses absolute local paths (`expected path relative to build root`), so the
     // checkout is written the way a human would: `../Z-Ts`, `../../Z-Ts`, ….
-    const release: ?struct { url: []const u8, hash: []const u8 } =
-        if (opts.zts_url) |url|
-            .{ .url = url, .hash = opts.zts_hash.? }
-        else if (opts.zts_path == null and build_options.zts_pkg_url.len > 0 and build_options.zts_pkg_hash.len > 0)
-            .{ .url = build_options.zts_pkg_url, .hash = build_options.zts_pkg_hash }
-        else
-            null;
+    const release = project.releaseSource(
+        opts.zts_url,
+        opts.zts_hash,
+        opts.zts_path,
+        build_options.zts_pkg_url,
+        build_options.zts_pkg_hash,
+    );
 
     const zts_path = if (release != null)
         ""
@@ -327,7 +330,12 @@ fn runMigrate(
         .rust_files = try collectRustFiles(io, arena, rust_root),
     };
 
-    const zts_path = if (opts.zts_path) |explicit|
+    // Same resolution as `zts init`: a release binary writes `.url`/`.hash` (its baked-in archive),
+    // a source build a relative `.path` to the checkout that compiled it.
+    const release = project.releaseSource(null, null, opts.zts_path, build_options.zts_pkg_url, build_options.zts_pkg_hash);
+    const zts_path = if (release != null)
+        ""
+    else if (opts.zts_path) |explicit|
         try relativePath(io, arena, env, out_dir, explicit)
     else
         try relativePath(io, arena, env, out_dir, build_options.zts_root);
@@ -335,6 +343,8 @@ fn runMigrate(
     const planned = migrate.plan(arena, source, .{
         .name = name,
         .zts_path = zts_path,
+        .zts_url = if (release) |r| r.url else null,
+        .zts_hash = if (release) |r| r.hash else null,
         .src = opts.src,
         .out_dir = out_dir,
     }) catch |err| {
@@ -878,7 +888,7 @@ fn readOptional(io: Io, arena: Allocator, path: ?[]const u8) !?[]const u8 {
 fn readExecutable(io: Io, arena: Allocator, opts: args_mod.Package) ![]const u8 {
     const cwd = Io.Dir.cwd();
     if (opts.binary) |given| {
-        const full = try std.fmt.allocPrint(arena, "{s}/{s}", .{ opts.dir, given });
+        const full = try project.binaryPath(arena, opts.dir, given);
         return cwd.readFileAlloc(io, full, arena, .limited(max_binary_bytes)) catch |err| {
             printErr(io, "zts package: cannot read {s} ({t})\n", .{ full, err });
             return error.Reported;
@@ -1031,6 +1041,21 @@ fn runDoctor(io: Io, arena: Allocator, dir: []const u8) !u8 {
         problems += 1;
     } else {
         printOut(io, "  zig          {s}\n", .{zig});
+        // The library targets 0.17: an older toolchain fails deep inside the first build with
+        // errors that never mention the version, so check it here and name the version found.
+        if (std.process.run(arena, io, .{ .argv = &.{ zig, "version" } })) |result| {
+            const version = std.mem.trim(u8, result.stdout, " \t\r\n");
+            switch (project.checkZigVersion(result.stdout)) {
+                .supported => printOut(io, "  zig version  {s}\n", .{version}),
+                .too_old => {
+                    printErr(io, "  zig version  {s} is too old — ziggurats needs 0.{d}.x\n", .{ version, project.min_zig_minor });
+                    problems += 1;
+                },
+                .unknown => printErr(io, "  zig version  warning: could not parse `{s} version` output '{s}'\n", .{ zig, version }),
+            }
+        } else |err| {
+            printErr(io, "  zig version  warning: `{s} version` failed ({t})\n", .{ zig, err });
+        }
     }
 
     const zon = readZon(io, arena, dir) catch |err| {

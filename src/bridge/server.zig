@@ -101,6 +101,9 @@ pub const BridgeServer = struct {
     net_server: Io.net.Server,
     /// The port actually bound (`config.port` may have been 0).
     bound_port: u16,
+    /// Whether the listener is an IPv6 socket (`::1`, `::`); picks the wake-up address and the
+    /// `baseUrl()` spelling.
+    bound_ip6: bool = false,
     /// Set by `stop()`; connection threads poll it.
     stopping: std.atomic.Value(bool) = .init(false),
     /// Whether the accept thread and every worker have finished.
@@ -137,6 +140,7 @@ pub const BridgeServer = struct {
             .sse_hub = sse.SseHub.init(allocator),
             .net_server = net_srv,
             .bound_port = actual_port,
+            .bound_ip6 = net_srv.socket.address == .ip6,
         };
 
         self.accept_thread = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, acceptLoop, .{self});
@@ -165,7 +169,8 @@ pub const BridgeServer = struct {
             // 2. Wake blocking `accept()` reliably across Linux, macOS, AND Windows Winsock2
             //    via a fast loopback poke and join `accept_thread` BEFORE closing the listener
             //    handle (preventing Windows AFD `NTSTATUS=0xc0000008 INVALID_HANDLE` noise).
-            const wake_addr: Io.net.IpAddress = .{ .ip4 = .loopback(self.bound_port) };
+            //    The poke uses the listener's own family: an IPv6-only socket never sees `127.0.0.1`.
+            const wake_addr = wakeAddress(self.bound_ip6, self.bound_port);
             if (wake_addr.connect(io, .{ .mode = .stream })) |wake_stream| {
                 wake_stream.close(io);
                 self.accept_thread.join();
@@ -198,9 +203,40 @@ pub const BridgeServer = struct {
         self.config = self.config.withEnv(ptr);
     }
 
-    /// `http://127.0.0.1:<port>` formatted into `buf`.
+    /// `http://127.0.0.1:<port>` (IPv4 listener) or `http://[::1]:<port>` (IPv6 listener)
+    /// formatted into `buf`.
     pub fn baseUrl(self: *const BridgeServer, buf: *[64]u8) []const u8 {
-        return std.fmt.bufPrint(buf, "http://127.0.0.1:{d}", .{self.bound_port}) catch unreachable;
+        return formatBaseUrl(buf, self.bound_ip6, self.bound_port);
+    }
+
+    /// The loopback base URL for a listener of the given family; IPv6 literals are bracketed.
+    pub fn formatBaseUrl(buf: *[64]u8, ip6: bool, bound_port: u16) []const u8 {
+        if (ip6) return std.fmt.bufPrint(buf, "http://[::1]:{d}", .{bound_port}) catch unreachable;
+        return std.fmt.bufPrint(buf, "http://127.0.0.1:{d}", .{bound_port}) catch unreachable;
+    }
+
+    /// The loopback address that reaches a listener of the given family (used to wake `accept()`).
+    pub fn wakeAddress(ip6: bool, bound_port: u16) Io.net.IpAddress {
+        return if (ip6) .{ .ip6 = .loopback(bound_port) } else .{ .ip4 = .loopback(bound_port) };
+    }
+
+    /// What the accept loop does after a failed `accept()`.
+    pub const AcceptAction = enum {
+        /// A single connection failed (peer reset, firewall, protocol hiccup): accept the next.
+        retry,
+        /// Resource exhaustion (fd quota, buffers): back off briefly, then accept again.
+        backoff,
+        /// The listener itself is gone or the thread was cancelled: stop the loop.
+        stop,
+    };
+
+    /// Classifies an `accept()` error so a transient failure never kills the accept loop.
+    pub fn acceptAction(err: Io.net.Server.AcceptError) AcceptAction {
+        return switch (err) {
+            error.ConnectionAborted, error.ProtocolFailure, error.BlockedByFirewall, error.WouldBlock => .retry,
+            error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => .backoff,
+            error.SocketNotListening, error.NetworkDown, error.Unexpected, error.Canceled => .stop,
+        };
     }
 
     /// The token the browser session cookie must carry.
@@ -243,9 +279,13 @@ pub const BridgeServer = struct {
         }
 
         while (!self.stopping.load(.acquire)) {
-            const stream = self.net_server.accept(self.io) catch |err| switch (err) {
-                error.ConnectionAborted => continue,
-                else => break,
+            const stream = self.net_server.accept(self.io) catch |err| switch (acceptAction(err)) {
+                .retry => continue,
+                .backoff => {
+                    self.io.sleep(.fromMilliseconds(50), .awake) catch break;
+                    continue;
+                },
+                .stop => break,
             };
 
             if (self.stopping.load(.acquire)) {
@@ -577,6 +617,44 @@ pub const BridgeServer = struct {
 // ============================================================================
 // End-to-End Integration Test Suite (Live TCP Ephemeral Port + Node `fetch` + SSE + CSRF)
 // ============================================================================
+
+test "BridgeServer.formatBaseUrl brackets IPv6 and keeps IPv4 plain" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("http://127.0.0.1:8080", BridgeServer.formatBaseUrl(&buf, false, 8080));
+    try std.testing.expectEqualStrings("http://[::1]:8080", BridgeServer.formatBaseUrl(&buf, true, 8080));
+    try std.testing.expectEqualStrings("http://[::1]:65535", BridgeServer.formatBaseUrl(&buf, true, 65535));
+}
+
+test "BridgeServer.wakeAddress follows the bound address family" {
+    const v4 = BridgeServer.wakeAddress(false, 1234);
+    try std.testing.expect(v4 == .ip4);
+    try std.testing.expectEqual(@as(u16, 1234), v4.getPort());
+    const v6 = BridgeServer.wakeAddress(true, 4321);
+    try std.testing.expect(v6 == .ip6);
+    try std.testing.expectEqual(@as(u16, 4321), v6.getPort());
+}
+
+test "BridgeServer.acceptAction keeps the loop alive on transient errors" {
+    try std.testing.expectEqual(BridgeServer.AcceptAction.retry, BridgeServer.acceptAction(error.ConnectionAborted));
+    try std.testing.expectEqual(BridgeServer.AcceptAction.retry, BridgeServer.acceptAction(error.ProtocolFailure));
+    try std.testing.expectEqual(BridgeServer.AcceptAction.retry, BridgeServer.acceptAction(error.BlockedByFirewall));
+    try std.testing.expectEqual(BridgeServer.AcceptAction.backoff, BridgeServer.acceptAction(error.SystemFdQuotaExceeded));
+    try std.testing.expectEqual(BridgeServer.AcceptAction.stop, BridgeServer.acceptAction(error.SocketNotListening));
+    try std.testing.expectEqual(BridgeServer.AcceptAction.stop, BridgeServer.acceptAction(error.Canceled));
+}
+
+test "BridgeServer on an IPv6 loopback listener reports [::1] and shuts down" {
+    const srv = BridgeServer.start(std.testing.allocator, std.testing.io, .{ .host = "::1", .port = 0 }) catch |err| switch (err) {
+        // Hosts without IPv6 (some CI containers) cannot bind `::1`; nothing to test there.
+        error.AddressUnavailable, error.AddressFamilyUnsupported => return error.SkipZigTest,
+        else => return err,
+    };
+    var buf: [64]u8 = undefined;
+    const url = srv.baseUrl(&buf);
+    try std.testing.expect(std.mem.startsWith(u8, url, "http://[::1]:"));
+    // Must return promptly: the wake poke has to reach an IPv6-only listener.
+    srv.stopAndDeinit();
+}
 
 test "BridgeServer E2E on port 0: HTML bootstrap injection, 206 media seeking, JSON/Binary RPC, live SSE & 6 CSRF attacks -> 403" {
     const AppState = struct {
