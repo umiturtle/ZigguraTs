@@ -1973,7 +1973,7 @@ fn renderLlmsTxt(arena: Allocator, groups_ja: []const site.Group, groups_en: []c
         "同じアプリコードからネイティブ WebView / Live Preview / 静的 SSG の 3 つを生成する。\n>\n" ++
         "> A Zig 0.17 reimplementation of the Tauri v2 protocol and plugins. One app source, " ++
         "three artefacts: native WebView, browser Live Preview, static site.\n\n");
-    try w.writeAll("- 対応: Zig 0.17.0 / Tauri v2（`@tauri-apps/api` を無改変で利用）\n");
+    try w.writeAll("- 対応: Zig 0.17.1 / Tauri v2（`@tauri-apps/api` を無改変で利用）\n");
     try w.writeAll("- パッケージ: zts_foundation, zts_web, zts_core, zts_rpc, zts_bridge, zts_webview, zts_tauri, zts_wasm, zts_ssg, z_ts\n");
     try w.writeAll("- 全文 / full text: llms-full.txt / エラー索引: docs/reference/errors.html\n");
     try w.writeAll(

@@ -2,9 +2,9 @@
   "schema": 1,
   "verified": {
     "date": "2026-12-03",
-    "commit": "9be8ace",
+    "commit": "ad26796",
     "zts_version": "0.1.0",
-    "zig_version": "0.17.0",
+    "zig_version": "0.17.1",
     "checks": [
       "python3 scripts/check-docs.py",
       "python3 scripts/gen-framework-tutorials.py --check",
@@ -30,7 +30,7 @@
       "scripts/check-docs.py",
       "scripts/gen-framework-tutorials.py"
     ],
-    "implementation_sha256": "ceac57b2d2e7ebe5d21eb388d2d178b24b6825efaf6185c92fb2c969fdb08f08"
+    "implementation_sha256": "baed28711c34d6e666fd205c951a1216b587f24b3559244bad3af9d469172e05"
   },
   "pages": [
     {
@@ -50,16 +50,16 @@
     {
       "ja": "docs/contributing/README.md",
       "en": "docs/contributing/README.en.md",
-      "last_rewritten": "2026-10-21",
-      "ja_sha256": "ffcc287a96b81c77ff74ae6d9f65639989e8d133297f8c0a3418cc4761dc821a",
-      "en_sha256": "864c17dcbc0e2f2c1d51c4ed449d1fd0e13b182ddb1bf6c9abda0433062fa578"
+      "last_rewritten": "2026-12-03",
+      "ja_sha256": "d2737c1b0efccdd4df6f03df86f4e476f68291c9f9d4cac17c54e5084a099aae",
+      "en_sha256": "9f788efe6f349e4ca37d6b472c3ceba4f072e7f99c41daad80fe543452b1d9ee"
     },
     {
       "ja": "docs/contributing/doc-sync.md",
       "en": "docs/contributing/doc-sync.en.md",
       "last_rewritten": "2026-10-21",
-      "ja_sha256": "b52560f662bd7216f484c0554984425e6e0d2f31113da3762153e55fb2f82191",
-      "en_sha256": "3f33c838f8fd9aeae986709a0b610002b8895f6e8cc0de789a83974e62aace2e"
+      "ja_sha256": "f23e1bb316bb5504d66c652e342d32d1873410c9896c222f7919f47896a92572",
+      "en_sha256": "59c5b9c45e05f14a11c5c0813cfac880d73f6d3ac3e127b05e3b8c03f51d5a06"
     },
     {
       "ja": "docs/contributing/gitflow.md",
@@ -85,9 +85,9 @@
     {
       "ja": "docs/contributing/troubleshooting.md",
       "en": "docs/contributing/troubleshooting.en.md",
-      "last_rewritten": "2026-10-21",
-      "ja_sha256": "c96b5a45ca31705cdd8c939384fdee15925ef6db2caa7669331acaa1ed8b0cad",
-      "en_sha256": "2e7c57a35bbf2de72c63ac70c0d5cc9fbfd8ee9b907d8fbc808397e6cfb28fee"
+      "last_rewritten": "2026-12-03",
+      "ja_sha256": "564fbf836058139cc547df2bf6d221fa5149128b9a455f427d1d0dac55c10e12",
+      "en_sha256": "dfdbfe6e1e14017364ef564e6db79d151c09b91d9fe3010c95c8cf9f49b7e914"
     },
     {
       "ja": "docs/contributing/writing-docs.md",
@@ -176,9 +176,9 @@
     {
       "ja": "docs/learn/ja/guides/rpc.md",
       "en": "docs/learn/en/guides/rpc.md",
-      "last_rewritten": "2026-10-21",
-      "ja_sha256": "171a9f0337e271879d5f58045df6f887da67b4f95a8db22003339edb2113b169",
-      "en_sha256": "9a94f18ec09cd3562e470b905f1afe0f6875f4fbc04936263f353a8690e4b086"
+      "last_rewritten": "2026-12-03",
+      "ja_sha256": "23b8608ba5b5a4b53c0a6d8deb7b4876e739ac466507ba627761ce3148fc4b35",
+      "en_sha256": "141c3122b961d68aa3233b0324706f5269bb6572c38914d937b794d6a5ea2e21"
     },
     {
       "ja": "docs/learn/ja/guides/static-site.md",
@@ -344,9 +344,9 @@
     {
       "ja": "docs/reference/cli.md",
       "en": "docs/reference/cli.en.md",
-      "last_rewritten": "2026-10-21",
-      "ja_sha256": "99efa95d1f410e2239ece5108e29497dd7ec6e817ad5914c41b7127b1f63c679",
-      "en_sha256": "223ecdbfc53f211f810f0277811208d3d61bcc59127862b6b0f1b471d852b75d"
+      "last_rewritten": "2026-12-03",
+      "ja_sha256": "f21d247311fc6d3c0c21cd0ec1b49fd05e9caf20edfd4d4acd08319182e8a219",
+      "en_sha256": "925f9c6fe5d0df8a2b20019457b2ce4ae01fcc3b977666e553d7109583d4e151"
     },
     {
       "ja": "docs/reference/tauri-internals.md",

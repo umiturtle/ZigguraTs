@@ -3,7 +3,7 @@
 //! Shared across standalone RPC servers (`zts_rpc`), custom-scheme WebView handlers,
 //! HTTP bridges, and embedded asset pipelines without pulling in any windowing or OS types.
 
-const owned_bytes = @import("owned_bytes.zig");
+const owned_bytes = @import("agora_core").owned_bytes;
 pub const OwnedBytes = owned_bytes.OwnedBytes;
 
 /// The `"ok" / "error"` discriminant of a Tauri v2 IPC response, so `@tauri-apps/api`'s `invoke()`

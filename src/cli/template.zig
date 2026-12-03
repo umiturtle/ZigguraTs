@@ -303,7 +303,7 @@ const build_zon =
     \\    .name = .{{NAME}},
     \\    .version = "0.1.0",
     \\    .fingerprint = {{FINGERPRINT}},
-    \\    .minimum_zig_version = "0.17.0",
+    \\    .minimum_zig_version = "0.17.1",
     \\    .dependencies = .{
     \\        .z_ts = {{Z_TS_DEP}},
     \\    },

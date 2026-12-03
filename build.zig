@@ -94,11 +94,21 @@ pub fn build(b: *std.Build) void {
 
     // Level 0: `zts_foundation` — Zero-dependency runtime primitives (`OwnedBytes`,
     // `HandlePool`, `RingQueue`, `geometry`, `url`, `glob`, `html_escape`, `OutgoingResponse`).
+    // `geometry`, `handle_pool`, `owned_bytes` and `queue` live in Agora's `agora_core` (pinned in
+    // `build.zig.zon`) and are re-exported unchanged through `zts_foundation`.
+    const agora_dep = b.dependency("agora", .{ .target = target, .optimize = optimize });
+    const agora_core_mod = agora_dep.module("agora_core");
+    // Zig 0.17.1 crashes with SIGSEGV when a submodule explicitly passes `-fno-strip`
+    // (`strip = false`) inside a `wasm32-freestanding` `-Osmall` compilation.
+    if (agora_core_mod.strip == false) agora_core_mod.strip = null;
     const foundation_mod = b.addModule("zts_foundation", .{
         .root_source_file = b.path("src/core/foundation.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = false,
+        .imports = &.{
+            .{ .name = "agora_core", .module = agora_core_mod },
+        },
     });
 
     // Level 1a: `zts_web` — Standalone embedded asset server, RFC 9110 `206` HTTP Range

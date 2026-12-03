@@ -39,4 +39,4 @@ body:
     id: zig
     attributes:
       label: Zig version (`./zigw zig-path` → `zig version`)
-      placeholder: 0.17.0
+      placeholder: 0.17.1
