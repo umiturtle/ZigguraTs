@@ -18,6 +18,7 @@ bash scripts/status.sh
 
 # Step 3: コミット・Push 前の必須チェック（ドキュメント構造検査 + Zig フォーマット検査）
 python3 scripts/check-docs.py && ./zigw fmt --check src/ build.zig build.zig.zon
+python3 scripts/check-file-sizes.py   # 1 ファイル 800 行上限（§2.3-5）
 ```
 
 ---
@@ -90,6 +91,9 @@ Arena サンドボックスでは **新しいチャット（ブランチ）ご�
 3. **明示的 `Allocator` ＆ メモリリークゼロ**
    - すべてのテストで `std.testing.allocator` を使用し、1 バイトのリークも残さない。
 4. **Rust `staticlib` リンク時は `mod.linkSystemLibrary("gcc_s", .{})` を付与する**。
+5. **1 ファイル 800 行まで（機械ゲート）**
+   - `src/` と `scripts/` 配下の `.zig` / `.m` / `.py` / `.sh`、およびルート `build.zig` は **800 行以下** に保つ。超えそうなら同ディレクトリの責務別ファイルに分割し、公開 API は元のファイルから re-export する（テストは `test { _ = @import("..."); }` で配線。例: `src/rpc/codec.zig`, `src/tauri/window.zig`）。
+   - `python3 scripts/check-file-sizes.py` が CI（`ci-static`）で検査する。800 行超の既存ファイルは [`scripts/file-size-baseline.json`](scripts/file-size-baseline.json) に記録され、**記録値より増やすと失敗**（縮小のみ許可）。縮めたら `--ratchet` で記録値を下げ、800 行以下になったエントリは削除する。新規ファイルをベースラインに追加して逃がしてはいけない。
 
 ---
 

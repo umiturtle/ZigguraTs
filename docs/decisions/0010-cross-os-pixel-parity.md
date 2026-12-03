@@ -5,7 +5,7 @@
 - **関連**: [`0009-screenshot-capture-and-ci-gallery.md`](0009-screenshot-capture-and-ci-gallery.md)、
   [`../architecture/screenshot-parity.md`](../architecture/screenshot-parity.md)、
   [`../environment/github-actions.md`](../environment/github-actions.md)、
-  [`../tasks/M5-05-framework-os-parity.md`](../tasks/M5-05-framework-os-parity.md)
+  [`../tasks/archive/M5-05-framework-os-parity.md`](../tasks/archive/M5-05-framework-os-parity.md)
 
 ---
 

@@ -3,7 +3,7 @@
 - **Status**: `done`
 - **Branch**: `arena/a52b9ce6-z-ts`
 - **Scope**: `docs/INDEX.md`, `docs/contributing/repository-map.md`（新規）, `README.md`, `docs/learn/{ja,en}/{index,concepts/index,tutorials/index}.md`, `docs/glossary.md`, `scripts/check-docs.py`, `src/docsite/{main,learn_path}.zig`
-- **Upstream Reference**: Kubernetes の索引ページ（用途別ブロック + 全量は別ページ）／ [docs-as-a-product.md](../architecture/docs-as-a-product.md) P23（道順は 1 本）
+- **Upstream Reference**: Kubernetes の索引ページ（用途別ブロック + 全量は別ページ）／ [docs-as-a-product.md](../../architecture/docs-as-a-product.md) P23（道順は 1 本）
 - **Next Step**: なし（完了）。新しいページを足すときは `docs/INDEX.md` の該当グループに 1 行
   （規約 11 が忘れを落とす）。
 
@@ -20,7 +20,7 @@
 - [x] 学習パスを 5 ステップ・60 分で明記し、各ステップの「終わったとき」を 1 行で
 - [x] 全ページ（`docs/learn/ja/**`, `docs/reference/*.md`, `docs/contributing/*.md`, `examples/*/README.md`）を 1 回はリンクする
 - [x] リポジトリのファイル地図（更新頻度・競合リスク）は読者向け索引から外し、
-      [`../contributing/repository-map.md`](../contributing/repository-map.md) に移す（情報は捨てない）
+      [`../../contributing/repository-map.md`](../../contributing/repository-map.md) に移す（情報は捨てない）
 - [x] `README.md` の「アプリを作る人向け」を同じ 5 ステップ表 + やりたいこと索引に
 - [x] 章ハブ（概念 / チュートリアル）の「次に読む」に実用パターンを追加（ja / en）
 - [x] サイト側の実際のズレを修正: ガイドのサイドバー見出しが **`4 · 実用パターン`** になっていた
@@ -37,7 +37,7 @@
   （正本が 2 か所になる）。**網羅だけ**を規約 11 で検査する。
 - **内部向けの地図は contributing へ**。`INDEX.md` はサイトのフッター「ドキュメント索引」から
   誰でも開けるページで、`M4-03` や「競合リスク」を読む場所ではない。エージェント向けの
-  情報は [`repository-map.md`](../contributing/repository-map.md) に残した（記憶復元の役割は維持）。
+  情報は [`repository-map.md`](../../contributing/repository-map.md) に残した（記憶復元の役割は維持）。
 - **数字を書かない**。90 ページ・455 宣言・31 語はすぐ古くなる。生成側（ランディング）は
   実測値を出し、手書きページは「全公開宣言」「用語集」とだけ書く。
 - **404 は 5 本**。迷った人にグループを選ばせない。最初の一歩・道順・全体の索引・辞書で十分。

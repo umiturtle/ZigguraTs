@@ -3,7 +3,7 @@
 - **Status**: `done`
 - **Branch**: `arena/2a8b6e65-z-ts`
 - **Scope**: `src/wasm/`, `src/ssg/`, `src/root.zig`, `build.zig`, `zigw`, `tests/ssg/`, `docs/decisions/0005-isomorphic-ssg-and-wasm-pipeline.md`, `docs/architecture/ssg-and-wasm.md`, `docs/roadmap/`, `docs/architecture/00-overview.md`, `docs/tasks/M2-01-ssg-and-wasm-runtime.md`
-- **Upstream Reference**: [`docs/decisions/0005-isomorphic-ssg-and-wasm-pipeline.md`](../decisions/0005-isomorphic-ssg-and-wasm-pipeline.md), [`docs/architecture/ssg-and-wasm.md`](../architecture/ssg-and-wasm.md), [`docs/roadmap/m2-m5-platform-and-ecosystem.md`](../roadmap/m2-m5-platform-and-ecosystem.md)
+- **Upstream Reference**: [`docs/decisions/0005-isomorphic-ssg-and-wasm-pipeline.md`](../../decisions/0005-isomorphic-ssg-and-wasm-pipeline.md), [`docs/architecture/ssg-and-wasm.md`](../../architecture/ssg-and-wasm.md), [`docs/roadmap/m2-m5-platform-and-ecosystem.md`](../../roadmap/m2-m5-platform-and-ecosystem.md)
 - **Next Step**: `M2-02`（`examples/` ショーケースサンプル）または `M3-01`（macOS `WKWebView` ネイティブ）へ進む。
 
 ---

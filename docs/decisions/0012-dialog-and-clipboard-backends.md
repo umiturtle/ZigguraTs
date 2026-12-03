@@ -2,7 +2,7 @@
 
 - **Status**: Accepted（`M4-01`）
 - **Date**: 2026-10-28
-- **関連**: [`../tasks/M4-01-dialog-clipboard.md`](../tasks/M4-01-dialog-clipboard.md)、
+- **関連**: [`../tasks/archive/M4-01-dialog-clipboard.md`](../tasks/archive/M4-01-dialog-clipboard.md)、
   [`../architecture/tauri-dialog-clipboard.md`](../architecture/tauri-dialog-clipboard.md)、
   [`0011-scoped-fs-plugin.md`](0011-scoped-fs-plugin.md)、
   [`0004-tauri-v2-wire-and-deterministic-tsgen.md`](0004-tauri-v2-wire-and-deterministic-tsgen.md)

@@ -3,7 +3,7 @@
 - **Status**: `done`
 - **Branch**: `arena/a52b9ce6-z-ts`（PR #16 に追加コミット。PR は増やさない）
 - **Scope**: 全 `*.md`、`src/docsite/**`、`src/cli/*.zig`、`build.zig`、`zigw`、`.github/workflows/*.yml`、`scripts/*.sh|py`、`scripts/check-docs.py`（規約 14 を追加）、`scripts/doc-sync.json`（再同期）
-- **Upstream Reference**: [`../contributing/writing-docs.md`](../contributing/writing-docs.md) 規約 14 / [`../contributing/doc-sync.md`](../contributing/doc-sync.md)（規約 13）
+- **Upstream Reference**: [`../../contributing/writing-docs.md`](../../contributing/writing-docs.md) 規約 14 / [`../../contributing/doc-sync.md`](../../contributing/doc-sync.md)（規約 13）
 - **Next Step**: なし（完了）。リポジトリ名を変更するときは、URL / チェックアウトパスに残した旧称と、
   デモの可視テキスト（生成器 + 生成物）をまとめて更新する。
 

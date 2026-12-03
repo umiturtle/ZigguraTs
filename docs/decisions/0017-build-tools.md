@@ -2,7 +2,7 @@
 
 - **Status**: Accepted（`M5-01`）
 - **Date**: 2026-10-29
-- **関連**: [`../tasks/M5-01-build-tools.md`](../tasks/M5-01-build-tools.md)、
+- **関連**: [`../tasks/archive/M5-01-build-tools.md`](../tasks/archive/M5-01-build-tools.md)、
   [`../architecture/build-tools.md`](../architecture/build-tools.md)、
   [`0009-screenshot-capture-and-ci-gallery.md`](0009-screenshot-capture-and-ci-gallery.md)
 

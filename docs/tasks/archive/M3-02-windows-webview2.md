@@ -85,7 +85,7 @@
 
 ## 3. 設計判断・技術メモ・ハマりどころ
 
-**設計判断は [`ADR-0007`](../decisions/0007-windows-win32-webview2.md) に集約**（ローダ探索順、
+**設計判断は [`ADR-0007`](../../decisions/0007-windows-win32-webview2.md) に集約**（ローダ探索順、
 COM vtable の生成方針、`tauri://` → `http://tauri.localhost` 正規化、deferral 所有権、ステップ駆動）。
 
 ### 3.1 Zig 0.17 固有のハマりどころ（再発防止）

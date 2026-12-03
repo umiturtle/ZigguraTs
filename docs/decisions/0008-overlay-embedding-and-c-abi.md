@@ -5,7 +5,7 @@
 - **関連**: [`0007-windows-win32-webview2.md`](0007-windows-win32-webview2.md)、
   [`0006-macos-appkit-wkwebview-backend.md`](0006-macos-appkit-wkwebview-backend.md)、
   [`../architecture/zts-webview-backends.md`](../architecture/zts-webview-backends.md)、
-  [`../tasks/M3-03-overlay-embed-c-abi.md`](../tasks/M3-03-overlay-embed-c-abi.md)
+  [`../tasks/archive/M3-03-overlay-embed-c-abi.md`](../tasks/archive/M3-03-overlay-embed-c-abi.md)
 
 ---
 

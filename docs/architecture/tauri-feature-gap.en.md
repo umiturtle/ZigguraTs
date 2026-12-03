@@ -54,7 +54,7 @@ compatible with the project's philosophy. §4 states what we deliberately will n
 
 
 > **Progress (M5-19 / 2026-10-21)**: all adopted P0 / P1 / P2 items are implemented. See the
-> [task sheet](../tasks/M5-19-tauri-gap-implementation.md) and
+> [task sheet](../tasks/archive/M5-19-tauri-gap-implementation.md) and
 > [stock plugin guide](../learn/en/guides/plugins.md) (§6 / §7). Features needing TLS, OS hooks or
 > external tools are excluded with reasons in §4.
 

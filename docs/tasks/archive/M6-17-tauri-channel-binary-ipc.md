@@ -1,6 +1,6 @@
 # Task M6-17: `plugin:__TAURI_CHANNEL__|fetch` binary queue + raw IPC request headers/body on `rpc.Ctx` (Issue #45)
 
-- **Status**: `review`
+- **Status**: `done`
 - **Issue**: `#45`
 - **Branch**: `feature/tauri-channel-binary-ipc`
 - **PR Head**: `feature/tauri-channel-binary-ipc`

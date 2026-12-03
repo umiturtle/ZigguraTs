@@ -5,8 +5,8 @@
 - **Scope**: `bench/`（新規）, `.github/workflows/ci.yml`, `docs/tasks/M5-03-packager-and-bench.md`,
   `docs/architecture/{packaging-and-bench,tauri-feature-gap}.md`（後者は新規）,
   `examples/frameworks/README{,.en}.md`, `docs/INDEX{,.en}.md`, `scripts/doc-sync.json`
-- **Upstream Reference**: [`../architecture/packaging-and-bench.md`](../architecture/packaging-and-bench.md) §4 /
-  [`../reference/tauri-usage.md`](../reference/tauri-usage.md) / `AGENTS.md` §1
+- **Upstream Reference**: [`../../architecture/packaging-and-bench.md`](../../architecture/packaging-and-bench.md) §4 /
+  [`../../reference/tauri-usage.md`](../../reference/tauri-usage.md) / `AGENTS.md` §1
 - **Next Step**: なし（完了）。Rust 側を実測したくなったら
   `scripts/setup-toolchains.sh --rust --submodules` のあと `node bench/run.mjs`（`--skip-rust` を外す）。
 

@@ -76,10 +76,13 @@ for f in files:
         ow.group(1).strip() if ow else "-",
     ))
 if not rows:
-    print("  (No task shards yet)")
+    print("  (No active task shards)")
 else:
     for tid, st, br, sc in rows:
         print(f"  [{st:<12}] {tid:<28} branch={br}  scope={sc}")
+# `done` shards are archived so they never clutter the live table; one line keeps them discoverable.
+archived = len(glob.glob("docs/tasks/archive/*.md"))
+print(f"  (+ {archived} done shard(s) archived in docs/tasks/archive/)")
 EOF
 echo ""
 

@@ -2,7 +2,7 @@
 
 - **Status**: Accepted（`M4-03`・GTK3 実装済み / AppKit・Win32 は段階実装）
 - **Date**: 2026-10-29
-- **関連**: [`../tasks/M4-03-menu-tray.md`](../tasks/M4-03-menu-tray.md)、
+- **関連**: [`../tasks/archive/M4-03-menu-tray.md`](../tasks/archive/M4-03-menu-tray.md)、
   [`../architecture/tauri-menu-tray.md`](../architecture/tauri-menu-tray.md)、
   [`0012-dialog-and-clipboard-backends.md`](0012-dialog-and-clipboard-backends.md)
 

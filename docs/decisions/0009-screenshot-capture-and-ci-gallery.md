@@ -7,7 +7,7 @@
   [`0006-macos-appkit-wkwebview-backend.md`](0006-macos-appkit-wkwebview-backend.md)、
   [`../architecture/zts-webview-backends.md`](../architecture/zts-webview-backends.md)、
   [`../environment/github-actions.md`](../environment/github-actions.md)、
-  [`../tasks/M5-04-ci-screenshot-matrix.md`](../tasks/M5-04-ci-screenshot-matrix.md)
+  [`../tasks/archive/M5-04-ci-screenshot-matrix.md`](../tasks/archive/M5-04-ci-screenshot-matrix.md)
 
 ---
 

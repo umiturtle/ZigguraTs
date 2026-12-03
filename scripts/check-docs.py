@@ -129,6 +129,20 @@ for path in sorted(glob.glob("docs/tasks/*.md")):
         if not re.search(rf"^- \*\*{re.escape(key)}\*\*:\s*.+$", content, re.M):
             errors.append(f"{path}: missing required header field '- **{key}**: ...'")
 
+# Finished shards live in `docs/tasks/archive/` so `status.sh` only lists live work. Their links
+# are still checked below (`docs/**/*.md` is recursive); here we only pin which side each one is on.
+TASK_STATUS_RE = re.compile(r"^-? *\**Status\**:\s*`?([a-z_]+)`?", re.M)
+for path in sorted(glob.glob("docs/tasks/*.md")) + sorted(glob.glob("docs/tasks/archive/*.md")):
+    if os.path.basename(path) == "TEMPLATE.md":
+        continue
+    m = TASK_STATUS_RE.search(open(path, encoding="utf-8").read())
+    status = m.group(1) if m else None
+    archived = os.path.dirname(path).endswith("archive")
+    if archived and status != "done":
+        errors.append(f"{path}: archived task shard must be `done` (found {status!r}); move it back to docs/tasks/")
+    if not archived and status == "done":
+        errors.append(f"{path}: `done` task shard must be moved to docs/tasks/archive/")
+
 # ---------------------------------------------------------------------------
 # 2. Links
 # ---------------------------------------------------------------------------
@@ -1223,11 +1237,11 @@ def r17_enum_names(path, name):
 
 # (a) The two enums are the same names in the same order: `DesktopRuntime` converts by ordinal.
 webview_kinds = r17_enum_names("src/webview/types.zig", "WindowStateKind")
-native_kinds = r17_enum_names("src/tauri/window.zig", "NativeStateKind")
+native_kinds = r17_enum_names("src/tauri/window_types.zig", "NativeStateKind")
 if tuple(webview_kinds) != R17_STATE_KINDS:
     errors.append("src/webview/types.zig: WindowStateKind order changed (rule 17)")
 if tuple(native_kinds) != R17_STATE_KINDS:
-    errors.append("src/tauri/window.zig: NativeStateKind order diverged from WindowStateKind (rule 17)")
+    errors.append("src/tauri/window_types.zig: NativeStateKind order diverged from WindowStateKind (rule 17)")
 
 # (b) C ABI ordinals in the Cocoa shim match the Zig enum 0..9.
 shim = r17_read("src/webview/macos_shim.m")
@@ -1282,9 +1296,9 @@ r17_require(
 r17_require("src/core/host.zig", "applyWindowExtras", "WindowExtrasSnapshot", "extras_log")
 for path in R17_HOSTS[1:]:
     r17_require(path, "applyWindowExtras")
-r17_require(
-    "src/tauri/window.zig", "extrasSnapshot", "t.host.applyWindowExtras", "applyNativeState",
-)
+# `window.zig` is a re-export facade; the setter plumbing and the registry live in siblings.
+r17_require("src/tauri/window_support.zig", "extrasSnapshot", "t.host.applyWindowExtras")
+r17_require("src/tauri/window_registry.zig", "applyNativeState")
 
 # Zig 0.17 removed `Allocator.dupeZ`; the Linux/macOS backends are only compiled on their own
 # OS CI jobs, so a local Linux run would NOT catch it. Pin the allowed API here.

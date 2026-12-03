@@ -2,7 +2,7 @@
 
 - **日付**: 2026-10-23
 - **ステータス**: 採択（Accepted）
-- **関連タスク**: [`M2-01`](../tasks/M2-01-ssg-and-wasm-runtime.md)
+- **関連タスク**: [`M2-01`](../tasks/archive/M2-01-ssg-and-wasm-runtime.md)
 
 ---
 

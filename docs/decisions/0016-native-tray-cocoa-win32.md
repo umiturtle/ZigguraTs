@@ -2,7 +2,7 @@
 
 - **Status**: Accepted（`M4-06`）
 - **Date**: 2026-10-29
-- **関連**: [`../tasks/M4-06-native-tray-cocoa-win32.md`](../tasks/M4-06-native-tray-cocoa-win32.md)、
+- **関連**: [`../tasks/archive/M4-06-native-tray-cocoa-win32.md`](../tasks/archive/M4-06-native-tray-cocoa-win32.md)、
   [`../architecture/tauri-menu-tray.md`](../architecture/tauri-menu-tray.md) §5、
   [`0015-native-menu-cocoa-win32.md`](0015-native-menu-cocoa-win32.md)、
   [`0013-menu-and-tray-backends.md`](0013-menu-and-tray-backends.md)
