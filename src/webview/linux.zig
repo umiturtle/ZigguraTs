@@ -111,8 +111,8 @@ fn cancelWebKitRequest(req_ptr: *c.WebKitURISchemeRequest) void {
 }
 
 /// GTK3 + WebKit2GTK 4.1 backend, bound through hand-written `extern` declarations (no `@cImport`, so
-/// the build needs no clang at compile time). Requires a display; without one `Backend.init` falls back
-/// to `HeadlessMock` unless `.native` was requested explicitly.
+/// the build needs no clang at compile time). Requires a display; without one `Engine.init(.auto)`
+/// falls back to `HeadlessMock` if it was compiled in.
 pub const LinuxGtkBackend = struct {
     /// fan out one OS-originated window-state change. A missing handler is a no-op,
     /// so backends can emit unconditionally from native callbacks.

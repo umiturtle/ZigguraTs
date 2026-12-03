@@ -19,9 +19,9 @@ version was verified consistent with the implementation. The source of truth is
 
 - **Verified version**: `ziggurats 0.1.0` / Zig `0.17.1`
 - **Verified on**: `2026-12-03`
-- **Base commit**: `ad26796` (HEAD when verification began; the sha256 below identifies the implementation)
+- **Base commit**: `9907b96` (HEAD when verification began; the sha256 below identifies the implementation)
 - **Verified with**: `python3 scripts/check-docs.py` · `python3 scripts/gen-framework-tutorials.py --check` · `./zigw docs-check` · `./zigw quick-test` · `./zigw test -Mroot=src/cli/mod.zig` · `./zigw fmt --check src/ build.zig build.zig.zon`
-- **Implementation hash**: `baed28711c34d6e666fd205c951a1216b587f24b3559244bad3af9d469172e05`
+- **Implementation hash**: `90f343645a7d1294571a9af7139e1321a3de18ad800ab44de5ae4642ae5d27d9`
 
 Implementation files compared: `build.zig`, `build.zig.zon`, `src/cli/args.zig`, `src/cli/main.zig`, `src/cli/template.zig`, `src/docsite/main.zig`, `src/docsite/learn_path.zig`, `src/docsite/i18n.zig`, `src/docsite/site.zig`, `src/docsite/frameworks.zig`, `src/docsite/frameworks.json`, `src/docsite/assets/site.js`, `src/docsite/assets/site.css`, `scripts/check-docs.py`, `scripts/gen-framework-tutorials.py`
 
@@ -77,7 +77,7 @@ Implementation files compared: `build.zig`, `build.zig.zon`, `src/cli/args.zig`,
 | `docs/reference/tauri-internals.md` | `docs/reference/tauri-internals.en.md` | 2026-10-21 | 0.1.0 |
 | `docs/reference/tauri-usage.md` | `docs/reference/tauri-usage.en.md` | 2026-10-21 | 0.1.0 |
 | `examples/c_embed/README.md` | `examples/c_embed/README.en.md` | 2026-10-21 | 0.1.0 |
-| `examples/counter/README.md` | `examples/counter/README.en.md` | 2026-10-21 | 0.1.0 |
+| `examples/counter/README.md` | `examples/counter/README.en.md` | 2026-12-03 | 0.1.0 |
 | `examples/frameworks/README.md` | `examples/frameworks/README.en.md` | 2026-10-21 | 0.1.0 |
 | `examples/gallery/README.md` | `examples/gallery/README.en.md` | 2026-10-21 | 0.1.0 |
 

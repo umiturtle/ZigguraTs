@@ -16,14 +16,18 @@ pub const types = @import("types.zig");
 pub const WindowExtrasSnapshot = types.WindowExtrasSnapshot;
 pub const WindowCreationOptions = types.WindowCreationOptions;
 pub const pending = @import("pending.zig");
-pub const mock = @import("mock.zig");
+/// Whether `Engine` can use the in-memory backend and its deterministic screenshot encoder.
+pub const has_headless_mock = webview_options.enable_headless_mock;
+/// The in-memory backend module, or an empty struct when the mock was not compiled in.
+pub const mock = if (has_headless_mock) @import("mock.zig") else struct {};
 pub const c_api = @import("c_api.zig");
-pub const png = @import("png.zig");
+/// PNG header inspection, plus the test-image encoder when the headless mock is enabled.
+pub const png = if (has_headless_mock) @import("png.zig") else @import("png_header.zig");
 
 comptime {
-    // Force Zig's lazy semantic analyzer to emit all `export fn zts_webview_*` C ABI symbols
-    // when building `zts_webview` as a standalone static/shared C library (`.a` / `.so` / `.dll` / `.dylib`).
-    _ = c_api;
+    // Only the C ABI library forces emission of the flat C entry points. Zig consumers can
+    // use Engine directly without linking the exported wrappers.
+    if (webview_options.export_c_api) _ = c_api;
 }
 
 pub const coords = @import("coords.zig");
@@ -74,13 +78,14 @@ pub const WindowStateHandler = types.WindowStateHandler;
 pub const WindowConfig = types.WindowConfig;
 pub const Capture = types.Capture;
 pub const CaptureFormat = types.CaptureFormat;
-pub const HeadlessMock = mock.HeadlessMock;
+/// The mock engine type, or `noreturn` when `has_headless_mock` is false.
+pub const HeadlessMock = if (has_headless_mock) mock.HeadlessMock else noreturn;
 
 /// Runtime-selectable WebView engine wrapping either the native OS WebView (`LinuxGtkBackend`)
 /// or the zero-dependency in-memory `HeadlessMock`.
 pub const Engine = union(enum) {
     /// Pure-Zig engine: no display server, deterministic screenshots.
-    headless_mock: *HeadlessMock,
+    headless_mock: if (has_headless_mock) *HeadlessMock else noreturn,
     /// GTK3 + WebKitGTK backend (only reachable when the build enables GTK).
     linux_gtk: if (has_native_gtk) *linux.LinuxGtkBackend else noreturn,
     /// AppKit + WKWebView backend.
@@ -88,62 +93,41 @@ pub const Engine = union(enum) {
     /// Win32 + WebView2 backend.
     windows_webview2: if (has_native_windows) *windows.WindowsWebView2Backend else noreturn,
 
-    /// Creates the requested backend; `.auto` falls back to the mock when there is no display.
+    /// Creates the requested backend; `.auto` falls back to the mock when there is no display
+    /// or no native backend, but only if the mock is included in this build.
     pub fn init(allocator: Allocator, io: Io, kind: BackendKind) WebviewError!Engine {
         switch (kind) {
-            .headless_mock => {
-                const m = allocator.create(HeadlessMock) catch return error.OutOfMemory;
-                m.* = HeadlessMock.init(allocator, io);
-                return .{ .headless_mock = m };
-            },
-            .native => {
-                if (comptime has_native_gtk) {
-                    return .{ .linux_gtk = try linux.LinuxGtkBackend.init(allocator, io) };
-                }
-                if (comptime has_native_macos) {
-                    return .{ .macos_wk = try macos.MacOsBackend.init(allocator, io) };
-                }
-                if (comptime has_native_windows) {
-                    return .{ .windows_webview2 = try windows.WindowsWebView2Backend.init(allocator, io) };
-                }
-                return error.Unsupported;
-            },
+            .headless_mock => return initMock(allocator, io),
+            .native => return initNative(allocator, io),
             .auto => {
-                if (comptime has_native_gtk) {
-                    if (linux.LinuxGtkBackend.init(allocator, io)) |gtk_backend| {
-                        return .{ .linux_gtk = gtk_backend };
-                    } else |err| switch (err) {
-                        error.DisplayUnavailable => {},
-                        else => return err,
-                    }
-                }
-                if (comptime has_native_macos) {
-                    if (macos.MacOsBackend.init(allocator, io)) |mac_b| {
-                        return .{ .macos_wk = mac_b };
-                    } else |err| switch (err) {
-                        error.DisplayUnavailable => {},
-                        else => return err,
-                    }
-                }
-                if (comptime has_native_windows) {
-                    if (windows.WindowsWebView2Backend.init(allocator, io)) |win_b| {
-                        return .{ .windows_webview2 = win_b };
-                    } else |err| switch (err) {
-                        error.DisplayUnavailable => {},
-                        else => return err,
-                    }
-                }
-                const m = allocator.create(HeadlessMock) catch return error.OutOfMemory;
-                m.* = HeadlessMock.init(allocator, io);
-                return .{ .headless_mock = m };
+                if (comptime !has_headless_mock) return initNative(allocator, io);
+                if (comptime !(has_native_gtk or has_native_macos or has_native_windows)) return initMock(allocator, io);
+                return initNative(allocator, io) catch |err| switch (err) {
+                    error.DisplayUnavailable => initMock(allocator, io),
+                    else => err,
+                };
             },
         }
+    }
+
+    fn initMock(allocator: Allocator, io: Io) WebviewError!Engine {
+        if (comptime !has_headless_mock) return error.Unsupported;
+        const m = allocator.create(HeadlessMock) catch return error.OutOfMemory;
+        m.* = HeadlessMock.init(allocator, io);
+        return .{ .headless_mock = m };
+    }
+
+    fn initNative(allocator: Allocator, io: Io) WebviewError!Engine {
+        if (comptime has_native_gtk) return .{ .linux_gtk = try linux.LinuxGtkBackend.init(allocator, io) };
+        if (comptime has_native_macos) return .{ .macos_wk = try macos.MacOsBackend.init(allocator, io) };
+        if (comptime has_native_windows) return .{ .windows_webview2 = try windows.WindowsWebView2Backend.init(allocator, io) };
+        return error.Unsupported;
     }
 
     /// Tears the backend down and frees its state.
     pub fn deinit(self: *Engine) void {
         switch (self.*) {
-            .headless_mock => |m| {
+            .headless_mock => |m| if (comptime has_headless_mock) {
                 const alloc = m.allocator;
                 m.deinit();
                 alloc.destroy(m);
@@ -185,16 +169,7 @@ pub const Engine = union(enum) {
     /// Registers the receiver for `window.__zts.postMessage` from page JS.
     pub fn setMessageHandler(self: *Engine, handler: ?MessageHandler) void {
         switch (self.*) {
-            .headless_mock => |m| m.message_handler = handler,
-            .linux_gtk => |b| if (comptime has_native_gtk) {
-                b.message_handler = handler;
-            },
-            .macos_wk => |b| if (comptime has_native_macos) {
-                b.message_handler = handler;
-            },
-            .windows_webview2 => |b| if (comptime has_native_windows) {
-                b.message_handler = handler;
-            },
+            inline else => |b| b.message_handler = handler,
         }
     }
 
@@ -203,32 +178,14 @@ pub const Engine = union(enum) {
     /// upper-layer registry on Linux, macOS, Windows and in headless tests alike.
     pub fn setWindowStateHandler(self: *Engine, handler: ?WindowStateHandler) void {
         switch (self.*) {
-            .headless_mock => |m| m.state_handler = handler,
-            .linux_gtk => |b| if (comptime has_native_gtk) {
-                b.state_handler = handler;
-            },
-            .macos_wk => |b| if (comptime has_native_macos) {
-                b.state_handler = handler;
-            },
-            .windows_webview2 => |b| if (comptime has_native_windows) {
-                b.state_handler = handler;
-            },
+            inline else => |b| b.state_handler = handler,
         }
     }
 
     /// Registers the receiver for user-initiated window closes.
     pub fn setCloseHandler(self: *Engine, handler: ?CloseHandler) void {
         switch (self.*) {
-            .headless_mock => |m| m.close_handler = handler,
-            .linux_gtk => |b| if (comptime has_native_gtk) {
-                b.close_handler = handler;
-            },
-            .macos_wk => |b| if (comptime has_native_macos) {
-                b.close_handler = handler;
-            },
-            .windows_webview2 => |b| if (comptime has_native_windows) {
-                b.close_handler = handler;
-            },
+            inline else => |b| b.close_handler = handler,
         }
     }
 
@@ -316,7 +273,10 @@ pub const Engine = union(enum) {
     /// The native window/view pointer, for embedding; `null` when there is none.
     pub fn nativeHandle(self: *Engine, win_id: WindowId) ?*anyopaque {
         return switch (self.*) {
-            .headless_mock => |m| if (m.windows.getPtr(win_id)) |w| w.parent_native_handle else null,
+            .headless_mock => |m| if (comptime has_headless_mock)
+                (if (m.windows.getPtr(win_id)) |w| w.parent_native_handle else null)
+            else
+                unreachable,
             .linux_gtk => |b| if (comptime has_native_gtk) b.nativeHandle(win_id) else unreachable,
             .macos_wk => |b| if (comptime has_native_macos) b.nativeHandle(win_id) else unreachable,
             .windows_webview2 => |b| if (comptime has_native_windows) b.nativeHandle(win_id) else unreachable,
@@ -494,6 +454,15 @@ pub const Engine = union(enum) {
         };
     }
 };
+
+test "Engine.auto uses the mock when no native backend was compiled in" {
+    if (has_native_gtk or has_native_macos or has_native_windows) return error.SkipZigTest;
+
+    var engine = try Engine.init(std.testing.allocator, std.testing.io, .auto);
+    defer engine.deinit();
+    try std.testing.expect(engine == .headless_mock);
+    try std.testing.expectError(error.Unsupported, Engine.init(std.testing.allocator, std.testing.io, .native));
+}
 
 test {
     _ = types;

@@ -246,7 +246,9 @@ const build_zig =
     \\pub fn build(b: *std.Build) void {
     \\    const target = b.standardTargetOptions(.{});
     \\    const optimize = b.standardOptimizeOption(.{});
-    \\    const dep = b.dependency("z_ts", .{ .target = target, .optimize = optimize });
+    \\    const strip: ?bool = if (optimize == .small or optimize == .fast) true else null;
+    \\    const headless_mock = b.option(bool, "headless-mock", "Override the z_ts headless mock default");
+    \\    const dep = b.dependency("z_ts", .{ .target = target, .optimize = optimize, .@"headless-mock" = headless_mock });
     \\
     \\    // `M5-01`: the front end embedder is shared, so drive it through its source file
     \\    // (a build script cannot `@import` a module that lives in another build root).
@@ -267,15 +269,19 @@ const build_zig =
     \\        .root_source_file = assets_dir.path(b, "assets_manifest.zig"),
     \\        .target = target,
     \\        .optimize = optimize,
+    \\        .strip = strip,
     \\        .imports = &.{.{ .name = "zts_web", .module = dep.module("zts_web") }},
     \\    });
+    \\    if (optimize == .small and target.result.os.tag != .windows) frontend.unwind_tables = .none;
     \\
     \\    const app = b.createModule(.{
     \\        .root_source_file = b.path("src/main.zig"),
     \\        .target = target,
     \\        .optimize = optimize,
+    \\        .strip = strip,
     \\        .imports = &.{.{ .name = "embedded_frontend", .module = frontend }},
     \\    });
+    \\    if (optimize == .small and target.result.os.tag != .windows) app.unwind_tables = .none;
     \\    const exe = b.addExecutable(.{ .name = "{{NAME}}", .root_module = app });
     \\    b.installArtifact(exe);
     \\
@@ -436,6 +442,9 @@ test "scaffold is deterministic and every placeholder is substituted" {
     try testing.expect(std.mem.indexOf(u8, build_zig_source, "embed_main.zig") != null);
     try testing.expect(std.mem.indexOf(u8, build_zig_source, "embedded_frontend") != null);
     try testing.expect(std.mem.indexOf(u8, build_zig_source, ".name = \"demo_app_embed\"") != null);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, build_zig_source, ".strip = strip"));
+    try testing.expect(std.mem.indexOf(u8, build_zig_source, "if (optimize == .small and target.result.os.tag != .windows) frontend.unwind_tables = .none;") != null);
+    try testing.expect(std.mem.indexOf(u8, build_zig_source, "if (optimize == .small and target.result.os.tag != .windows) app.unwind_tables = .none;") != null);
     // `zts dev` looks for this step via `zig build --list-steps`; without it, the dev loop would
     // silently fall back to a full build (slower, but still correct).
     try testing.expect(std.mem.indexOf(u8, build_zig_source, "b.step(\"check\"") != null);

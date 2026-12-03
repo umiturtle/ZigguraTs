@@ -148,7 +148,13 @@ if [[ "${1:-}" == "quick-test" ]]; then
   mkdir -p .zig-cache
   AGORA_ROOT="$(resolve_agora_root)"
   AGORA_CORE="${AGORA_ROOT}/src/core/root.zig"
-  printf 'pub const enable_gtk = false;\npub const enable_macos = false;\npub const enable_windows = false;\n' > .zig-cache/quick_webview_options.zig
+  cat > .zig-cache/quick_webview_options.zig <<'EOF'
+pub const enable_gtk = false;
+pub const enable_macos = false;
+pub const enable_windows = false;
+pub const enable_headless_mock = true;
+pub const export_c_api = false;
+EOF
   TAURI_DEPS=(
     -Magora_core="$AGORA_CORE"
     --dep agora_core -Mzts_foundation=src/core/foundation.zig
