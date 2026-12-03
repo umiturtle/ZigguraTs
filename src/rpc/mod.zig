@@ -69,4 +69,5 @@ test {
     _ = schema;
     _ = tsgen;
     _ = types;
+    _ = @import("codec_edge_test.zig");
 }

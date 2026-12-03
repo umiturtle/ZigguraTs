@@ -4,7 +4,7 @@
   "src/bridge/server.zig": 877,
   "src/cli/main.zig": 1202,
   "src/rpc/tsgen.zig": 976,
-  "src/tauri/acl.zig": 1125,
+  "src/tauri/acl.zig": 868,
   "src/tauri/config_import.zig": 1176,
   "src/tauri/dialog/mod.zig": 896,
   "src/tauri/fs/commands.zig": 1148,
