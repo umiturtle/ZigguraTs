@@ -464,7 +464,12 @@ pub const Policy = struct {
     /// `{"identifier":"fs:allow-read","allow":[{"path":"$APPDATA/**"}]}` would grant *every* path.
     pub fn authorizeCtx(userdata: ?*anyopaque, ctx: *rpc.Ctx, command: []const u8) bool {
         const self: *Policy = @ptrCast(@alignCast(userdata orelse return false));
-        const window = windowLabelOf(ctx);
+        return self.authorizeCall(ctx, command, windowLabelOf(ctx));
+    }
+
+    /// Authorizes an IPC command for an already-resolved window label and attaches its scopes.
+    /// The protocol adapter uses this when native window ids are resolved outside `rpc.Ctx`.
+    pub fn authorizeCall(self: *const Policy, ctx: *rpc.Ctx, command: []const u8, window: []const u8) bool {
         if (!self.allows(command, window, ctx.origin)) return false;
         ctx.acl_scope_json = self.scopeJsonFor(ctx.scratch, command, window, ctx.origin) catch return false;
         return true;
@@ -808,6 +813,35 @@ test "policy resolves referenced and inline capabilities, and fails closed" {
     // Platform filtering is injectable.
     policy.withPlatform(.windows);
     try testing.expect(policy.allows("plugin:fs|read_text_file", "main", "tauri://localhost"));
+}
+
+test "authorizeCall enforces allow deny window scope and attaches only the matching scope" {
+    var policy = try Policy.init(testing.allocator, .{
+        .files = &.{.{ .file_name = "acl.json", .json =
+        \\[
+        \\  {"identifier":"allow-scoped","windows":["main"],"permissions":[{"identifier":"fs:allow-read-text-file","allow":[{"path":"$APPDATA/**"}]}]},
+        \\  {"identifier":"deny-secret","windows":["main"],"permissions":["fs:deny-read-text-file"]}
+        \\]
+        }},
+    });
+    defer policy.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var ctx = rpc.Ctx.init(testing.io, arena.allocator());
+    ctx.origin = "tauri://localhost";
+    try testing.expect(!policy.authorizeCall(&ctx, "plugin:fs|read_text_file", "main"));
+    try testing.expectEqualStrings("", ctx.acl_scope_json);
+
+    // The explicit deny takes precedence over an allow from the same matching window.
+    var allow_only = try Policy.init(testing.allocator, .{
+        .files = &.{.{ .file_name = "allow.json", .json = "{\"identifier\":\"allow\",\"windows\":[\"main\"],\"permissions\":[{\"identifier\":\"fs:allow-read-text-file\",\"allow\":[{\"path\":\"$APPDATA/**\"}]}]}" }},
+    });
+    defer allow_only.deinit();
+    try testing.expect(!allow_only.authorizeCall(&ctx, "plugin:fs|read_text_file", "settings"));
+    try testing.expect(allow_only.authorizeCall(&ctx, "plugin:fs|read_text_file", "main"));
+    try testing.expect(scopeAllowsPath(&ctx, "$APPDATA/config.json"));
+    try testing.expect(!scopeAllowsPath(&ctx, "$HOME/secret"));
 }
 
 test "policy rejects a dangling capability reference" {
