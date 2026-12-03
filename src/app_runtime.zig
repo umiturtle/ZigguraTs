@@ -373,6 +373,7 @@ test "DesktopRuntime + HeadlessMock runs end-to-end Tauri v2 custom commands, Ch
         .tauri_resources = &rt.plugins.resources,
         .tauri_menu = &rt.plugins.menu_state,
         .tauri_tray = &rt.plugins.tray_state,
+        .tauri_image = &rt.plugins.image,
     });
     rt.setRpcHandler(bound.handler());
 
@@ -414,6 +415,43 @@ test "DesktopRuntime + HeadlessMock runs end-to-end Tauri v2 custom commands, Ch
     try testing.expectEqualStrings("3", mock.completed_records.items[1].body);
     // 3 indexed message frames + 1 end marker = 4 `evalJs` dispatches!
     try testing.expectEqual(evals_before + 4, mock.windows.getPtr(win_id).?.evaluated_scripts.items.len);
+
+    // 3. Exercise the upstream image resource wire contract through the same IPC route.
+    const pixels = [_]u8{ 255, 1, 2, 128, 3, 4, 5, 0 };
+    _ = try mock.simulateSchemeRequest(win_id, "POST", "ipc://localhost/plugin%3Aimage%7Cfrom_bytes", &auth_hdrs, "{\"bytes\":[255,1,2,128,3,4,5,0],\"width\":2,\"height\":1}");
+    _ = rt.step(.poll);
+    const created = mock.completed_records.items[2];
+    try testing.expectEqual(@as(u16, 200), created.status_code);
+    const rid = try std.fmt.parseInt(u53, created.body, 10);
+    var rid_buf: [64]u8 = undefined;
+    const rid_payload = try std.fmt.bufPrint(&rid_buf, "{{\"rid\":{d}}}", .{rid});
+    var icon_buf: [80]u8 = undefined;
+    const icon_payload = try std.fmt.bufPrint(&icon_buf, "{{\"label\":\"main\",\"value\":{d}}}", .{rid});
+    const calls = [_]struct { command: []const u8, payload: []const u8, expected: ?[]const u8 = null }{
+        .{ .command = "plugin%3Aimage%7Crgba", .payload = rid_payload, .expected = "[255,1,2,128,3,4,5,0]" },
+        .{ .command = "plugin%3Aimage%7Csize", .payload = rid_payload, .expected = "{\"width\":2,\"height\":1}" },
+        .{ .command = "plugin%3Awindow%7Cset_icon", .payload = icon_payload },
+        .{ .command = "plugin%3Aresources%7Cclose", .payload = rid_payload },
+        .{ .command = "plugin%3Awindow%7Cset_shadow", .payload = "{\"value\":false}" },
+    };
+    for (calls, 3..) |call, index| {
+        var path_buf: [120]u8 = undefined;
+        const uri = try std.fmt.bufPrint(&path_buf, "ipc://localhost/{s}", .{call.command});
+        _ = try mock.simulateSchemeRequest(win_id, "POST", uri, &auth_hdrs, call.payload);
+        _ = rt.step(.poll);
+        const response = mock.completed_records.items[index];
+        try testing.expectEqual(@as(u16, 200), response.status_code);
+        if (call.expected) |expected| try testing.expectEqualStrings(expected, response.body);
+    }
+    const state = mock.windows.getPtr(win_id).?;
+    try testing.expectEqualSlices(u8, &pixels, state.extras.icon_rgba.?);
+    try testing.expectEqual(@as(u32, 2), state.extras.icon_width);
+    try testing.expectEqual(@as(u32, 1), state.extras.icon_height);
+    try testing.expectError(error.BadImageId, rt.plugins.image.copyForRid(rid, testing.allocator));
+    _ = try mock.simulateSchemeRequest(win_id, "POST", "ipc://localhost/plugin%3Awindow%7Cset_icon", &auth_hdrs, "{\"value\":null}");
+    _ = rt.step(.poll);
+    try testing.expectEqual(@as(u16, 200), mock.completed_records.items[8].status_code);
+    try testing.expectEqual(@as(?[]const u8, null), state.extras.icon_rgba);
 }
 
 test "P0-1: JS WebviewWindow creation goes through the runtime factory and injects its own bootstrap" {
@@ -429,6 +467,7 @@ test "P0-1: JS WebviewWindow creation goes through the runtime factory and injec
         .tauri_resources = &rt.plugins.resources,
         .tauri_menu = &rt.plugins.menu_state,
         .tauri_tray = &rt.plugins.tray_state,
+        .tauri_image = &rt.plugins.image,
     });
     rt.setRpcHandler(bound.handler());
     const main = try rt.openWindow(.{ .label = "main" });

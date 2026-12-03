@@ -35,6 +35,7 @@ const LinuxWindow = struct {
     destroyed_by_signal: bool = false,
     /// last complete P1 #8 intent snapshot received from `core.Host`.
     extras: types.WindowExtrasSnapshot = .{},
+    applied_icon_hash: ?u64 = null,
     /// scalar record of every `WindowConfig` option applied at creation.
     creation: types.WindowCreationOptions = .{},
 };
@@ -1161,6 +1162,38 @@ pub const LinuxGtkBackend = struct {
         c.gdk_window_input_shape_combine_region(gdk_window, empty, 0, 0);
     }
 
+    /// `plugin:window|set_icon`: copies packed RGBA8 pixels into a freshly allocated `GdkPixbuf`
+    /// (`gdk_pixbuf_new`) and installs it with `gtk_window_set_icon`.
+    ///
+    /// The snapshot's bytes are borrowed for this synchronous call only, so the pixels are copied
+    /// into memory GDK owns; GTK refs the pixbuf and nothing keeps pointing into Zig memory. GTK
+    /// uses the toplevel's icon for the taskbar / window list (`_NET_WM_ICON`) and the WM
+    /// decoration, which is exactly `tao`'s `set_icon` on Linux.
+    fn applyWindowIcon(top: *c.GtkWidget, rgba: []const u8, width: u32, height: u32) bool {
+        if (width == 0 or height == 0) return false;
+        if (width > std.math.maxInt(c_int) / 4 or height > std.math.maxInt(c_int)) return false;
+        const row_bytes: usize = @as(usize, width) * 4;
+        if (rgba.len / row_bytes != height or rgba.len % row_bytes != 0) return false;
+
+        const pixbuf = c.gdk_pixbuf_new(
+            c.GDK_COLORSPACE_RGB,
+            1, // has_alpha
+            8, // bits_per_sample
+            @intCast(width),
+            @intCast(height),
+        ) orelse return false;
+        defer c.g_object_unref(pixbuf);
+
+        const pixels = c.gdk_pixbuf_get_pixels(pixbuf);
+        const stride: usize = @intCast(c.gdk_pixbuf_get_rowstride(pixbuf));
+        var y: usize = 0;
+        while (y < height) : (y += 1) {
+            @memcpy(pixels[y * stride ..][0..row_bytes], rgba[y * row_bytes ..][0..row_bytes]);
+        }
+        c.gtk_window_set_icon(@ptrCast(top), pixbuf);
+        return true;
+    }
+
     /// Prepares a toplevel for a translucent WebView background. `gtk_widget_set_visual` only has
     /// an effect before realization; once realized we keep the existing visual.
     fn enableWindowTransparency(widget: *c.GtkWidget) void {
@@ -1198,6 +1231,7 @@ pub const LinuxGtkBackend = struct {
         const w = self.windows.getPtr(win_id) orelse return error.WindowNotFound;
         const prev = w.extras;
         w.extras = extras;
+        w.extras.icon_rgba = null;
 
         // App-wide `GtkSettings` preference; GTK 3 cannot theme one window independently.
         applyThemePreference(extras.theme);
@@ -1248,6 +1282,22 @@ pub const LinuxGtkBackend = struct {
             if (extras.visible_on_all_workspaces) c.gtk_window_stick(win) else c.gtk_window_unstick(win);
             // Every non-`none` attention level maps to the same WM urgency hint on Linux.
             c.gtk_window_set_urgency_hint(win, if (extras.user_attention != .none) 1 else 0);
+
+            // Avoid allocating a second pixbuf for an icon already installed on this window.
+            if (extras.icon_update) {
+                if (extras.icon_rgba) |rgba| {
+                    if (w.applied_icon_hash != extras.icon_hash) {
+                        if (!applyWindowIcon(top, rgba, extras.icon_width, extras.icon_height)) return error.PlatformFailure;
+                        w.applied_icon_hash = extras.icon_hash;
+                    }
+                } else if (w.applied_icon_hash != null) {
+                    c.gtk_window_set_icon(win, null);
+                    w.applied_icon_hash = null;
+                }
+            }
+        } else if (extras.icon_update) {
+            // Embedded WebViews do not own a GtkWindow; the host controls its icon.
+            return error.Unsupported;
         }
     }
 

@@ -181,6 +181,7 @@ pub const Spec = struct {
             .tauri_resources = &plugins.resources,
             .tauri_menu = &plugins.menu_state,
             .tauri_tray = &plugins.tray_state,
+            .tauri_image = &plugins.image,
         });
     }
 };

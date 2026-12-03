@@ -111,6 +111,9 @@ const WinWindow = struct {
     token_close: i64 = 0,
     /// last complete P1 #8 intent snapshot received from `core.Host`.
     extras: types.WindowExtrasSnapshot = .{},
+    /// Owned icon installed in both WM_SETICON slots. Win32 does not take ownership.
+    window_icon: ?win32.HICON = null,
+    applied_icon_hash: ?u64 = null,
     /// scalar record of every `WindowConfig` option applied at creation.
     creation: types.WindowCreationOptions = .{},
 };
@@ -401,6 +404,54 @@ fn createBadgeIcon(count: u32) ?win32.HICON {
 
     const icon_info = win32.ICONINFO{ .fIcon = win32.TRUE, .hbmMask = mask, .hbmColor = color };
     return win32.CreateIconIndirect(&icon_info);
+}
+
+/// Converts RGBA8 into a top-down, premultiplied BGRA DIB plus the monochrome AND mask.
+/// `CreateIconIndirect` copies both bitmaps, so they can be deleted before returning the icon.
+fn createWindowIcon(allocator: Allocator, rgba: []const u8, width: u32, height: u32) types.WebviewError!win32.HICON {
+    if (width == 0 or height == 0 or width > std.math.maxInt(i32) / 4 or height > std.math.maxInt(i32)) return error.PlatformFailure;
+    const row_bytes = @as(usize, width) * 4;
+    if (rgba.len / row_bytes != height or rgba.len % row_bytes != 0) return error.PlatformFailure;
+    const info = win32.BITMAPV5HEADER{
+        .bV5Width = @intCast(width),
+        .bV5Height = -@as(i32, @intCast(height)),
+        .bV5BitCount = 32,
+        .bV5Compression = win32.BI_BITFIELDS,
+        .bV5RedMask = 0x00FF_0000,
+        .bV5GreenMask = 0x0000_FF00,
+        .bV5BlueMask = 0x0000_00FF,
+        .bV5AlphaMask = 0xFF00_0000,
+        .bV5CSType = win32.LCS_sRGB,
+    };
+    var raw_bits: ?*anyopaque = null;
+    const color = win32.CreateDIBSection(null, &info, win32.DIB_RGB_COLORS, &raw_bits, null, 0) orelse return error.PlatformFailure;
+    defer _ = win32.DeleteObject(color);
+    const bits: [*]u8 = @ptrCast(raw_bits orelse return error.PlatformFailure);
+    // `CreateBitmap` accepts word-aligned monochrome scanlines, with the high bit first.
+    const mask_stride = ((@as(usize, width) + 15) / 16) * 2;
+    const mask_bytes = try allocator.alloc(u8, mask_stride * height);
+    defer allocator.free(mask_bytes);
+    @memset(mask_bytes, 0);
+    for (0..height) |y| {
+        for (0..width) |x| {
+            const offset = y * row_bytes + x * 4;
+            const alpha: u16 = rgba[offset + 3];
+            for (0..3) |channel| bits[offset + channel] = @intCast((@as(u16, rgba[offset + (2 - channel)]) * alpha + 127) / 255);
+            bits[offset + 3] = @intCast(alpha);
+            if (alpha == 0) mask_bytes[y * mask_stride + x / 8] |= @as(u8, 0x80) >> @as(u3, @intCast(x % 8));
+        }
+    }
+    const mask = win32.CreateBitmap(@intCast(width), @intCast(height), 1, 1, mask_bytes.ptr) orelse return error.PlatformFailure;
+    defer _ = win32.DeleteObject(mask);
+    return win32.CreateIconIndirect(&.{ .fIcon = win32.TRUE, .hbmMask = mask, .hbmColor = color }) orelse error.PlatformFailure;
+}
+
+fn replaceWindowIcon(w: *WinWindow, icon: ?win32.HICON) void {
+    const param: win32.LPARAM = if (icon) |handle| @bitCast(@intFromPtr(handle)) else 0;
+    _ = win32.SendMessageW(w.hwnd, win32.WM_SETICON, win32.ICON_SMALL, param);
+    _ = win32.SendMessageW(w.hwnd, win32.WM_SETICON, win32.ICON_BIG, param);
+    if (w.window_icon) |old| _ = win32.DestroyIcon(old);
+    w.window_icon = icon;
 }
 
 const HandlerKind = enum(u32) { environment_ready, controller_ready, web_message, web_resource, window_close, capture_complete, noop };
@@ -1757,6 +1808,7 @@ pub const WindowsWebView2Backend = struct {
     }
 
     fn freeWindow(allocator: Allocator, w: *WinWindow) void {
+        if (w.window_icon) |icon| _ = win32.DestroyIcon(icon);
         if (w.title.len > 0) allocator.free(w.title);
         for (w.scripts.items) |s| allocator.free(s);
         w.scripts.deinit(allocator);
@@ -2129,6 +2181,20 @@ pub const WindowsWebView2Backend = struct {
         // not persistent state, so re-applying them on every unrelated setter would be wrong.
         const previous = w.extras;
         w.extras = extras;
+        w.extras.icon_rgba = null;
+
+        if (extras.icon_update) {
+            if (extras.icon_rgba) |rgba| {
+                if (w.applied_icon_hash != extras.icon_hash) {
+                    const icon = try createWindowIcon(self.allocator, rgba, extras.icon_width, extras.icon_height);
+                    replaceWindowIcon(w, icon);
+                    w.applied_icon_hash = extras.icon_hash;
+                }
+            } else if (w.window_icon != null) {
+                replaceWindowIcon(w, null);
+                w.applied_icon_hash = null;
+            }
+        }
 
         // -- theme: `system` reads the per-user AppsUseLightTheme preference --
         const wants_dark = themeIsDark(extras.theme);

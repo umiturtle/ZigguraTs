@@ -378,6 +378,7 @@ pub const RecordingHost = struct {
         self.windows.deinit(alloc);
         for (self.eval_log.items) |s| alloc.free(s);
         self.eval_log.deinit(alloc);
+        for (self.extras_log.items) |entry| if (entry.extras.icon_rgba) |rgba| alloc.free(rgba);
         self.extras_log.deinit(alloc);
     }
 
@@ -506,7 +507,10 @@ pub const RecordingHost = struct {
     fn onApplyWindowExtras(u: ?*anyopaque, win: WindowId, extras: WindowExtrasSnapshot) HostError!void {
         const self = cast(u);
         if (self.windows.getPtr(win) == null) return error.WindowNotFound;
-        try self.extras_log.append(self.allocator, .{ .win = win, .extras = extras });
+        var recorded = extras;
+        recorded.icon_rgba = if (extras.icon_rgba) |rgba| try self.allocator.dupe(u8, rgba) else null;
+        errdefer if (recorded.icon_rgba) |rgba| self.allocator.free(rgba);
+        try self.extras_log.append(self.allocator, .{ .win = win, .extras = recorded });
     }
 
     fn onStartDrag(u: ?*anyopaque, win: WindowId) HostError!void {
