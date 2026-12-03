@@ -218,7 +218,7 @@ try std.testing.expectEqualStrings(
     "{\"count\":0,\"step\":1,\"mutations\":0,\"mode\":\"desktop\"}", resp.body.slice());
 ```
 
-`resp.body` is an [`OwnedBytes`](../../../api/zts_foundation/owned_bytes.html#OwnedBytes). Large
+`resp.body` is an [`OwnedBytes`](../../../api/zts_foundation/foundation.html#OwnedBytes). Large
 responses are returned by reference to an internal buffer instead of being copied onto the stack,
 so **do not forget `deinit()`** (`defer` is enough).
 

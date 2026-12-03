@@ -607,11 +607,11 @@ pub fn isTaggedUnionWrapper(comptime T: type) bool {
 pub const Handle = core.Handle;
 
 /// Returns `true` if `T` is a 53-bit generational handle type (either `rpc.types.Handle(Tag)`
-/// or `core.HandlePool(T, Tag).Handle` implementing `toU53`/`fromU53` or `zts_handle_tag`).
+/// or `core.HandlePool(T, Tag).Handle` implementing `toU53`/`fromU53` or `handle_tag` / `zts_handle_tag`).
 pub fn isHandleType(comptime T: type) bool {
     const info = @typeInfo(T);
     if (info != .@"struct") return false;
-    if (@hasDecl(T, "zts_handle_tag")) return true;
+    if (@hasDecl(T, "handle_tag") or @hasDecl(T, "zts_handle_tag")) return true;
     if (@hasDecl(T, "zts_rpc_type") and @TypeOf(T.zts_rpc_type) == @TypeOf(.handle) and T.zts_rpc_type == .handle) {
         return true;
     }

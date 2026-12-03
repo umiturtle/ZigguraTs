@@ -6,7 +6,7 @@ set -euo pipefail
 # Arena chat sandboxes start with a fresh container filesystem on every new chat/branch.
 # Install ONLY the profile needed for your current task:
 #
-#   bash scripts/setup-toolchains.sh                # Minimal (default): Zig 0.17.0 only (~3.5s)
+#   bash scripts/setup-toolchains.sh                # Minimal (default): Zig 0.17.1 only (~3.5s)
 #   bash scripts/setup-toolchains.sh --submodules   # Also init shallow vendor/{tauri,wry,tao} (~3s)
 #   bash scripts/setup-toolchains.sh --sysroot      # Also install Debian 12 GTK3/WebKit2GTK sysroot (~8s)
 #   bash scripts/setup-toolchains.sh --rust         # Also install Rust 1.99.0 + rustfmt + clippy (~8s)
@@ -14,7 +14,7 @@ set -euo pipefail
 #   bash scripts/setup-toolchains.sh --verify       # Fast cold-cache C-ABI GTK3 + WebKit2GTK + Rust FFI link test (~5s)
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ZIG_VERSION="${ZIG_VERSION:-0.17.0}"
+ZIG_VERSION="${ZIG_VERSION:-0.17.1}"
 RUST_VERSION="${RUST_VERSION:-1.99.0}"
 RUST_ROOT="${RUST_ROOT:-/home/user/.local/toolchains/rust}"
 
@@ -50,7 +50,7 @@ trap cleanup EXIT
 
 echo "[setup] Ensuring Zig ${ZIG_VERSION}..."
 if [[ "$FORCE" == "1" ]]; then
-  rm -rf "/tmp/zts-toolchains/zig-${ZIG_VERSION}"
+  rm -rf "/tmp/umiturtle-zig/zig-${ZIG_VERSION}"
   sudo rm -f /usr/local/bin/zig 2>/dev/null || true
 fi
 "${REPO_ROOT}/zigw" version >/dev/null

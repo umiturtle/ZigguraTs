@@ -2,7 +2,7 @@
     .name = .gallery,
     .version = "0.1.0",
     .fingerprint = 0x472b783a7921d84b,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .z_ts = .{ .path = "../.." },
     },

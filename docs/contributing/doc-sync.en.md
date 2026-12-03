@@ -17,11 +17,11 @@ version was verified consistent with the implementation. The source of truth is
 
 ## Verified against
 
-- **Verified version**: `ziggurats 0.1.0` / Zig `0.17.0`
+- **Verified version**: `ziggurats 0.1.0` / Zig `0.17.1`
 - **Verified on**: `2026-12-03`
-- **Base commit**: `9be8ace` (HEAD when verification began; the sha256 below identifies the implementation)
+- **Base commit**: `ad26796` (HEAD when verification began; the sha256 below identifies the implementation)
 - **Verified with**: `python3 scripts/check-docs.py` · `python3 scripts/gen-framework-tutorials.py --check` · `./zigw docs-check` · `./zigw quick-test` · `./zigw test -Mroot=src/cli/mod.zig` · `./zigw fmt --check src/ build.zig build.zig.zon`
-- **Implementation hash**: `ceac57b2d2e7ebe5d21eb388d2d178b24b6825efaf6185c92fb2c969fdb08f08`
+- **Implementation hash**: `baed28711c34d6e666fd205c951a1216b587f24b3559244bad3af9d469172e05`
 
 Implementation files compared: `build.zig`, `build.zig.zon`, `src/cli/args.zig`, `src/cli/main.zig`, `src/cli/template.zig`, `src/docsite/main.zig`, `src/docsite/learn_path.zig`, `src/docsite/i18n.zig`, `src/docsite/site.zig`, `src/docsite/frameworks.zig`, `src/docsite/frameworks.json`, `src/docsite/assets/site.js`, `src/docsite/assets/site.css`, `scripts/check-docs.py`, `scripts/gen-framework-tutorials.py`
 
@@ -31,12 +31,12 @@ Implementation files compared: `build.zig`, `build.zig.zon`, `src/cli/args.zig`,
 |---|---|---|---|
 | `README.md` | `README.en.md` | 2026-10-21 | 0.1.0 |
 | `docs/INDEX.md` | `docs/INDEX.en.md` | 2026-11-15 | 0.1.0 |
-| `docs/contributing/README.md` | `docs/contributing/README.en.md` | 2026-10-21 | 0.1.0 |
+| `docs/contributing/README.md` | `docs/contributing/README.en.md` | 2026-12-03 | 0.1.0 |
 | `docs/contributing/doc-sync.md` | `docs/contributing/doc-sync.en.md` | 2026-10-21 | 0.1.0 |
 | `docs/contributing/gitflow.md` | `docs/contributing/gitflow.en.md` | 2026-11-15 | 0.1.0 |
 | `docs/contributing/jujutsu.md` | `docs/contributing/jujutsu.en.md` | 2026-11-15 | 0.1.0 |
 | `docs/contributing/repository-map.md` | `docs/contributing/repository-map.en.md` | 2026-10-21 | 0.1.0 |
-| `docs/contributing/troubleshooting.md` | `docs/contributing/troubleshooting.en.md` | 2026-10-21 | 0.1.0 |
+| `docs/contributing/troubleshooting.md` | `docs/contributing/troubleshooting.en.md` | 2026-12-03 | 0.1.0 |
 | `docs/contributing/writing-docs.md` | `docs/contributing/writing-docs.en.md` | 2026-10-21 | 0.1.0 |
 | `docs/glossary.md` | `docs/glossary.en.md` | 2026-10-21 | 0.1.0 |
 | `docs/learn/ja/concepts/architecture.md` | `docs/learn/en/concepts/architecture.md` | 2026-10-21 | 0.1.0 |
@@ -49,7 +49,7 @@ Implementation files compared: `build.zig`, `build.zig.zon`, `src/cli/args.zig`,
 | `docs/learn/ja/guides/migrate-from-tauri.md` | `docs/learn/en/guides/migrate-from-tauri.md` | 2026-10-21 | 0.1.0 |
 | `docs/learn/ja/guides/package.md` | `docs/learn/en/guides/package.md` | 2026-10-21 | 0.1.0 |
 | `docs/learn/ja/guides/plugins.md` | `docs/learn/en/guides/plugins.md` | 2026-10-21 | 0.1.0 |
-| `docs/learn/ja/guides/rpc.md` | `docs/learn/en/guides/rpc.md` | 2026-10-21 | 0.1.0 |
+| `docs/learn/ja/guides/rpc.md` | `docs/learn/en/guides/rpc.md` | 2026-12-03 | 0.1.0 |
 | `docs/learn/ja/guides/static-site.md` | `docs/learn/en/guides/static-site.md` | 2026-10-21 | 0.1.0 |
 | `docs/learn/ja/guides/troubleshooting.md` | `docs/learn/en/guides/troubleshooting.md` | 2026-10-21 | 0.1.0 |
 | `docs/learn/ja/index.md` | `docs/learn/en/index.md` | 2026-10-21 | 0.1.0 |
@@ -73,7 +73,7 @@ Implementation files compared: `build.zig`, `build.zig.zon`, `src/cli/args.zig`,
 | `docs/learn/ja/tutorials/index.md` | `docs/learn/en/tutorials/index.md` | 2026-10-21 | 0.1.0 |
 | `docs/learn/ja/tutorials/todo.md` | `docs/learn/en/tutorials/todo.md` | 2026-10-21 | 0.1.0 |
 | `docs/learn/ja/tutorials/ui.md` | `docs/learn/en/tutorials/ui.md` | 2026-10-21 | 0.1.0 |
-| `docs/reference/cli.md` | `docs/reference/cli.en.md` | 2026-10-21 | 0.1.0 |
+| `docs/reference/cli.md` | `docs/reference/cli.en.md` | 2026-12-03 | 0.1.0 |
 | `docs/reference/tauri-internals.md` | `docs/reference/tauri-internals.en.md` | 2026-10-21 | 0.1.0 |
 | `docs/reference/tauri-usage.md` | `docs/reference/tauri-usage.en.md` | 2026-10-21 | 0.1.0 |
 | `examples/c_embed/README.md` | `examples/c_embed/README.en.md` | 2026-10-21 | 0.1.0 |

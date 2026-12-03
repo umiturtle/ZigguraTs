@@ -217,7 +217,7 @@ try std.testing.expectEqualStrings(
     "{\"count\":0,\"step\":1,\"mutations\":0,\"mode\":\"desktop\"}", resp.body.slice());
 ```
 
-`resp.body` は [`OwnedBytes`](../../../api/zts_foundation/owned_bytes.html#OwnedBytes) です。
+`resp.body` は [`OwnedBytes`](../../../api/zts_foundation/foundation.html#OwnedBytes) です。
 大きい応答ではスタックにコピーせず、内部バッファを参照したまま返るので、
 **`deinit()` を忘れない**でください（`defer` で十分です）。
 

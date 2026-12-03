@@ -294,7 +294,7 @@ $ zts doctor                     # ソースからビルドした zts
 zts 0.1.0
   checkout     /home/you/Z-Ts
   z_ts         present
-  zig          /tmp/zts-toolchains/zig-0.17.0/ziglang/zig
+  zig          /tmp/umiturtle-zig/zig-0.17.1/ziglang/zig
   package      my_app
   dependency   ../../home/you/Z-Ts
   web/         present

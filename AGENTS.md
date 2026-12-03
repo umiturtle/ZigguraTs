@@ -64,14 +64,14 @@ Arena サンドボックスでは **新しいチャット（ブランチ）ご�
 
 ### 2.1 LLVM / コンパイラ仕様の事実確認（検証済み）
 
-- **PyPI 版 `ziglang==0.17.0` には `LLVM 22.1.8` / `Clang 22.1.8` / `LLD` / `llvm-ar` が完全同梱（静的リンク）されています。**
+- **PyPI 版 `ziglang==0.17.1` には `LLVM 22.1.8` / `Clang 22.1.8` / `LLD` / `llvm-ar` が完全同梱（静的リンク）されています。**
   - `-O ReleaseFast` / `-O ReleaseSmall` / `-fllvm`、C/C++ コンパイル（`./zigw cc` / `./zigw c++`）、クロスコンパイル（`x86_64-windows-gnu`, `aarch64-macos`, `wasm32`）すべて単体で動作します。
 
 ### 2.2 必要なプロファイルだけをオンデマンド導入する（毎回フル導入しない！）
 
 | 作業内容 | 実行コマンド | 実測所要時間（コールド時） | 導入・実行されるもの |
 |---|---|---|---|
-| **通常の Zig 実装・全単体テスト（全体の 8 割）** | `./zigw quick-test` | **初回 約 8.5 秒**（Zig 導入 3.5s + テスト 5.0s）<br>**2回目以降 `0.02 秒`（19ms）** | Zig `0.17.0` 自動導入 + `src/root.zig` テストスイート直接実行（94秒かかる `std.Build` ランナーのビルドをバイパス！） |
+| **通常の Zig 実装・全単体テスト（全体の 8 割）** | `./zigw quick-test` | **初回 約 8.5 秒**（Zig 導入 3.5s + テスト 5.0s）<br>**2回目以降 `0.02 秒`（19ms）** | Zig `0.17.1` 自動導入 + `src/root.zig` テストスイート直接実行（94秒かかる `std.Build` ランナーのビルドをバイパス！） |
 | **上流 `vendor/` コード参照** | `bash scripts/setup-toolchains.sh --submodules` | 約 3 秒（未展開時のみ） | `vendor/{tauri,wry,tao}` 浅い展開 |
 | **Linux GTK3 / WebKit2GTK ネイティブリンク** | `bash scripts/setup-toolchains.sh --sysroot` | 約 8 秒（ビルド実行は **+4.8 秒**） | Debian 12 `gtk+-3.0` (`3.24`), `webkit2gtk-4.1` (`2.50`), `pkg-config` |
 | **Rust リファレンスビルド / FFI 差分テスト** | `bash scripts/setup-toolchains.sh --rust` | 約 8 秒 | Rust `1.99.0` (`rustc`, `cargo`, `rustfmt`, `clippy`, `wasm32` std) |
@@ -84,7 +84,7 @@ Arena サンドボックスでは **新しいチャット（ブランチ）ご�
    - 一方、`./zigw quick-test`（`zig test src/root.zig`）や `./zigw build-exe` はキャッシュ完全ゼロの状態からでも **4.8〜5.0 秒、2回目以降は 0.02 秒** で完了します（`src/root.zig` から全サブモジュールのテストが辿れるよう `test { _ = @import("..."); }` を維持すること）。
    - `build.zig` 自体のビルド検証は、永続 `actions/cache@v4` が効く GitHub Actions（macOS 19秒〜）が Push ごとに自動検証します。
 2. **`@cImport` は廃止済み & 巨大ヘッダの `addTranslateC` も原則禁止**
-   - Zig `0.17.0` では `@cImport` は文法廃止済みです。
+   - Zig `0.17.1` では `@cImport` は文法廃止済みです。
    - さらに `gtk/gtk.h` や `webkit2/webkit2.h` を `b.addTranslateC` で毎回パースさせると、キャッシュ揮発環境では **毎回 +50 秒** のペナルティが発生します。
    - **鉄則**: コア層は **`link_libc = false`（Pure Zig）** を厳守し、OS ネイティブ C ライブラリ（GTK3 / WebKit2GTK 等）の境界は **必要な C 関数・構造体のみを `extern fn ... callconv(.c)` で明示した Pure Zig バインディングファイル** として `src/` にコミットすること（コールドリンクが **2 秒** で完了します）。
 3. **明示的 `Allocator` ＆ メモリリークゼロ**

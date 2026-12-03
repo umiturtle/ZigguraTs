@@ -2,7 +2,13 @@
     .name = .z_ts,
     .version = "0.1.0",
     .fingerprint = 0xc0796a1d8117ad4c,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .agora = .{
+            .url = "https://github.com/umiturtle/Agora/archive/refs/tags/v0.2.0.tar.gz",
+            .hash = "agora-0.2.0-xh5O6CkvAQA3LCyxI2VGuWK9Pte6EUO07LcAZJjPiSbD",
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",

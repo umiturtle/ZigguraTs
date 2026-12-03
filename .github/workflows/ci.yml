@@ -91,11 +91,11 @@ jobs:
             ~/.cache/zig
             .zig-cache
             tests/tauri/node_modules
-          key: linux-zig-0.17.0-m107-${{ hashFiles('build.zig', 'build.zig.zon', 'tests/tauri/package-lock.json', 'src/**/*.zig', 'examples/**/*.zig', 'examples/**/*.ts', 'examples/**/*.mjs') }}
+          key: linux-zig-0.17.1-m107-${{ hashFiles('build.zig', 'build.zig.zon', 'tests/tauri/package-lock.json', 'src/**/*.zig', 'examples/**/*.zig', 'examples/**/*.ts', 'examples/**/*.mjs') }}
           restore-keys: |
-            linux-zig-0.17.0-m107-
-            linux-zig-0.17.0-ts7-
-            linux-zig-0.17.0-
+            linux-zig-0.17.1-m107-
+            linux-zig-0.17.1-ts7-
+            linux-zig-0.17.1-
 
       - name: Install GTK3, WebKit2GTK 4.1 & Xvfb
         env:
@@ -379,11 +379,11 @@ jobs:
             ~/.cache/zig
             .zig-cache
             tests/tauri/node_modules
-          key: macos-zig-0.17.0-m107-${{ hashFiles('build.zig', 'build.zig.zon', 'tests/tauri/package-lock.json', 'src/**/*.zig', 'examples/**/*.zig', 'examples/**/*.ts', 'examples/**/*.mjs') }}
+          key: macos-zig-0.17.1-m107-${{ hashFiles('build.zig', 'build.zig.zon', 'tests/tauri/package-lock.json', 'src/**/*.zig', 'examples/**/*.zig', 'examples/**/*.ts', 'examples/**/*.mjs') }}
           restore-keys: |
-            macos-zig-0.17.0-m107-
-            macos-zig-0.17.0-ts7-
-            macos-zig-0.17.0-
+            macos-zig-0.17.1-m107-
+            macos-zig-0.17.1-ts7-
+            macos-zig-0.17.1-
 
       - name: Build & test on macOS
         run: |
@@ -528,16 +528,16 @@ jobs:
             ${{ env.LOCALAPPDATA }}\zig
             .zig-cache
             tests/tauri/node_modules
-          key: windows-zig-0.17.0-m107-${{ hashFiles('build.zig', 'build.zig.zon', 'tests/tauri/package-lock.json', 'src/**/*.zig', 'examples/**/*.zig', 'examples/**/*.ts', 'examples/**/*.mjs') }}
+          key: windows-zig-0.17.1-m107-${{ hashFiles('build.zig', 'build.zig.zon', 'tests/tauri/package-lock.json', 'src/**/*.zig', 'examples/**/*.zig', 'examples/**/*.ts', 'examples/**/*.mjs') }}
           restore-keys: |
-            windows-zig-0.17.0-m107-
-            windows-zig-0.17.0-ts7-
-            windows-zig-0.17.0-
+            windows-zig-0.17.1-m107-
+            windows-zig-0.17.1-ts7-
+            windows-zig-0.17.1-
 
-      - name: Setup Zig 0.17.0
+      - name: Setup Zig 0.17.1
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       # `windows-latest` ships Edge but NOT the Evergreen WebView2 Runtime (see
       # Windows2025-Readme.md -> Browsers). Without it the native backend degrades to a skip, so the
@@ -755,10 +755,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Zig 0.17.0
+      - name: Setup Zig 0.17.1
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
           # This job is the "a user with no cache can build it" acceptance test. The action's
           # default cache restore repeatedly left stale `.zig-cache` manifests whose generated
           # files (options.zig, ubsan_rt.lib) were absent, so `zig build` failed with

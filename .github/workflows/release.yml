@@ -37,7 +37,7 @@ jobs:
 
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Build the archive and ask Zig for its hash
         id: meta
@@ -80,7 +80,7 @@ jobs:
 
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Build with the published archive baked in
         shell: bash
