@@ -1,6 +1,6 @@
 {
   "build.zig": 888,
-  "scripts/check-docs.py": 1440,
+  "scripts/check-docs.py": 1295,
   "src/bridge/server.zig": 877,
   "src/cli/main.zig": 1202,
   "src/rpc/tsgen.zig": 976,
@@ -8,14 +8,8 @@
   "src/tauri/config_import.zig": 1176,
   "src/tauri/dialog/mod.zig": 896,
   "src/tauri/fs/commands.zig": 1148,
-  "src/tauri/menu/mod.zig": 1714,
   "src/tauri/plugins.zig": 913,
   "src/tauri/protocol.zig": 1199,
   "src/tauri/tray/mod.zig": 990,
-  "src/webview/c_api.zig": 808,
-  "src/webview/linux.zig": 1579,
-  "src/webview/macos.zig": 1438,
-  "src/webview/macos_shim.m": 1659,
-  "src/webview/win32.zig": 859,
-  "src/webview/windows.zig": 2810
+  "src/webview/macos_shim.m": 1659
 }
