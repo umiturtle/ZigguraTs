@@ -24,3 +24,7 @@ bench-out/
 .DS_Store
 *.swp
 *~
+
+# Python bytecode caches
+**/__pycache__/
+*.pyc

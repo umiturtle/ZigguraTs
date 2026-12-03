@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "verified": {
-    "date": "2026-11-18",
-    "commit": "87d1a1f",
+    "date": "2026-12-03",
+    "commit": "8e82cd9",
     "zts_version": "0.1.0",
     "zig_version": "0.17.0",
     "checks": [
@@ -30,7 +30,7 @@
       "scripts/check-docs.py",
       "scripts/gen-framework-tutorials.py"
     ],
-    "implementation_sha256": "074e9540fb1b3b720245692b6a8446df7333624cc6716a1d8460f2594de89bac"
+    "implementation_sha256": "bd31150291032ffbb443cd515dfdd44718cf6d91271225300cf5406dcd36c84f"
   },
   "pages": [
     {
@@ -58,8 +58,8 @@
       "ja": "docs/contributing/doc-sync.md",
       "en": "docs/contributing/doc-sync.en.md",
       "last_rewritten": "2026-10-21",
-      "ja_sha256": "f51839575c28cd40c42b142fa1a59339a116ec9bc7035757f38b87b830dac1de",
-      "en_sha256": "231fb50d6b933f193872c6b0c86393f8e918b6628ce75a70ca43693156703189"
+      "ja_sha256": "505a8e1d53865e82ba4d1375f0d23d141a5ea106d963c6dbfbdd3f9a5a3a2429",
+      "en_sha256": "e05b034849f5a1646ae46452fe903483d3540b4a38849e6a66c9446eb21f50e1"
     },
     {
       "ja": "docs/contributing/gitflow.md",

@@ -154,38 +154,17 @@ pub fn build(b: *std.Build) void {
             .{ .name = "webview_options", .module = backend_opts_mod },
         },
     });
-    if (is_linux and enable_gtk) {
-        webview_mod.linkSystemLibrary("gtk+-3.0", .{});
-        webview_mod.linkSystemLibrary("webkit2gtk-4.1", .{});
-        webview_mod.linkSystemLibrary("libsoup-3.0", .{});
-        webview_mod.linkSystemLibrary("javascriptcoregtk-4.1", .{});
-    }
-    if (native_macos) {
-        // Pure C ABI Objective-C shim: no `@cImport`, no `addTranslateC`, ~2s cold link.
-        webview_mod.addCSourceFile(.{
-            .file = b.path("src/webview/macos_shim.m"),
-            .flags = &.{ "-fobjc-arc", "-fno-objc-arc-exceptions", "-Wall", "-Wextra" },
-        });
-        webview_mod.linkFramework("Cocoa", .{});
-        webview_mod.linkFramework("WebKit", .{});
-        webview_mod.linkFramework("Foundation", .{});
-    }
-    if (native_windows) {
-        // Same import libraries Microsoft's `WebView2Loader.lib` declares — resolved from the
-        // Zig 0.17 toolchain's bundled `x86_64-windows-gnu` import libs (no SDK / MSVC needed).
-        // `use_pkg_config = .no` is mandatory: the GitHub-hosted Windows runners have no
-        // `pkg-config` executable, and Zig's default (`.yes`) turns every `kernel32` lookup into a
-        // hard configure error before the linker ever runs.
-        for ([_][]const u8{
-            "user32", "kernel32", "ole32", "oleaut32", "shlwapi",
-            "dwmapi", "advapi32", "gdi32", "shell32",  "comdlg32",
-        }) |lib| webview_mod.linkSystemLibrary(lib, .{ .use_pkg_config = .no });
-    }
 
-    // A static archive does not propagate the OS libraries its objects need, so every *consumer* of
-    // `libzts_webview` (the strict C99 ABI check and `examples/c_embed`) declares them itself.
+    // The Linux/macOS/Windows link-library list lives here, ONCE. `zts_webview` itself uses it, and
+    // because a static archive does not propagate the OS libraries its objects need, every *consumer*
+    // of `libzts_webview` (the strict C99 ABI check and `examples/c_embed`) applies it as well.
+    // Windows: the same import libraries Microsoft's `WebView2Loader.lib` declares, resolved from the
+    // Zig 0.17 toolchain's bundled `x86_64-windows-gnu` import libs (no SDK / MSVC needed).
+    // `use_pkg_config = .no` is mandatory: the GitHub-hosted Windows runners have no `pkg-config`
+    // executable, and Zig's default (`.yes`) turns every `kernel32` lookup into a hard configure
+    // error before the linker ever runs.
     const linkWebviewNativeDeps = struct {
-        fn apply(mod: *std.Build.Module, b_inner: *std.Build, linux: bool, macos: bool, windows: bool) void {
+        fn apply(mod: *std.Build.Module, linux: bool, macos: bool, windows: bool) void {
             if (linux) {
                 for ([_][]const u8{ "gtk+-3.0", "webkit2gtk-4.1", "libsoup-3.0", "javascriptcoregtk-4.1" }) |lib|
                     mod.linkSystemLibrary(lib, .{});
@@ -199,9 +178,16 @@ pub fn build(b: *std.Build) void {
                 for ([_][]const u8{ "user32", "kernel32", "ole32", "oleaut32", "shlwapi", "dwmapi", "advapi32", "gdi32", "shell32", "comdlg32" }) |lib|
                     mod.linkSystemLibrary(lib, .{ .use_pkg_config = .no });
             }
-            _ = b_inner;
         }
     }.apply;
+    linkWebviewNativeDeps(webview_mod, native_linux_gtk, native_macos, native_windows);
+    if (native_macos) {
+        // Pure C ABI Objective-C shim: no `@cImport`, no `addTranslateC`, ~2s cold link.
+        webview_mod.addCSourceFile(.{
+            .file = b.path("src/webview/macos_shim.m"),
+            .flags = &.{ "-fobjc-arc", "-fno-objc-arc-exceptions", "-Wall", "-Wextra" },
+        });
+    }
 
     // Level 1e: `zts_core` — Desktop framework core (`zts_foundation` + `zts_web` + Window `Host` VTable).
     const core_mod = b.addModule("zts_core", .{
@@ -475,7 +461,7 @@ pub fn build(b: *std.Build) void {
         .root_module = webview_mod,
     });
     c_abi_mod.linkLibrary(c_abi_lib);
-    linkWebviewNativeDeps(c_abi_mod, b, native_linux_gtk, native_macos, native_windows);
+    linkWebviewNativeDeps(c_abi_mod, native_linux_gtk, native_macos, native_windows);
     const c_abi_exe = b.addExecutable(.{
         .name = "verify_webview_c_abi",
         .root_module = c_abi_mod,
@@ -496,7 +482,7 @@ pub fn build(b: *std.Build) void {
             .flags = &.{ "-std=c99", "-Wall", "-Wextra", "-Werror" },
         });
         c_embed_mod.linkLibrary(c_abi_lib);
-        linkWebviewNativeDeps(c_embed_mod, b, native_linux_gtk, native_macos, native_windows);
+        linkWebviewNativeDeps(c_embed_mod, native_linux_gtk, native_macos, native_windows);
         const c_embed_exe = b.addExecutable(.{
             .name = "zts_c_embed",
             .root_module = c_embed_mod,
