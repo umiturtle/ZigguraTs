@@ -32,13 +32,9 @@ const isolation = @import("isolation.zig");
 const acl = @import("acl.zig");
 const asset_scope = @import("asset_scope.zig");
 
-/// A request/response header. Values are borrowed slices, never NUL terminated.
-pub const HeaderPair = struct {
-    /// Header name (ASCII).
-    name: []const u8,
-    /// Header value (opaque bytes).
-    value: []const u8,
-};
+/// A request/response header. Values are borrowed slices, never NUL terminated. Identical to
+/// `rpc.HeaderView`, so incoming IPC headers flow into `rpc.Ctx.raw_headers` without copying.
+pub const HeaderPair = rpc.HeaderView;
 
 /// One `tauri://` / `ipc://` / `asset://` / `isolation://` hit, decoded from the WebView callback. A
 /// `WindowId` of `0` means "no window" (a request that arrived before the first window existed).
@@ -355,7 +351,9 @@ pub const ProtocolRouter = struct {
             .host = host,
             .window_id = req.window_id,
         };
-        var rpc_ctx = rpc.Ctx.init(self.io, scratch).withEnv(&call_ctx);
+        var rpc_ctx = rpc.Ctx.init(self.io, scratch)
+            .withEnv(&call_ctx)
+            .withRawRequest(req.body, req.headers);
         if (req.header("Origin")) |orig| rpc_ctx.origin = orig;
 
         if (self.config.acl_policy) |policy| {
@@ -1146,4 +1144,56 @@ test "P1 #12: a runtime asset:// grant is honoured on the very next request" {
     });
     defer revoked.body.deinit();
     try testing.expectEqual(@as(u16, 403), revoked.status_code);
+}
+
+test "M6-17: ipc:// exposes raw body and case-insensitive request headers on rpc.Ctx" {
+    var rec = core.RecordingHost.init(testing.allocator);
+    defer rec.deinit();
+    const win = try rec.host().createWindow(.{ .label = "main" });
+
+    const RawCmds = struct {
+        pub fn upload(ctx: *rpc.Ctx) error{MissingHeader}![]const u8 {
+            const trace = ctx.header("x-trace-id") orelse return error.MissingHeader;
+            const ctype = ctx.header("CONTENT-TYPE") orelse return error.MissingHeader;
+            return std.fmt.allocPrint(ctx.scratch, "{s}|{s}|{d}|{x}", .{
+                trace,
+                ctype,
+                ctx.raw_body.?.len,
+                ctx.raw_body.?,
+            }) catch return error.MissingHeader;
+        }
+    };
+    const S = rpc.Schema(.{ .root = RawCmds });
+    var bound = S.bind(.{});
+    const assets: web.Assets = .{ .entries = &.{} };
+    const router = ProtocolRouter.init(testing.allocator, testing.io, .{
+        .invoke_key = "k",
+        .assets = &assets,
+    }, bound.handler());
+
+    var res = router.handleRequest(rec.host(), .{
+        .window_id = win,
+        .method = "POST",
+        .uri = "ipc://localhost/upload",
+        .headers = &.{
+            .{ .name = "Tauri-Invoke-Key", .value = "k" },
+            .{ .name = "Content-Type", .value = "application/octet-stream" },
+            .{ .name = "X-Trace-ID", .value = "t-42" },
+        },
+        .body = "\x00\xff\x10",
+    });
+    defer res.body.deinit();
+    try testing.expectEqual(@as(u16, 200), res.status_code);
+    try testing.expectEqualStrings("\"t-42|application/octet-stream|3|00ff10\"", res.body.slice());
+
+    var missing = router.handleRequest(rec.host(), .{
+        .window_id = win,
+        .method = "POST",
+        .uri = "ipc://localhost/upload",
+        .headers = &.{.{ .name = "Tauri-Invoke-Key", .value = "k" }},
+        .body = "",
+    });
+    defer missing.body.deinit();
+    try testing.expectEqual(@as(u16, 400), missing.status_code);
+    try testing.expectEqualStrings("{\"code\":\"MissingHeader\"}", missing.body.slice());
 }

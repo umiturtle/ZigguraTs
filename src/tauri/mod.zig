@@ -43,6 +43,7 @@ pub const BaseDirectory = path.BaseDirectory;
 pub const BootstrapOptions = js_bootstrap.BootstrapOptions;
 pub const Channel = channel.Channel;
 pub const ChannelError = channel.ChannelError;
+pub const ChannelFetchQueue = channel.ChannelFetchQueue;
 pub const EventBus = event.EventBus;
 pub const FsState = fs.FsState;
 pub const MenuState = menu.MenuState;
@@ -79,6 +80,8 @@ pub const CorePluginsSchema = rpc.Schema(.{
     .tauri_menu = menu.Commands,
     .tauri_tray = tray.Commands,
     .tauri_image = image.Commands,
+    // `plugin:__TAURI_CHANNEL__|fetch` serves large / binary `Channel` payloads.
+    .tauri_channel = channel.ChannelCommands,
 });
 
 /// Merges a user's application `rpc.Schema(...)` (or `.{ .ns = Cmds }` struct literal)
@@ -114,6 +117,8 @@ pub const CorePluginStates = struct {
     tray_state: TrayState,
     /// `plugin:image` RGBA image handles.
     image: image.ImageRegistry,
+    /// `plugin:__TAURI_CHANNEL__` state: large JSON / binary `Channel` payloads awaiting `fetch`.
+    channel_queue: ChannelFetchQueue,
 
     /// Heap-allocated bundle because internal cross-references (`events.window_labels -> &self.windows`)
     /// require a stable memory address.
@@ -139,6 +144,7 @@ pub const CorePluginStates = struct {
             // `self` is heap-allocated, so `&self.resources` / `&self.menu_state` stay valid for
             // the whole lifetime of the bundle.
             .menu_state = MenuState.init(allocator, io, &self.resources),
+            .channel_queue = ChannelFetchQueue.init(allocator, io),
             .tray_state = undefined, // patched right below: it needs `&self.menu_state`
             .image = image.ImageRegistry.init(allocator, io),
         };
@@ -175,6 +181,7 @@ pub const CorePluginStates = struct {
         self.menu_state.deinit();
         self.tray_state.deinit();
         self.image.deinit();
+        self.channel_queue.deinit();
         self.events.deinit();
         self.webviews.deinit();
         self.monitors.deinit();

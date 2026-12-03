@@ -207,6 +207,7 @@ test "2. Live BridgeServer + BridgeHost + Node 22 runs unmodified @tauri-apps/ap
         .tauri_menu = &plugins.menu_state,
         .tauri_tray = &plugins.tray_state,
         .tauri_image = &plugins.image,
+        .tauri_channel = &plugins.channel_queue,
     });
 
     const srv = try bridge.BridgeServer.start(testing.allocator, testing.io, .{
@@ -364,6 +365,7 @@ test "3. Native WebKit2GTK 4.1 DesktopRuntime runs unmodified @tauri-apps/api v2
         .tauri_menu = &rt.plugins.menu_state,
         .tauri_tray = &rt.plugins.tray_state,
         .tauri_image = &rt.plugins.image,
+        .tauri_channel = &rt.plugins.channel_queue,
     });
     rt.setRpcHandler(bound.handler());
 

@@ -271,6 +271,7 @@ test "Wasm Instance executes user RPC + Tauri core plugins with zero leaks in-me
                 .tauri_menu = &plugins.menu_state,
                 .tauri_tray = &plugins.tray_state,
                 .tauri_image = &plugins.image,
+                .tauri_channel = &plugins.channel_queue,
             });
         }
     };
