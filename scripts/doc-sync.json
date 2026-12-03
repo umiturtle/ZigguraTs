@@ -2,7 +2,7 @@
   "schema": 1,
   "verified": {
     "date": "2026-12-04",
-    "commit": "3b009d9",
+    "commit": "012a31a",
     "zts_version": "0.1.0",
     "zig_version": "0.17.1",
     "checks": [
@@ -58,8 +58,8 @@
       "ja": "docs/contributing/doc-sync.md",
       "en": "docs/contributing/doc-sync.en.md",
       "last_rewritten": "2026-10-21",
-      "ja_sha256": "6ceed5c1dba8aa173ad6ecf6ca9729ef2c1287e11cbf3b11d32ac80fc50d0911",
-      "en_sha256": "0a44593321836ca02379092062f0a6ff15c3230bb4bdc1eee2898e8cc2dbbc58"
+      "ja_sha256": "df531140c555f56a12216c6b8a29317eb0728da383dae0db370852b821c7584d",
+      "en_sha256": "b8234cd42a5a4dfea9728a6816db4f2ac5838861f80f24f0d731e410e8029c82"
     },
     {
       "ja": "docs/contributing/gitflow.md",

@@ -21,9 +21,11 @@ pub const app = @import("app.zig");
 pub const clipboard = @import("clipboard/mod.zig");
 pub const channel = @import("channel.zig");
 pub const config_import = @import("config_import.zig");
+pub const deep_link = @import("deep_link.zig");
 pub const dialog = @import("dialog/mod.zig");
 pub const event = @import("event.zig");
 pub const fs = @import("fs/mod.zig");
+pub const http = @import("http/mod.zig");
 pub const isolation = @import("isolation.zig");
 pub const image = @import("image.zig");
 pub const js_bootstrap = @import("js_bootstrap.zig");
@@ -33,6 +35,7 @@ pub const plugins = @import("plugins.zig");
 pub const protocol = @import("protocol.zig");
 pub const resources = @import("resources.zig");
 pub const tray = @import("tray/mod.zig");
+pub const updater = @import("updater/mod.zig");
 pub const monitor = @import("monitor.zig");
 pub const webview = @import("webview.zig");
 pub const window = @import("window.zig");
@@ -65,6 +68,27 @@ pub const WebviewRegistry = webview.WebviewRegistry;
 pub const MonitorRegistry = monitor.MonitorRegistry;
 pub const WirePosition = window.WirePosition;
 pub const WireSize = window.WireSize;
+
+// Opt-in plugins: exported for `mergeSchema`, never part of `CorePluginsSchema` / `CorePluginStates`,
+// so apps that do not merge them link 0 bytes of HTTP, updater or deep-link code.
+/// `plugin:http|*` commands (opt-in).
+pub const HttpCommands = http.HttpCommands;
+/// Runtime state for `plugin:http` (transport, scope, pooled requests/bodies).
+pub const HttpState = http.HttpState;
+/// URL allow/deny rules and SSRF / redirect policy for `plugin:http`.
+pub const HttpScope = http.HttpScope;
+/// `plugin:updater|*` commands (opt-in).
+pub const UpdaterCommands = updater.UpdaterCommands;
+/// Runtime state for `plugin:updater` (manifest endpoints, public key, transport).
+pub const UpdaterState = updater.UpdaterState;
+/// `plugin:deep-link|*` commands (opt-in).
+pub const DeepLinkCommands = deep_link.DeepLinkCommands;
+/// Runtime state for `plugin:deep-link` (scheme allowlist, pending URLs).
+pub const DeepLinkState = deep_link.DeepLinkState;
+
+/// Merges several `rpc.Schema` types (or namespace struct literals) into one, e.g.
+/// `tauri.mergeSchema(.{ tauri.withCorePlugins(App), rpc.Schema(.{ .http = tauri.HttpCommands }) })`.
+pub const mergeSchema = rpc.merge;
 
 /// Pre-built schema combining all 8 official `@tauri-apps/api` v2 core plugin namespaces.
 /// Prefixed with `tauri_*` so user schemas can freely declare `.app`, `.window`, `.event`, or `.path`!
@@ -210,6 +234,9 @@ test {
     _ = channel;
     _ = clipboard;
     _ = config_import;
+    _ = deep_link;
+    _ = http;
+    _ = updater;
     _ = dialog;
     _ = event;
     _ = fs;
