@@ -298,14 +298,16 @@ pub const DesktopRuntime = struct {
             wv_hdrs[i] = .{ .name = p.name, .value = p.value };
         }
 
-        const moved_body = routed.body;
+        var moved_body = routed.body;
         routed.body = .empty;
         self.engine.completeRequest(req.request_id, .{
             .status_code = routed.status_code,
             .content_type = routed.content_type,
             .extra_headers = wv_hdrs,
             .body = moved_body,
-        }) catch {};
+        }) catch {
+            moved_body.deinit();
+        };
     }
 
     fn onJsMessage(ud: ?*anyopaque, win_id: webview.WindowId, message: []const u8) void {

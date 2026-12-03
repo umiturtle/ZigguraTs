@@ -369,7 +369,8 @@ pub export fn zts_webview_complete_request(
         const duped = h.allocator.dupe(u8, raw_slice) catch return ZTS_WEBVIEW_ERR_OUT_OF_MEMORY;
         break :blk types.OwnedBytes.fromOwnedSlice(h.allocator, duped);
     };
-    errdefer owned_body.deinit();
+    var body_transferred = false;
+    defer if (!body_transferred) owned_body.deinit();
 
     var hdr_buf: std.ArrayList(types.HeaderPair) = .empty;
     defer hdr_buf.deinit(h.allocator);
@@ -390,6 +391,7 @@ pub export fn zts_webview_complete_request(
         .extra_headers = hdr_buf.items,
         .body = owned_body,
     }) catch |err| return statusFromError(err);
+    body_transferred = true;
     return ZTS_WEBVIEW_OK;
 }
 
@@ -734,4 +736,73 @@ test "C ABI (`zts_webview_*`) executes full engine, window, scheme & zero-copy d
 
     zts_webview_request_quit(eng);
     try testing.expect(!zts_webview_step(eng, 0));
+}
+
+test "P1 regression: zts_webview_complete_request releases body exactly once on every OOM error path" {
+    const ReleaseTracker = struct {
+        calls: usize = 0,
+        fn onRelease(ctx: ?*anyopaque, _: [*]const u8, _: usize) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+        }
+    };
+
+    const req_id = try types.RequestId.fromU53((1 << 24) | 0);
+    const hdr = CHeader{
+        .name = "x-a",
+        .name_len = 3,
+        .value = "1",
+        .value_len = 1,
+    };
+    const payload = "oom-body";
+
+    // Sweep `step` so every allocation inside `zts_webview_complete_request` (`hdr_buf.append`,
+    // `cloneFrom`, AND `CompletionQueue.push`) is forced to fail with OOM.
+    var step: usize = 0;
+    while (step < 12) : (step += 1) {
+        var fa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
+        var handle = CEngineHandle{
+            .allocator = fa.allocator(),
+            .io_threaded = std.Io.Threaded.init(testing.allocator, .{}),
+            .engine = undefined,
+        };
+        defer handle.io_threaded.deinit();
+        handle.engine = try root.Engine.init(fa.allocator(), handle.io_threaded.io(), .headless_mock);
+        defer {
+            fa.fail_index = std.math.maxInt(usize);
+            handle.engine.deinit();
+        }
+
+        // Arm OOM starting from the first allocation performed inside `zts_webview_complete_request`.
+        fa.fail_index = fa.alloc_index + step;
+
+        var tracker = ReleaseTracker{};
+        const rc = zts_webview_complete_request(
+            &handle,
+            req_id.toU53(),
+            200,
+            "text/plain",
+            @ptrCast(&hdr),
+            1,
+            payload.ptr,
+            payload.len,
+            ReleaseTracker.onRelease,
+            &tracker,
+        );
+        fa.fail_index = std.math.maxInt(usize);
+
+        if (rc == ZTS_WEBVIEW_OK) {
+            try testing.expectEqual(@as(usize, 0), tracker.calls);
+            handle.engine.deinit();
+            // Re-init empty engine so defer handle.engine.deinit() is safe.
+            handle.engine = try root.Engine.init(testing.allocator, handle.io_threaded.io(), .headless_mock);
+            try testing.expectEqual(@as(usize, 1), tracker.calls);
+            break;
+        } else {
+            try testing.expectEqual(ZTS_WEBVIEW_ERR_OUT_OF_MEMORY, rc);
+            // Body MUST have been released exactly once on error (neither leaked nor double-freed).
+            try testing.expectEqual(@as(usize, 1), tracker.calls);
+        }
+    }
+    try testing.expect(step > 0 and step < 12);
 }

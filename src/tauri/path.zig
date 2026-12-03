@@ -182,10 +182,31 @@ pub fn normalizeWithStyle(allocator: Allocator, style: PathStyle, raw_path: []co
 
     const sep_char = style.sep();
     var prefix: []const u8 = "";
+    var unc_server: []const u8 = "";
+    var unc_share: []const u8 = "";
+    var is_unc = false;
     var rest = raw_path;
     var rooted = false;
 
-    if (style == .windows and rest.len >= 2 and std.ascii.isAlphabetic(rest[0]) and rest[1] == ':') {
+    if (style == .windows and rest.len >= 2 and isSep(.windows, rest[0]) and isSep(.windows, rest[1])) {
+        const after_slashes = rest[2..];
+        var s_end: usize = 0;
+        while (s_end < after_slashes.len and !isSep(.windows, after_slashes[s_end])) : (s_end += 1) {}
+        if (s_end > 0) {
+            is_unc = true;
+            rooted = true;
+            unc_server = after_slashes[0..s_end];
+            var sh_start = s_end;
+            while (sh_start < after_slashes.len and isSep(.windows, after_slashes[sh_start])) : (sh_start += 1) {}
+            var sh_end = sh_start;
+            while (sh_end < after_slashes.len and !isSep(.windows, after_slashes[sh_end])) : (sh_end += 1) {}
+            unc_share = after_slashes[sh_start..sh_end];
+            rest = after_slashes[sh_end..];
+        } else {
+            rooted = true;
+            rest = rest[1..];
+        }
+    } else if (style == .windows and rest.len >= 2 and std.ascii.isAlphabetic(rest[0]) and rest[1] == ':') {
         prefix = rest[0..2];
         rest = rest[2..];
         if (rest.len > 0 and isSep(.windows, rest[0])) {
@@ -222,8 +243,21 @@ pub fn normalizeWithStyle(allocator: Allocator, style: PathStyle, raw_path: []co
     var aw: std.Io.Writer.Allocating = .init(allocator);
     defer aw.deinit();
 
-    if (prefix.len > 0) aw.writer.writeAll(prefix) catch return error.OutOfMemory;
-    if (rooted) aw.writer.writeByte(sep_char) catch return error.OutOfMemory;
+    if (is_unc) {
+        aw.writer.writeByte(sep_char) catch return error.OutOfMemory;
+        aw.writer.writeByte(sep_char) catch return error.OutOfMemory;
+        aw.writer.writeAll(unc_server) catch return error.OutOfMemory;
+        if (unc_share.len > 0) {
+            aw.writer.writeByte(sep_char) catch return error.OutOfMemory;
+            aw.writer.writeAll(unc_share) catch return error.OutOfMemory;
+        }
+        if (stack.items.len > 0) {
+            aw.writer.writeByte(sep_char) catch return error.OutOfMemory;
+        }
+    } else {
+        if (prefix.len > 0) aw.writer.writeAll(prefix) catch return error.OutOfMemory;
+        if (rooted) aw.writer.writeByte(sep_char) catch return error.OutOfMemory;
+    }
 
     for (stack.items, 0..) |seg, i| {
         if (i > 0) aw.writer.writeByte(sep_char) catch return error.OutOfMemory;
@@ -265,18 +299,16 @@ pub fn resolveWithStyle(
     parts: []const []const u8,
 ) Allocator.Error![]u8 {
     var acc = try allocator.dupe(u8, cwd);
-    errdefer allocator.free(acc);
+    defer allocator.free(acc);
 
     for (parts) |p| {
         if (p.len == 0) continue;
-        if (isAbsoluteWithStyle(style, p)) {
-            allocator.free(acc);
-            acc = try normalizeWithStyle(allocator, style, p);
-        } else {
-            const next = try joinWithStyle(allocator, style, &.{ acc, p });
-            allocator.free(acc);
-            acc = next;
-        }
+        const next = if (isAbsoluteWithStyle(style, p))
+            try normalizeWithStyle(allocator, style, p)
+        else
+            try joinWithStyle(allocator, style, &.{ acc, p });
+        allocator.free(acc);
+        acc = next;
     }
     return normalizeWithStyle(allocator, style, acc);
 }
@@ -429,4 +461,40 @@ test "plugin:path resolves all BaseDirectory discriminants and normalizes POSIX 
     try testing.expect(!isAbsoluteWithStyle(.windows, "relative\\file.png"));
     const win_norm = try normalizeWithStyle(arena.allocator(), .windows, "C:\\Users\\Alice\\..\\Bob\\.\\deck.json");
     try testing.expectEqualStrings("C:\\Users\\Bob\\deck.json", win_norm);
+}
+
+test "P0/P2 regression: Windows UNC paths preserve \\\\server\\share root and resolveWithStyle leaks zero bytes" {
+    // Windows UNC backslash and forward-slash preservation + traversal clamping at share root.
+    {
+        const norm = try normalizeWithStyle(testing.allocator, .windows, "\\\\server\\share\\a\\..\\b");
+        defer testing.allocator.free(norm);
+        try testing.expectEqualStrings("\\\\server\\share\\b", norm);
+    }
+    {
+        const norm = try normalizeWithStyle(testing.allocator, .windows, "//server/share/a/../b");
+        defer testing.allocator.free(norm);
+        try testing.expectEqualStrings("\\\\server\\share\\b", norm);
+    }
+    {
+        const norm = try normalizeWithStyle(testing.allocator, .windows, "\\\\server\\share\\..\\..\\escape");
+        defer testing.allocator.free(norm);
+        try testing.expectEqualStrings("\\\\server\\share\\escape", norm);
+    }
+    {
+        const norm = try normalizeWithStyle(testing.allocator, .windows, "\\\\server\\share\\a\\..");
+        defer testing.allocator.free(norm);
+        try testing.expectEqualStrings("\\\\server\\share", norm);
+    }
+
+    // `resolveWithStyle` directly on `testing.allocator` (not an arena!) must leak 0 bytes.
+    {
+        const p = try resolveWithStyle(testing.allocator, .posix, "/workspace", &.{ "sub", "..", "out.txt" });
+        defer testing.allocator.free(p);
+        try testing.expectEqualStrings("/workspace/out.txt", p);
+    }
+    {
+        const p = try resolveWithStyle(testing.allocator, .windows, "C:\\Work", &.{ "\\\\server\\share\\a\\..\\b", "file.txt" });
+        defer testing.allocator.free(p);
+        try testing.expectEqualStrings("\\\\server\\share\\b\\file.txt", p);
+    }
 }

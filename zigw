@@ -25,7 +25,7 @@ find_zig() {
   if command -v zig >/dev/null 2>&1; then
     local v
     v="$(zig version 2>/dev/null || true)"
-    if [[ "$v" == "$ZIG_VERSION" ]]; then
+    if [[ "$v" == "$ZIG_VERSION" || "$v" == 0.17.* ]]; then
       command -v zig
       return 0
     fi

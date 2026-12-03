@@ -115,14 +115,19 @@ pub const CompletionQueue = struct {
         self.queue.deinit(self.allocator);
     }
 
-    /// Queues a reply (copies the response out of the caller's stack).
+    /// Queues a reply (copies metadata out of the caller's stack and takes ownership of
+    /// `resp.body` only on success). On `error.OutOfMemory`, `resp.body` is left untouched for
+    /// the caller to release.
     pub fn push(
         self: *CompletionQueue,
         request_id: types.RequestId,
         resp: types.SchemeResponse,
     ) Allocator.Error!void {
         var cloned = try types.QueuedCompletion.cloneFrom(self.allocator, request_id, resp);
-        errdefer cloned.deinit(self.allocator);
+        errdefer {
+            cloned.body = .empty;
+            cloned.deinit(self.allocator);
+        }
         _ = self.queue.push(self.allocator, self.io, cloned) catch return error.OutOfMemory;
     }
 
@@ -179,4 +184,51 @@ test "PendingTable & CompletionQueue isolate native handles and safely discard s
     // Meanwhile `req3` remains intact and untouched!
     try testing.expectEqual(@as(usize, 333), table.take(req3).?.payload.tag);
     _ = req2;
+}
+
+test "P1 regression: CompletionQueue.push leaves resp.body owned by caller on every OOM point" {
+    const Counter = struct {
+        releases: usize = 0,
+        fn release(_: []const u8, ctx: ?*anyopaque, _: ?*const anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.releases += 1;
+        }
+    };
+
+    const req_id = try types.RequestId.fromU53((1 << 24) | 0);
+    const hdrs = [_]types.HeaderPair{
+        .{ .name = "x-test", .value = "value" },
+    };
+
+    // Exercise every OOM point: content_type dupe, extra_headers alloc/dupes, AND RingQueue.push grow!
+    var fail_index: usize = 0;
+    while (fail_index < 12) : (fail_index += 1) {
+        var fa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        var q = CompletionQueue.init(fa.allocator(), testing.io);
+        defer q.deinit();
+
+        var counter = Counter{};
+        var body = types.OwnedBytes.initCustom("payload", &counter, null, Counter.release);
+
+        if (q.push(req_id, .{
+            .status_code = 200,
+            .content_type = "text/plain",
+            .extra_headers = &hdrs,
+            .body = body,
+        })) |_| {
+            // Succeeded: queue owns `body`, so `q.deinit()` will release it once.
+            try testing.expectEqual(@as(usize, 0), counter.releases);
+            q.deinit();
+            try testing.expectEqual(@as(usize, 1), counter.releases);
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            // On OOM, `push` MUST NOT have released `body` (no split ownership / double-free).
+            try testing.expectEqual(@as(usize, 0), counter.releases);
+            body.deinit();
+            try testing.expectEqual(@as(usize, 1), counter.releases);
+        }
+    }
+    // Sanity check that the loop actually reached the success path after covering all OOM points.
+    try testing.expect(fail_index > 0 and fail_index < 12);
 }
