@@ -34,6 +34,8 @@ pub const path = @import("path.zig");
 pub const plugins = @import("plugins.zig");
 pub const protocol = @import("protocol.zig");
 pub const resources = @import("resources.zig");
+/// Opt-in `plugin:sql` (not in `CorePluginsSchema`); merge `sql.Commands` explicitly.
+pub const sql = @import("sql.zig");
 pub const tray = @import("tray/mod.zig");
 pub const updater = @import("updater/mod.zig");
 pub const monitor = @import("monitor.zig");
@@ -62,6 +64,14 @@ pub const PathState = path.PathState;
 pub const ProtocolConfig = protocol.ProtocolConfig;
 pub const ProtocolRouter = protocol.ProtocolRouter;
 pub const ResourceTable = resources.ResourceTable;
+/// Opt-in `plugin:sql` command namespace, for `rpc.merge` / `tauri.mergeSchema`.
+pub const SqlCommands = sql.Commands;
+/// Opt-in `plugin:sql` runtime state (bind it next to `CorePluginStates`).
+pub const SqlState = sql.SqlState;
+/// Pluggable SQL engine vtable behind `plugin:sql`.
+pub const SqlDriver = sql.SqlDriver;
+/// Connection-URL allowlist for `plugin:sql`.
+pub const SqlScope = sql.SqlScope;
 pub const RoutedResponse = protocol.RoutedResponse;
 pub const WindowRegistry = window.WindowRegistry;
 pub const WebviewRegistry = webview.WebviewRegistry;
@@ -246,6 +256,7 @@ test {
     _ = protocol;
     _ = plugins;
     _ = resources;
+    _ = sql;
     _ = tray;
     _ = window;
     _ = webview;
