@@ -1072,6 +1072,52 @@ void zts_macos_set_badge_count(void *h, int has_count, unsigned int count) {
     }
 }
 
+/// `plugin:window|set_icon` — AppKit has no per-window icon (the Dock/Finder entry belongs to the
+/// application), so this is `tao`'s macOS mapping: `NSApplication setApplicationIconImage:`.
+///
+/// The packed RGBA8 bytes are copied into an `NSBitmapImageRep` (straight, non-premultiplied
+/// alpha) before an `NSImage` takes over, so Zig keeps ownership of its snapshot buffer and the
+/// call never retains a pointer into it. `rgba == NULL` clears the override, restoring the bundle
+/// icon. Returns zero if the payload cannot be installed.
+int zts_macos_set_application_icon(void *h, const unsigned char *rgba, unsigned long len,
+                                    unsigned width, unsigned height) {
+    ZtsBackend *b = ZtsB(h);
+    if (b == nil) return 0;
+    @autoreleasepool {
+        if (rgba == NULL) {
+            [NSApp setApplicationIconImage:nil];
+            return 1;
+        }
+        size_t stride;
+        size_t total;
+        if (width == 0 || height == 0 || __builtin_mul_overflow((size_t)width, 4, &stride) ||
+            __builtin_mul_overflow(stride, (size_t)height, &total) || len != total) return 0;
+
+        NSBitmapImageRep *rep =
+            [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+                                                    pixelsWide:(NSInteger)width
+                                                    pixelsHigh:(NSInteger)height
+                                                 bitsPerSample:8
+                                               samplesPerPixel:4
+                                                      hasAlpha:YES
+                                                      isPlanar:NO
+                                                colorSpaceName:NSDeviceRGBColorSpace
+                                                  bitmapFormat:NSBitmapFormatAlphaNonpremultiplied
+                                                   bytesPerRow:(NSInteger)width * 4
+                                                  bitsPerPixel:32];
+        if (rep == nil) return 0;
+        unsigned char *dst = [rep bitmapData];
+        if (dst == NULL) return 0;
+        memcpy(dst, rgba, total);
+
+        NSImage *image = [[NSImage alloc] initWithSize:NSMakeSize((CGFloat)width, (CGFloat)height)];
+        if (image == nil) return 0;
+        [image addRepresentation:rep];
+        [NSApp setApplicationIconImage:image];
+        return 1;
+    }
+}
+
 static void ZtsApplyVisualEffectMaterial(NSVisualEffectView *view, int effect) {
     // AppKit has no exact blur/acrylic/mica vocabulary (those are Windows/toolkit names); these
     // are the closest native materials. The caller's `windowEffects` intent is still recorded in

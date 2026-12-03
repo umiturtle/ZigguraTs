@@ -46,6 +46,9 @@ pub const GtkBox = opaque {};
 pub const GtkContainer = opaque {};
 pub const GtkWindow = opaque {};
 pub const GtkSettings = opaque {};
+/// GDK 3 icon container; built from raw RGBA by `gdk_pixbuf_new` and handed to
+/// `gtk_window_set_icon` (which takes its own reference).
+pub const GdkPixbuf = opaque {};
 pub const GdkCursor = opaque {};
 /// Integer-aligned rectangle region from cairo; used for GDK input shapes.
 pub const cairo_region_t = opaque {};
@@ -249,6 +252,23 @@ pub extern "c" fn gtk_window_set_urgency_hint(window: *GtkWindow, setting: gbool
 pub extern "c" fn gtk_window_set_skip_taskbar_hint(window: *GtkWindow, setting: gboolean) void;
 pub extern "c" fn gtk_window_set_keep_below(window: *GtkWindow, setting: gboolean) void;
 pub extern "c" fn gtk_widget_set_sensitive(widget: *GtkWidget, sensitive: gboolean) void;
+/// `plugin:window|set_icon`: installs (or, with `null`, clears) the `GtkWindow` icon. GTK refs
+/// the pixbuf, so the caller still unrefs the one it created.
+pub extern "c" fn gtk_window_set_icon(window: *GtkWindow, icon: ?*GdkPixbuf) void;
+/// `GDK_COLORSPACE_RGB` — the only colours-space `gdk_pixbuf_new` needs here.
+pub const GDK_COLORSPACE_RGB: c_int = 0;
+/// Allocates a `GdkPixbuf` with `gdk_pixbuf_get_rowstride`-aligned, uninitialised pixels.
+pub extern "c" fn gdk_pixbuf_new(
+    colorspace: c_int,
+    has_alpha: gboolean,
+    bits_per_sample: c_int,
+    width: c_int,
+    height: c_int,
+) ?*GdkPixbuf;
+/// First pixel of the pixbuf; the buffer is `gdk_pixbuf_get_rowstride * height` bytes.
+pub extern "c" fn gdk_pixbuf_get_pixels(pixbuf: *GdkPixbuf) [*]u8;
+/// Distance in bytes between the start of two rows.
+pub extern "c" fn gdk_pixbuf_get_rowstride(pixbuf: *GdkPixbuf) c_int;
 pub extern "c" fn gtk_window_stick(window: *GtkWindow) void;
 pub extern "c" fn gtk_window_unstick(window: *GtkWindow) void;
 pub extern "c" fn gtk_window_present(window: *GtkWindow) void;

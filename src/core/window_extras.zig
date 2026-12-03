@@ -71,6 +71,15 @@ pub const WindowExtrasSnapshot = struct {
     bg_a: u8 = 255,
     /// Deterministic hash of the icon bytes.
     icon_hash: u64 = 0,
+    /// Whether this call changes the icon; false leaves the native icon alone.
+    icon_update: bool = false,
+    /// Borrowed RGBA8 icon bytes valid for the synchronous host application call.
+    /// With `icon_update`, null restores the default icon.
+    icon_rgba: ?[]const u8 = null,
+    /// Width of `icon_rgba` in pixels.
+    icon_width: u32 = 0,
+    /// Height of `icon_rgba` in pixels.
+    icon_height: u32 = 0,
     /// Whether the inspector was requested.
     devtools_open: bool = false,
 };

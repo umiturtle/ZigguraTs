@@ -100,6 +100,11 @@ pub const WM_DPICHANGED = 0x02E0;
 pub const WM_ENTERSIZEMOVE = 0x0231;
 pub const WM_EXITSIZEMOVE = 0x0232;
 pub const WM_GETDPISCALEDSIZE = 0x02E4;
+pub const WM_SETICON = 0x0080;
+
+/// `WM_SETICON` slots: the small (title-bar / task-switcher) and big (Alt-Tab) icon.
+pub const ICON_SMALL: WPARAM = 0;
+pub const ICON_BIG: WPARAM = 1;
 
 pub const WS_OVERLAPPED = 0x0000_0000;
 pub const WS_POPUP = 0x8000_0000;
@@ -460,7 +465,55 @@ pub const BITMAPINFO = extern struct {
 };
 
 pub const BI_RGB: u32 = 0;
+/// `biCompression` value that makes `CreateDIBSection` honour explicit channel masks —
+/// required so `CreateIconIndirect` keeps the 32-bpp alpha channel of an RGBA window icon.
+pub const BI_BITFIELDS: u32 = 3;
 pub const DIB_RGB_COLORS: UINT = 0;
+
+pub const CIEXYZ = extern struct {
+    ciexyzX: i32 = 0,
+    ciexyzY: i32 = 0,
+    ciexyzZ: i32 = 0,
+};
+
+pub const CIEXYZTRIPLE = extern struct {
+    ciexyzRed: CIEXYZ = .{},
+    ciexyzGreen: CIEXYZ = .{},
+    ciexyzBlue: CIEXYZ = .{},
+};
+
+/// `BITMAPV5HEADER` (wingdi.h). `BITMAPINFOHEADER` has no channel-mask fields, so a 32-bpp
+/// `BI_BITFIELDS` DIB (window icons) must describe itself with this longer header;
+/// `CreateDIBSection` dispatches on the leading `bV5Size` the same way `CreateBitmap` does.
+pub const BITMAPV5HEADER = extern struct {
+    bV5Size: u32 = @sizeOf(BITMAPV5HEADER),
+    bV5Width: i32 = 0,
+    bV5Height: i32 = 0,
+    bV5Planes: u16 = 1,
+    bV5BitCount: u16 = 0,
+    bV5Compression: u32 = 0,
+    bV5SizeImage: u32 = 0,
+    bV5XPelsPerMeter: i32 = 0,
+    bV5YPelsPerMeter: i32 = 0,
+    bV5ClrUsed: u32 = 0,
+    bV5ClrImportant: u32 = 0,
+    bV5RedMask: u32 = 0,
+    bV5GreenMask: u32 = 0,
+    bV5BlueMask: u32 = 0,
+    bV5AlphaMask: u32 = 0,
+    bV5CSType: u32 = 0,
+    bV5Endpoints: CIEXYZTRIPLE = .{},
+    bV5GammaRed: u32 = 0,
+    bV5GammaGreen: u32 = 0,
+    bV5GammaBlue: u32 = 0,
+    bV5Intent: u32 = 0,
+    bV5ProfileData: u32 = 0,
+    bV5ProfileSize: u32 = 0,
+    bV5Reserved: u32 = 0,
+};
+
+/// `LCS_sRGB` — `'sRGB'` little-endian; `BITMAPV5HEADER.bV5CSType` value for sRGB pixel data.
+pub const LCS_sRGB: u32 = 0x7352_4742;
 pub const FW_BOLD: i32 = 700;
 pub const DEFAULT_CHARSET: DWORD = 1;
 pub const CLEARTYPE_QUALITY: DWORD = 5;
@@ -588,9 +641,11 @@ pub extern "kernel32" fn GetSystemInfo(out: *SYSTEM_INFO) callconv(CC) void;
 // ---------------------------------------------------------------------------
 
 pub extern "gdi32" fn CreateCompatibleDC(dc: ?HDC) callconv(CC) ?HDC;
+/// `info` accepts a `BITMAPINFO` *or* a `BITMAPV5HEADER`: GDI inspects the leading `biSize` and
+/// treats the buffer as the matching header version.
 pub extern "gdi32" fn CreateDIBSection(
     dc: ?HDC,
-    info: *const BITMAPINFO,
+    info: *const anyopaque,
     usage: UINT,
     bits: *?*anyopaque,
     section: ?HANDLE,
@@ -719,6 +774,9 @@ comptime {
     std.debug.assert(@sizeOf(ACCENT_POLICY) == 16);
     // BOOL + two DWORDs + two pointers, 8-byte aligned on x64/arm64.
     std.debug.assert(@sizeOf(ICONINFO) == 32);
+    // 40-byte BITMAPINFOHEADER + masks/CSType/endpoints/gamma/intent/profile/reserved.
+    std.debug.assert(@sizeOf(BITMAPV5HEADER) == 124);
+    std.debug.assert(@sizeOf(CIEXYZTRIPLE) == 36);
 }
 
 // ---------------------------------------------------------------------------

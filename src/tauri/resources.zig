@@ -104,6 +104,18 @@ pub const ResourceTable = struct {
         return @ptrCast(@alignCast(entry.ptr.?));
     }
 
+    /// Copies a typed value under the table lock. Its fields must remain valid independently of the
+    /// entry's lifetime (for example an immutable generational handle into another pool).
+    pub fn getCopy(self: *ResourceTable, comptime T: type, rid: u53) ResourceError!T {
+        const handle = ResourceHandle.fromU53(rid) catch return error.BadResourceId;
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const entry = self.pool.get(handle) orelse return error.BadResourceId;
+        if (entry.type_id != typeIdOf(T)) return error.BadResourceId;
+        const value: *const T = @ptrCast(@alignCast(entry.ptr.?));
+        return value.*;
+    }
+
     /// Destroys and removes the resource identified by `rid`.
     pub fn closeRid(self: *ResourceTable, rid: u53) ResourceError!void {
         const handle = ResourceHandle.fromU53(rid) catch return error.BadResourceId;

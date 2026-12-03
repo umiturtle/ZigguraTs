@@ -25,6 +25,7 @@ pub const dialog = @import("dialog/mod.zig");
 pub const event = @import("event.zig");
 pub const fs = @import("fs/mod.zig");
 pub const isolation = @import("isolation.zig");
+pub const image = @import("image.zig");
 pub const js_bootstrap = @import("js_bootstrap.zig");
 pub const menu = @import("menu/mod.zig");
 pub const path = @import("path.zig");
@@ -77,6 +78,7 @@ pub const CorePluginsSchema = rpc.Schema(.{
     // like upstream `tauri`, so `@tauri-apps/api/menu` & `/tray` work without extra wiring.
     .tauri_menu = menu.Commands,
     .tauri_tray = tray.Commands,
+    .tauri_image = image.Commands,
 });
 
 /// Merges a user's application `rpc.Schema(...)` (or `.{ .ns = Cmds }` struct literal)
@@ -110,6 +112,8 @@ pub const CorePluginStates = struct {
     menu_state: MenuState,
     /// `plugin:tray` (needs `menu_state` for the attached menus).
     tray_state: TrayState,
+    /// `plugin:image` RGBA image handles.
+    image: image.ImageRegistry,
 
     /// Heap-allocated bundle because internal cross-references (`events.window_labels -> &self.windows`)
     /// require a stable memory address.
@@ -136,8 +140,11 @@ pub const CorePluginStates = struct {
             // the whole lifetime of the bundle.
             .menu_state = MenuState.init(allocator, io, &self.resources),
             .tray_state = undefined, // patched right below: it needs `&self.menu_state`
+            .image = image.ImageRegistry.init(allocator, io),
         };
         self.tray_state = TrayState.init(allocator, io, &self.resources, &self.menu_state);
+        self.image.resource_table = &self.resources;
+        self.windows.images = &self.image;
         self.windows.monitors = &self.monitors;
         self.windows.events = &self.events;
         self.events.window_labels = lookupWindowLabel;
@@ -167,6 +174,7 @@ pub const CorePluginStates = struct {
         self.resources.deinit();
         self.menu_state.deinit();
         self.tray_state.deinit();
+        self.image.deinit();
         self.events.deinit();
         self.webviews.deinit();
         self.monitors.deinit();
@@ -190,6 +198,7 @@ test {
     _ = acl;
     _ = asset_scope;
     _ = isolation;
+    _ = image;
     _ = app;
     _ = channel;
     _ = clipboard;

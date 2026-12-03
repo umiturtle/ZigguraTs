@@ -16,6 +16,7 @@ const core = @import("zts_core");
 const rpc = @import("zts_rpc");
 const monitor = @import("monitor.zig");
 const event = @import("event.zig");
+const image = @import("image.zig");
 
 /// `plugin:window` failures: the host blew up (`core.HostError`) or the request itself was wrong.
 /// `MissingHostContext` means the plugin was used without a `Host` (a unit test forgot `.withHost`),
@@ -440,6 +441,8 @@ pub const WindowRegistry = struct {
     window_factory: ?*const fn (?*anyopaque, core.WindowSpec) core.HostError!core.WindowId = null,
     /// P1 #9 — monitor/DPI provider. `null` keeps the old behaviour (scale factor 1.0).
     monitors: ?*monitor.MonitorRegistry = null,
+    /// Current runtime's image resource registry for `Window.setIcon(Image)`.
+    images: ?*image.ImageRegistry = null,
     /// P1 #7 — event bus used to emit window lifecycle events to JS listeners.
     events: ?*event.EventBus = null,
 
@@ -1110,14 +1113,65 @@ pub const Commands = struct {
         }.f, ColorValue{ .r = args.r, .g = args.g, .b = args.b, .a = args.a }, "tauri://window-flags-changed");
     }
 
-    /// `plugin:window|set_icon` — records a deterministic hash of the icon bytes/path.
-    pub fn set_icon(ctx: *rpc.Ctx, reg: *WindowRegistry, args: struct { label: ?[]const u8 = null, value: []const u8 }) WindowPluginError!void {
-        const hash = std.hash.Wyhash.hash(0, args.value);
-        try applyExtras(ctx, reg, args.label, struct {
-            fn f(e: *WindowExtras, v: u64) void {
-                e.icon_hash = v;
-            }
-        }.f, hash, "tauri://window-flags-changed");
+    const IconView = struct { width: u32, height: u32, rgba: []const u8 };
+
+    /// `plugin:window|set_icon` — sends RGBA pixels, dimensions, and a deduplication hash to the host.
+    /// Accepts a resource ID, `{ rgba, width, height }`, PNG bytes, or `null` to restore the default.
+    /// Legacy square RGBA byte arrays are accepted; path strings only record the original intent.
+    pub fn set_icon(ctx: *rpc.Ctx, reg: *WindowRegistry, args: struct { label: ?[]const u8 = null, value: rpc.types.RawJson }) WindowPluginError!void {
+        const t = try resolveTarget(ctx, reg, args.label);
+        const raw = std.mem.trim(u8, args.value.raw, " \t\r\n");
+        if (raw.len == 0) return error.InvalidValue;
+        const scratch = ctx.scratch;
+        const icon: ?IconView = switch (raw[0]) {
+            'n', '"' => null,
+            '{' => blk: {
+                const data = rpc.codec.decodeLeaky(struct { rgba: rpc.types.Bytes, width: u32, height: u32 }, scratch, raw) catch |err| return iconError(err);
+                if (data.rgba.len() != (image.ImageRegistry.rgbaLength(data.width, data.height) catch return error.InvalidValue)) return error.InvalidValue;
+                break :blk .{ .width = data.width, .height = data.height, .rgba = data.rgba.slice() };
+            },
+            '[' => blk: {
+                const bytes = (rpc.codec.decodeLeaky(rpc.types.Bytes, scratch, raw) catch |err| return iconError(err)).slice();
+                if (std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n")) {
+                    const decoded = image.ImageRegistry.decodePng(scratch, bytes) catch |err| return iconError(err);
+                    break :blk .{ .width = decoded.width, .height = decoded.height, .rgba = decoded.rgba };
+                }
+                const side = std.math.sqrt(bytes.len / 4);
+                if (side == 0 or side > 4096 or side * side * 4 != bytes.len) return error.InvalidValue;
+                break :blk .{ .width = @intCast(side), .height = @intCast(side), .rgba = bytes };
+            },
+            else => blk: {
+                const rid = rpc.codec.decodeLeaky(u53, scratch, raw) catch |err| return iconError(err);
+                const images = reg.images orelse return error.InvalidValue;
+                const decoded = images.copyForRid(rid, scratch) catch |err| return iconError(err);
+                break :blk .{ .width = decoded.width, .height = decoded.height, .rgba = decoded.rgba };
+            },
+        };
+        var snapshot: core.WindowExtrasSnapshot = undefined;
+        {
+            reg.mu.lockUncancelable(reg.io);
+            defer reg.mu.unlock(reg.io);
+            const entry = reg.findLocked(args.label, t.win_id) orelse return error.UnknownWindowLabel;
+            if (!entry.id.eql(t.win_id)) return error.UnknownWindowLabel;
+            entry.extras.icon_hash = if (icon) |data|
+                std.hash.Wyhash.hash((@as(u64, data.width) << 32) | data.height, data.rgba)
+            else if (raw[0] == '"') std.hash.Wyhash.hash(0, raw) else 0;
+            snapshot = extrasSnapshot(&entry.extras);
+        }
+        // Decode/scratch memory stays valid through the call, independently of the window registry
+        // and JS image handle. Native backends copy it and never retain a Zig slice.
+        snapshot.icon_update = raw[0] != '"';
+        if (icon) |data| {
+            snapshot.icon_rgba = data.rgba;
+            snapshot.icon_width = data.width;
+            snapshot.icon_height = data.height;
+        }
+        try t.host.applyWindowExtras(t.win_id, snapshot);
+        emitWindowEvent(ctx, reg, args.label, "tauri://window-flags-changed", "null");
+    }
+
+    fn iconError(err: anyerror) WindowPluginError {
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidValue;
     }
 
     /// `plugin:window|set_always_on_bottom` / `set_enabled` — the last two scalar setters.

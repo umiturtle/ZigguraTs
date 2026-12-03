@@ -90,6 +90,23 @@ test "2. native composition: a window is registered, its menu attaches, and clos
         try testing.expect(native.menuBarFor("main") != null);
     }
 
+    // Exercise native allocation, deduplication, replacement, and reset with alpha and a
+    // rectangular image. Invalid dimensions would fail the native allocation path.
+    var icon: core.WindowExtrasSnapshot = .{
+        .icon_update = true,
+        .icon_rgba = &.{ 255, 64, 0, 255, 0, 128, 255, 128, 9, 8, 7, 0 },
+        .icon_width = 3,
+        .icon_height = 1,
+        .icon_hash = 1,
+    };
+    try rt.engine.applyWindowExtras(win, icon);
+    try rt.engine.applyWindowExtras(win, icon);
+    icon.icon_hash = 2;
+    icon.icon_width = 1;
+    icon.icon_height = 3;
+    try rt.engine.applyWindowExtras(win, icon);
+    try rt.engine.applyWindowExtras(win, .{ .icon_update = true });
+
     try native_rt.closeWindow(win);
     try testing.expectEqual(@as(usize, 0), native_rt.registeredCount());
     // Programmatic close must reach `DesktopRuntime.onWindowClosed` on every backend; otherwise

@@ -112,6 +112,7 @@ pub const MockWindow = struct {
 
     /// Frees the title, URL, HTML and every script buffer.
     pub fn deinit(self: *MockWindow, allocator: Allocator) void {
+        if (self.extras.icon_rgba) |rgba| allocator.free(rgba);
         allocator.free(self.title);
         allocator.free(self.current_url);
         if (self.last_html) |h| allocator.free(h);
@@ -581,7 +582,16 @@ pub const HeadlessMock = struct {
     /// `applyExtras` setter went through `core.Host` with identical data on all backends.
     pub fn applyWindowExtras(self: *HeadlessMock, win_id: types.WindowId, extras: types.WindowExtrasSnapshot) types.WebviewError!void {
         const w = try self.requireWin(win_id);
-        w.extras = extras;
+        var snapshot = extras;
+        if (extras.icon_update) {
+            snapshot.icon_rgba = if (extras.icon_rgba) |rgba| try self.allocator.dupe(u8, rgba) else null;
+            if (w.extras.icon_rgba) |old| self.allocator.free(old);
+        } else {
+            snapshot.icon_rgba = w.extras.icon_rgba;
+            snapshot.icon_width = w.extras.icon_width;
+            snapshot.icon_height = w.extras.icon_height;
+        }
+        w.extras = snapshot;
         w.extras_applied += 1;
     }
 

@@ -143,6 +143,9 @@ const shim = struct {
     extern fn zts_macos_window_set_background(h: ?*anyopaque, ident: u64, set: c_int, r: c_int, g: c_int, b: c_int, a: c_int) void;
     /// App-wide `NSApp.dockTile.badgeLabel`; `has_count == 0` clears it.
     extern fn zts_macos_set_badge_count(h: ?*anyopaque, has_count: c_int, count: c_uint) void;
+    /// App-wide `[NSApp setApplicationIconImage:]` built from packed RGBA8 (`NSBitmapImageRep`).
+    /// `rgba == null` restores the bundle icon (`setApplicationIconImage:nil`).
+    extern fn zts_macos_set_application_icon(h: ?*anyopaque, rgba: ?[*]const u8, len: usize, width: c_uint, height: c_uint) c_int;
     /// App-wide Dock-tile progress indicator (`ProgressStatus`: none=0 … error=4).
     extern fn zts_macos_set_progress(h: ?*anyopaque, status: c_int, has_value: c_int, value: c_int) void;
     /// `NSCursor` selector for `CursorIcon` (shared ordinals 0..13).
@@ -302,6 +305,8 @@ pub const MacOsBackend = struct {
     io: Io,
     /// The shim's `ZtsMacosApp*` (an `NSApplication` plus shared configuration).
     handle: *anyopaque,
+    /// Hash of the last image successfully installed as the app-wide icon.
+    application_icon_hash: ?u64 = null,
     /// Live windows, keyed by handle.
     windows: foundation.HandlePool(MacWindow, .window) = .empty,
     /// Registered `WKURLSchemeHandler`s; WebKit keeps the pointers.
@@ -955,6 +960,7 @@ pub const MacOsBackend = struct {
         const w = try self.requireWindow(win_id);
         const prev = w.extras;
         w.extras = extras;
+        w.extras.icon_rgba = null;
 
         shim.zts_macos_apply_extras(
             self.handle,
@@ -1011,6 +1017,21 @@ pub const MacOsBackend = struct {
         }
         if (attentionRequested(prev.user_attention, extras.user_attention)) |kind| {
             shim.zts_macos_request_attention(@backingInt(kind));
+        }
+
+        // `set_icon`: AppKit has no per-window icon. The Dock icon is app-wide, so compare
+        // against the last icon applied by any window, not this window's last snapshot.
+        if (extras.icon_update) {
+            if (extras.icon_rgba) |rgba| {
+                if (self.application_icon_hash != extras.icon_hash) {
+                    if (shim.zts_macos_set_application_icon(self.handle, rgba.ptr, rgba.len, extras.icon_width, extras.icon_height) == 0)
+                        return error.PlatformFailure;
+                    self.application_icon_hash = extras.icon_hash;
+                }
+            } else if (self.application_icon_hash != null) {
+                if (shim.zts_macos_set_application_icon(self.handle, null, 0, 0, 0) == 0) return error.PlatformFailure;
+                self.application_icon_hash = null;
+            }
         }
 
         // Per-window Cocoa appearance.
