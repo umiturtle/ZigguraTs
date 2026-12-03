@@ -281,12 +281,18 @@ pub const BridgeServer = struct {
         conn_id: foundation.Handle(.bridge_conn),
     ) void {
         defer {
+            {
+                self.conn_mu.lockUncancelable(self.io);
+                defer self.conn_mu.unlock(self.io);
+                _ = self.active_conns.release(conn_id) catch {};
+            }
             stream.close(self.io);
-            self.conn_mu.lockUncancelable(self.io);
-            _ = self.active_conns.release(conn_id) catch {};
-            self.active_workers -= 1;
-            if (self.active_workers == 0) self.conn_done.broadcast(self.io);
-            self.conn_mu.unlock(self.io);
+            {
+                self.conn_mu.lockUncancelable(self.io);
+                defer self.conn_mu.unlock(self.io);
+                self.active_workers -= 1;
+                if (self.active_workers == 0) self.conn_done.broadcast(self.io);
+            }
         }
 
         var read_buf: [8192]u8 = undefined;
@@ -417,12 +423,13 @@ pub const BridgeServer = struct {
             const handler = self.config.rpc_handler orelse {
                 try req.respond("{\"code\":\"NoRpcHandler\"}", .{
                     .status = .not_found,
+                    .keep_alive = false,
                     .extra_headers = &.{
                         .{ .name = "content-type", .value = "application/json" },
                         .{ .name = "tauri-response", .value = "error" },
                     },
                 });
-                return true;
+                return false;
             };
 
             var body_read_buf: [4096]u8 = undefined;
@@ -661,4 +668,61 @@ test "BridgeServer E2E on port 0: HTML bootstrap injection, 206 media seeking, J
     }
 
     try testing.expectEqual(@as(i53, 150), state.total);
+}
+
+test "P1 regression: NoRpcHandler 404 sets connection: close and closes socket without draining POST body" {
+    const srv = try BridgeServer.start(
+        testing.allocator,
+        testing.io,
+        .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .rpc_handler = null,
+        },
+    );
+    defer srv.stopAndDeinit();
+
+    const port = srv.port();
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+    const stream = try addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+    defer stream.close(testing.io);
+
+    const post_body = "{\"a\":1234}";
+    var write_buf: [1024]u8 = undefined;
+    var writer = stream.writer(testing.io, &write_buf);
+    try writer.interface.print(
+        "POST /__zts_ipc__/ping HTTP/1.1\r\n" ++
+            "Host: 127.0.0.1:{d}\r\n" ++
+            "Origin: http://127.0.0.1:{d}\r\n" ++
+            "Cookie: {s}={s}\r\n" ++
+            "Tauri-Invoke-Key: {s}\r\n" ++
+            "Connection: keep-alive\r\n" ++
+            "Content-Length: {d}\r\n\r\n{s}",
+        .{
+            port,
+            port,
+            auth.cookie_name,
+            &srv.security.session_token,
+            &srv.security.invoke_key,
+            post_body.len,
+            post_body,
+        },
+    );
+    try writer.interface.flush();
+
+    var read_buf: [4096]u8 = undefined;
+    var reader = stream.reader(testing.io, &read_buf);
+    var resp: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer resp.deinit();
+    // Server MUST close the socket (EOF) after the 404 instead of keeping alive and trying to
+    // parse the undrained POST body as a second HTTP request!
+    _ = try reader.interface.streamRemaining(&resp.writer);
+
+    const raw = resp.written();
+    try testing.expect(std.mem.indexOf(u8, raw, "404 Not Found") != null);
+    try testing.expect(std.mem.indexOf(u8, raw, "{\"code\":\"NoRpcHandler\"}") != null);
+    try testing.expect(
+        std.mem.indexOf(u8, raw, "connection: close") != null or
+            std.mem.indexOf(u8, raw, "Connection: close") != null,
+    );
 }

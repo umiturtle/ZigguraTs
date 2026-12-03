@@ -897,6 +897,12 @@ fn awaitVector(
     return arr;
 }
 
+fn pow2F64(comptime exp: comptime_int) f64 {
+    if (exp >= 1024) return std.math.inf(f64);
+    const biased: u64 = @intCast(exp + 1023);
+    return @bitCast(biased << 52);
+}
+
 fn parseJsonInt(comptime T: type, tok: scanner.NumberToken) DecodeError!T {
     if (!tok.is_float_syntax) {
         return std.fmt.parseInt(T, tok.slice, 10) catch |err| switch (err) {
@@ -907,7 +913,19 @@ fn parseJsonInt(comptime T: type, tok: scanner.NumberToken) DecodeError!T {
     const f = std.fmt.parseFloat(f64, tok.slice) catch return error.InvalidNumber;
     if (!std.math.isFinite(f)) return error.NonFiniteFloat;
     if (@trunc(f) != f) return error.InvalidNumber;
-    if (f > @as(f64, @floatFromInt(std.math.maxInt(T))) or f < @as(f64, @floatFromInt(std.math.minInt(T)))) {
+
+    const info = @typeInfo(T).int;
+    if (info.bits == 0) {
+        if (f != 0.0) return error.Overflow;
+        return 0;
+    }
+    // For any integer width >= 54 (e.g. i64, u64), `@floatFromInt(maxInt(T))` rounds UP in IEEE 754
+    // f64 to 2^(bits-1) or 2^bits, so `f > @floatFromInt(maxInt(T))` misses the rounded boundary
+    // (such as 9223372036854775808.0 for i64) and panics in `@intFromFloat`. Checking against the
+    // exact power-of-two exclusive upper bound avoids rounding errors for every bit width.
+    const min_inclusive: f64 = if (info.signedness == .signed) -comptime pow2F64(info.bits - 1) else 0.0;
+    const max_exclusive: f64 = if (info.signedness == .signed) comptime pow2F64(info.bits - 1) else comptime pow2F64(info.bits);
+    if (f < min_inclusive or f >= max_exclusive) {
         return error.Overflow;
     }
     return @intFromFloat(f);
@@ -970,9 +988,11 @@ fn decodeSlice(
     }
 
     while (true) {
-        const elem = try decodeValue(Child, allocator, cursor, options);
-        errdefer freeDecoded(Child, allocator, elem, cursor.input);
-        try list.append(allocator, elem);
+        {
+            const elem = try decodeValue(Child, allocator, cursor, options);
+            errdefer freeDecoded(Child, allocator, elem, cursor.input);
+            try list.append(allocator, elem);
+        }
 
         cursor.skipWhitespace();
         if (cursor.pos >= cursor.input.len) return error.UnexpectedEndOfInput;
@@ -1257,6 +1277,7 @@ fn findTagFieldInObject(
                     .use_first => try cursor.skipValue(options.max_depth),
                     .use_last => {
                         found_tag.?.freeIfAllocated(allocator);
+                        found_tag = null;
                         found_tag = try cursor.readString(allocator, .alloc_if_needed, .strict_utf8);
                     },
                 }
@@ -1966,4 +1987,51 @@ test "Tuples, fixed arrays, vectors, sentinel strings, negative zero normalizati
 
     const CollidingUnion = union(enum) { bad: struct { kind: []const u8 } };
     try testing.expect(!isValidRpcType(CollidingUnion));
+}
+
+test "P0 regression: SafeInt and parseJsonInt reject 2^63 / 2^64 floats cleanly without panicking" {
+    // 2^63 = 9223372036854775808.0 previously bypassed `f > @floatFromInt(maxInt(i64))` and panicked in `@intFromFloat`.
+    try testing.expectError(error.Overflow, decode(types.SafeInt, testing.allocator, "9223372036854775808.0"));
+    try testing.expectError(error.Overflow, decode(types.SafeInt, testing.allocator, "9223372036854775807.0"));
+    try testing.expectError(error.Overflow, decode(types.SafeInt, testing.allocator, "-9223372036854775809.0"));
+    try testing.expectError(error.Overflow, decode(types.SafeInt, testing.allocator, "1e30"));
+
+    // Direct parseJsonInt checks on i64 and u64 boundaries.
+    try testing.expectError(error.Overflow, parseJsonInt(i64, .{ .slice = "9223372036854775808.0", .is_float_syntax = true }));
+    try testing.expectError(error.Overflow, parseJsonInt(i64, .{ .slice = "9223372036854775807.0", .is_float_syntax = true }));
+    try testing.expectEqual(std.math.minInt(i64), try parseJsonInt(i64, .{ .slice = "-9223372036854775808.0", .is_float_syntax = true }));
+    try testing.expectError(error.Overflow, parseJsonInt(i64, .{ .slice = "-9223372036854777856.0", .is_float_syntax = true }));
+
+    try testing.expectError(error.Overflow, parseJsonInt(u64, .{ .slice = "18446744073709551616.0", .is_float_syntax = true }));
+    try testing.expectError(error.Overflow, parseJsonInt(u64, .{ .slice = "18446744073709551615.0", .is_float_syntax = true }));
+    try testing.expectError(error.Overflow, parseJsonInt(u64, .{ .slice = "-1.0", .is_float_syntax = true }));
+    try testing.expectEqual(@as(u64, 0), try parseJsonInt(u64, .{ .slice = "-0.0", .is_float_syntax = true }));
+}
+
+test "P0 regression: malformed slice and duplicate union tag parse error have zero leaks and no double-free" {
+    // 1. Escaped element allocates via testing.allocator; trailing invalid token must NOT double-free elem.
+    try testing.expectError(
+        error.SyntaxError,
+        decodeLeaky([]const []const u8, testing.allocator, "[\"a\\nb\" INVALID]"),
+    );
+    try testing.expectError(
+        error.UnexpectedEndOfInput,
+        decodeLeaky([]const []const u8, testing.allocator, "[\"a\\nb\""),
+    );
+
+    // 2. Duplicate internally-tagged union tag with `.use_last`: first tag allocates (escaped),
+    // second tag fails to parse as string -> must NOT double-free the freed first tag.
+    const Tagged = union(enum) {
+        ping: struct { id: i32 },
+        pong: struct { id: i32 },
+    };
+    try testing.expectError(
+        error.UnexpectedToken,
+        decodeLeakyWithOptions(
+            Tagged,
+            testing.allocator,
+            "{\"kind\":\"a\\nb\",\"kind\":123}",
+            .{ .duplicate_field_behavior = .use_last },
+        ),
+    );
 }

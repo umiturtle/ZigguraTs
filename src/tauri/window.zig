@@ -692,11 +692,12 @@ pub const WindowRegistry = struct {
             for (self.entries.items) |*e| {
                 if (std.mem.eql(u8, e.label, lbl)) return e;
             }
+            return null;
         }
         for (self.entries.items) |*e| {
             if (e.id.eql(fallback_id)) return e;
         }
-        return if (label == null and self.entries.items.len > 0) &self.entries.items[0] else null;
+        return if (self.entries.items.len > 0) &self.entries.items[0] else null;
     }
 };
 
@@ -712,7 +713,7 @@ fn resolveTarget(
     if (reg.findLocked(label, call_ctx.window_id)) |entry| {
         return .{ .host = call_ctx.host, .win_id = entry.id, .scale = entry.scale_factor };
     }
-    if (call_ctx.window_id.isValid()) {
+    if (label == null and call_ctx.window_id.isValid()) {
         return .{ .host = call_ctx.host, .win_id = call_ctx.window_id, .scale = 1.0 };
     }
     return error.UnknownWindowLabel;
@@ -881,16 +882,23 @@ pub const Commands = struct {
 
     /// `plugin:window|current_monitor` — the display containing the window's centre.
     pub fn current_monitor(
-        _: *rpc.Ctx,
+        ctx: *rpc.Ctx,
         reg: *WindowRegistry,
         args: struct { label: ?[]const u8 = null },
     ) WindowPluginError!?monitor.Monitor {
         const m = try monitorsOf(reg);
-        const fb = core.WindowId.invalid;
-        const found = reg.findLocked(args.label, fb) orelse return m.primary();
-        const cx: i32 = @intFromFloat(@round(found.position.x.v + found.size.width.v / 2));
-        const cy: i32 = @intFromFloat(@round(found.position.y.v + found.size.height.v / 2));
-        return m.fromPoint(cx, cy) orelse m.primary();
+        const fb = if (ctx.getEnv(core.CallContext)) |c| c.window_id else core.WindowId.invalid;
+        const center_pos: ?struct { x: i32, y: i32 } = blk: {
+            reg.mu.lockUncancelable(reg.io);
+            defer reg.mu.unlock(reg.io);
+            const found = reg.findLocked(args.label, fb) orelse break :blk null;
+            break :blk .{
+                .x = @intFromFloat(@round(found.position.x.v + found.size.width.v / 2)),
+                .y = @intFromFloat(@round(found.position.y.v + found.size.height.v / 2)),
+            };
+        };
+        const c = center_pos orelse return m.primary();
+        return m.fromPoint(c.x, c.y) orelse m.primary();
     }
 
     /// `plugin:window|monitor_from_point` — the display containing a physical pixel.
@@ -1192,13 +1200,13 @@ pub const Commands = struct {
         return "Z-Ts Application";
     }
 
-    /// `plugin:window|theme` — title-bar theme (`"dark"` / `"light"`).
+    /// `plugin:window|theme` — title-bar theme (`"system"` / `"dark"` / `"light"`).
     pub fn theme(ctx: *rpc.Ctx, reg: *WindowRegistry, args: struct { label: ?[]const u8 = null }) []const u8 {
         const call_ctx = ctx.getEnv(core.CallContext);
         const fb = if (call_ctx) |c| c.window_id else core.WindowId.invalid;
         reg.mu.lockUncancelable(reg.io);
         defer reg.mu.unlock(reg.io);
-        return if (reg.findLocked(args.label, fb)) |e| e.theme else "dark";
+        return if (reg.findLocked(args.label, fb)) |e| @tagName(e.extras.theme) else "dark";
     }
 
     /// `plugin:window|is_fullscreen`.
@@ -1286,7 +1294,7 @@ pub const Commands = struct {
         const fb = if (ctx.getEnv(core.CallContext)) |c| c.window_id else core.WindowId.invalid;
         reg.mu.lockUncancelable(reg.io);
         defer reg.mu.unlock(reg.io);
-        return if (reg.findLocked(args.label, fb)) |e| e.enabled else true;
+        return if (reg.findLocked(args.label, fb)) |e| e.extras.enabled else true;
     }
 
     /// `plugin:window|is_always_on_top`.
@@ -1692,4 +1700,83 @@ test "creation-time extras survive the full-snapshot applyExtras path" {
     try testing.expectEqual(true, sent.visible_on_all_workspaces);
     try testing.expectEqual(true, sent.always_on_bottom);
     try testing.expectEqual(true, sent.ignore_cursor_events);
+}
+
+test "P0/P1 regression: unknown label rejects without mutating main; theme, is_enabled and current_monitor stay in sync" {
+    var rec = core.RecordingHost.init(testing.allocator);
+    defer rec.deinit();
+    const main_id = try rec.host().createWindow(.{ .label = "main", .title = "Main Window" });
+
+    var reg = WindowRegistry.init(testing.allocator, testing.io);
+    defer reg.deinit();
+    try reg.registerWindow(main_id, .{ .label = "main", .title = "Main Window", .theme = .system });
+
+    var monitors = try monitor.MonitorRegistry.init(testing.allocator, testing.io);
+    defer monitors.deinit();
+    reg.monitors = &monitors;
+
+    const S = rpc.Schema(.{ .window = Commands });
+    var router = S.bind(.{ .window = &reg });
+    const h = router.handler();
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var call_ctx: core.CallContext = .{ .host = rec.host(), .window_id = main_id };
+    var ctx = rpc.Ctx.init(testing.io, arena.allocator()).withEnv(&call_ctx);
+
+    // 1. Unknown explicit label MUST fail with UnknownWindowLabel and NEVER mutate or close "main"!
+    {
+        var r_title = h.dispatch(testing.allocator, &ctx, "plugin:window|set_title", "{\"label\":\"ghost\",\"value\":\"Hacked\"}");
+        defer r_title.deinit();
+        try testing.expectEqual(core.IpcStatus.err, r_title.status);
+        try testing.expect(std.mem.indexOf(u8, r_title.body.slice(), "UnknownWindowLabel") != null);
+        try testing.expectEqualStrings("Main Window", reg.entries.items[0].title);
+        try testing.expectEqualStrings("Main Window", rec.windows.get(main_id).?.title);
+    }
+    {
+        var r_close = h.dispatch(testing.allocator, &ctx, "plugin:window|close", "{\"label\":\"ghost\"}");
+        defer r_close.deinit();
+        try testing.expectEqual(core.IpcStatus.err, r_close.status);
+        try testing.expect(std.mem.indexOf(u8, r_close.body.slice(), "UnknownWindowLabel") != null);
+        // "main" must still be open in the host!
+        try testing.expect(rec.windows.get(main_id) != null);
+    }
+
+    // 2. Omitting `label` (`label == null`) still targets the caller's window ("main").
+    {
+        var r_ok = h.dispatch(testing.allocator, &ctx, "plugin:window|set_title", "{\"value\":\"Updated Main\"}");
+        defer r_ok.deinit();
+        try testing.expectEqual(core.IpcStatus.ok, r_ok.status);
+        try testing.expectEqualStrings("Updated Main", reg.entries.items[0].title);
+    }
+
+    // 3. `set_theme` -> `theme` and `set_enabled` -> `is_enabled` reflect updated extras state.
+    {
+        var r_set = h.dispatch(testing.allocator, &ctx, "plugin:window|set_theme", "{\"label\":\"main\",\"value\":\"light\"}");
+        defer r_set.deinit();
+        try testing.expectEqual(core.IpcStatus.ok, r_set.status);
+
+        var r_get = h.dispatch(testing.allocator, &ctx, "plugin:window|theme", "{\"label\":\"main\"}");
+        defer r_get.deinit();
+        try testing.expectEqual(core.IpcStatus.ok, r_get.status);
+        try testing.expectEqualStrings("\"light\"", r_get.body.slice());
+    }
+    {
+        var r_set = h.dispatch(testing.allocator, &ctx, "plugin:window|set_enabled", "{\"label\":\"main\",\"value\":false}");
+        defer r_set.deinit();
+        try testing.expectEqual(core.IpcStatus.ok, r_set.status);
+
+        var r_get = h.dispatch(testing.allocator, &ctx, "plugin:window|is_enabled", "{\"label\":\"main\"}");
+        defer r_get.deinit();
+        try testing.expectEqual(core.IpcStatus.ok, r_get.status);
+        try testing.expectEqualStrings("false", r_get.body.slice());
+    }
+
+    // 4. `current_monitor` runs cleanly under mutex lock.
+    {
+        var r_mon = h.dispatch(testing.allocator, &ctx, "plugin:window|current_monitor", "{\"label\":\"main\"}");
+        defer r_mon.deinit();
+        try testing.expectEqual(core.IpcStatus.ok, r_mon.status);
+        try testing.expect(std.mem.indexOf(u8, r_mon.body.slice(), "default") != null);
+    }
 }

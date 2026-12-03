@@ -421,7 +421,7 @@ pub const DevServer = struct {
             return;
         };
 
-        const bytes = self.readAsset(arena, relative) orelse {
+        const asset = self.readAsset(arena, relative) orelse {
             try req.respond("404 — not found in " ++ "web/\n", .{
                 .status = .not_found,
                 .keep_alive = false,
@@ -431,32 +431,37 @@ pub const DevServer = struct {
         };
 
         // Only markup is rewritten: a `</body>` inside a `.js` file is not an HTML document.
-        const body = if (project.isHtml(relative))
-            try project.injectReload(arena, bytes, self.build.load(.acquire))
+        const body = if (project.isHtml(asset.path))
+            try project.injectReload(arena, asset.bytes, self.build.load(.acquire))
         else
-            bytes;
+            asset.bytes;
 
         try req.respond(body, .{
             .status = .ok,
             .keep_alive = false,
             .extra_headers = &.{
-                .{ .name = "content-type", .value = project.mimeType(relative) },
+                .{ .name = "content-type", .value = project.mimeType(asset.path) },
                 .{ .name = "cache-control", .value = "no-store" },
             },
         });
     }
 
+    const ResolvedAsset = struct {
+        path: []const u8,
+        bytes: []const u8,
+    };
+
     /// Reads `relative` from the served directory. A path without an extension is retried as a
     /// directory index (`/docs` → `/docs/index.html`), which is what a hand-written link does.
-    fn readAsset(self: *DevServer, arena: Allocator, relative: []const u8) ?[]const u8 {
+    fn readAsset(self: *DevServer, arena: Allocator, relative: []const u8) ?ResolvedAsset {
         if (self.root_dir.readFileAlloc(self.io, relative, arena, .limited(max_asset_bytes))) |bytes| {
-            return bytes;
+            return .{ .path = relative, .bytes = bytes };
         } else |_| {}
 
         if (std.mem.indexOfScalar(u8, std.fs.path.basename(relative), '.') == null) {
             const index = std.fmt.allocPrint(arena, "{s}/index.html", .{relative}) catch return null;
             if (self.root_dir.readFileAlloc(self.io, index, arena, .limited(max_asset_bytes))) |bytes| {
-                return bytes;
+                return .{ .path = index, .bytes = bytes };
             } else |_| {}
         }
         return null;
@@ -677,8 +682,36 @@ test "the dev server serves web/, injects the reload script and refuses traversa
     try testing.expect(std.mem.find(u8, missing, "404") != null);
 }
 
-/// Minimal HTTP/1.1 GET used by the tests above (and by `zts dev`'s own smoke check).
-fn getBody(alloc: Allocator, port: u16, target: []const u8) ![]u8 {
+test "P1 regression: clean URL /docs resolves docs/index.html with text/html MIME and live-reload script" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(testing.io, "docs");
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "docs/index.html",
+        .data = "<!doctype html><html><body><h1>Docs</h1></body></html>",
+    });
+
+    const root_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer testing.allocator.free(root_path);
+    var server = try DevServer.start(testing.allocator, testing.io, root_path, "127.0.0.1", 0);
+    defer server.deinit();
+
+    const raw = try getRawResponse(testing.allocator, server.port(), "/docs");
+    defer testing.allocator.free(raw);
+
+    const split = std.mem.find(u8, raw, "\r\n\r\n") orelse return error.InvalidHttpResponse;
+    const head = raw[0..split];
+    const body = raw[split + 4 ..];
+
+    try testing.expect(std.mem.find(u8, head, " 200 ") != null);
+    try testing.expect(std.mem.find(u8, head, "text/html") != null);
+    try testing.expect(std.mem.find(u8, body, "<h1>Docs</h1>") != null);
+    try testing.expect(std.mem.find(u8, body, "data-zts-dev") != null);
+}
+
+/// Minimal HTTP/1.1 GET returning the full raw status line, headers, and body.
+fn getRawResponse(alloc: Allocator, port: u16, target: []const u8) ![]u8 {
     const io = testing.io;
     const address = try Io.net.IpAddress.parse("127.0.0.1", port);
     const stream = try address.connect(io, .{ .mode = .stream, .protocol = .tcp });
@@ -694,7 +727,12 @@ fn getBody(alloc: Allocator, port: u16, target: []const u8) ![]u8 {
     var body: std.Io.Writer.Allocating = .init(alloc);
     errdefer body.deinit();
     _ = try reader.interface.streamRemaining(&body.writer);
-    const response = try body.toOwnedSlice();
+    return try body.toOwnedSlice();
+}
+
+/// Minimal HTTP/1.1 GET used by the tests above (and by `zts dev`'s own smoke check).
+fn getBody(alloc: Allocator, port: u16, target: []const u8) ![]u8 {
+    const response = try getRawResponse(alloc, port, target);
     const split = std.mem.find(u8, response, "\r\n\r\n") orelse return response;
     const head = response[0..split];
     // Every response in this server is `connection: close`, so the remainder is the body.
