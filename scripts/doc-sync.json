@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "verified": {
-    "date": "2026-12-03",
-    "commit": "b9a2d11",
+    "date": "2026-12-04",
+    "commit": "2cbbb55",
     "zts_version": "0.1.0",
     "zig_version": "0.17.1",
     "checks": [
@@ -30,7 +30,7 @@
       "scripts/check-docs.py",
       "scripts/gen-framework-tutorials.py"
     ],
-    "implementation_sha256": "3c6425a93797a80fc270f6d9d76f817834c382c2b5db374ccf35bfb60ec548ff"
+    "implementation_sha256": "9049254adf4cdf98ae08b303572fe4331c65c947faaf4e6f09a44f94d7f51a17"
   },
   "pages": [
     {
@@ -43,9 +43,9 @@
     {
       "ja": "docs/INDEX.md",
       "en": "docs/INDEX.en.md",
-      "last_rewritten": "2026-11-15",
-      "ja_sha256": "37cb3361ac3aad68ddbf419022da0eaf628be02999000d5edbef7192d0a3c48c",
-      "en_sha256": "68b7c204ca63f13166a69a613b899027db04ef5da0f3d1769dd222ff213e8181"
+      "last_rewritten": "2026-12-04",
+      "ja_sha256": "82088231b7f5590ca769172806d8e37bdf52154a15cc9e22590c8adae7cbb54c",
+      "en_sha256": "e3834416397fc7a0a6d4a27479691e6e18d33ee89287b652afd64288d6b0a027"
     },
     {
       "ja": "docs/contributing/README.md",
@@ -58,8 +58,8 @@
       "ja": "docs/contributing/doc-sync.md",
       "en": "docs/contributing/doc-sync.en.md",
       "last_rewritten": "2026-10-21",
-      "ja_sha256": "74efbeb6041895acb5b2904784f3968eb5834f31febc410d15129f302f17abab",
-      "en_sha256": "482ea4668c2a63928352808d1b7906f1d6117e3e3c4ee5319b2cae0507ebbd65"
+      "ja_sha256": "07539034d23203e493a4b1354bd564913f4e86f34f2ec0eaffce6abf06b63a3d",
+      "en_sha256": "70984217398cb48bab6774ca18404f5b9574eec66e5306c7a2f0ccc1e2913c03"
     },
     {
       "ja": "docs/contributing/gitflow.md",
@@ -92,9 +92,9 @@
     {
       "ja": "docs/contributing/writing-docs.md",
       "en": "docs/contributing/writing-docs.en.md",
-      "last_rewritten": "2026-10-21",
-      "ja_sha256": "a0adae2d8323a60dedf750cbe15dcd727d729d12d6a3a7073aa21303e0fef851",
-      "en_sha256": "af65352bbb2402c34c487f8e9e0c51532ec71bc0c79fb0571a4737037bdaa4a8"
+      "last_rewritten": "2026-12-04",
+      "ja_sha256": "d1fd3482e237989e737137e39586012964e92fb38231a57357722b363002ca29",
+      "en_sha256": "92f6c933b65b75396869452977891ce716fb5b5495eee5c3d39145f17edabdb8"
     },
     {
       "ja": "docs/glossary.md",

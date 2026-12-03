@@ -220,12 +220,12 @@ TypeScript の `tsconfig` リファレンスに倣い、**1 項目 = 既定値 +
 [`../INDEX.en.md`](../INDEX.en.md) の**両方**に 1 行足します。索引はサイドバーを手で写した
 ものなので、放っておくと「サイドバーにしか無いページ」ができます。規約 11 が、日本語版の
 全ページ（と用語集）が日本語の索引から、英語版の全ページが英語の索引からリンクされているかを
-検査します。**順番は検査しません** — 並びは `src/docsite/main.zig` の `GroupKey` が正本です。
+検査します。**順番は検査しません** — 並びは `src/docsite/main_corpus.zig` の `GroupKey` が正本です。
 
 **左メニューは全ページ・両言語で同じ並び**です。`GroupKey.order()` は言語を引数に取らず、
 先頭 6 グループは「学習パスの入口 + 5 つの番号付きステップ」と決まっています。グループ内の
 順番は [`src/docsite/learn_path.zig`](../../src/docsite/learn_path.zig) の `page_order`
-（章の読み順）と `main.zig` の `navRank()`（索引・サンプルなど）が決めます。ファイル名の
+（章の読み順）と `main_sidebar.zig` の `navRank()`（索引・サンプルなど）が決めます。ファイル名の
 アルファベット順は**読み順ではありません**。新しいページを足したら `page_order` に 1 行足し、
 [`../INDEX.md`](../INDEX.md) にも 1 行足してください。未掲載のページは落とされず末尾に
 アルファベット順で出るので、まずは追加だけでも壊れません。
@@ -293,10 +293,10 @@ TypeScript の `tsconfig` リファレンスに倣い、**1 項目 = 既定値 +
 | 生成物 | 中身 | どこで |
 |---|---|---|
 | `docs/api/**` | 90 ページ。`///` から生成 | `src/docsite/apidoc.zig` |
-| `docs/reference/errors.html` | `error{…}` の索引 | `src/docsite/main.zig` |
+| `docs/reference/errors.html` | `error{…}` の索引 | `src/docsite/main_pages.zig` |
 | `assets/search-index.js` | 宣言 + メンバ + 用語 + ページ | `src/docsite/main.zig` |
-| `llms.txt` / `llms-full.txt` | エージェント向け目次と全文 | `src/docsite/main.zig` |
-| `sitemap.xml` / `404.html` | クローラ向け／行き止まりからの回復 | `src/docsite/main.zig` |
+| `llms.txt` / `llms-full.txt` | エージェント向け目次と全文 | `src/docsite/main_pages.zig` |
+| `sitemap.xml` / `404.html` | クローラ向け／行き止まりからの回復 | `src/docsite/main_pages.zig` |
 
 `llms.txt` はサイドバーと同じ並びから作られるので、**サイドバーと中身がずれません**。
 新しいページを足したら、何もしなくてもここに入ります。

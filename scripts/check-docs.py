@@ -33,7 +33,7 @@ cheap (regexes over checked-in text), so they run in CI on every push and locall
 11. Index coverage   — every page a reader can reach must be linked from its language's index
                       (`docs/INDEX.md` / `docs/INDEX.en.md`). The index is a hand-written mirror of
                       the sidebar; a page added without a row is a page only the sidebar knows
-                      about. The rule checks coverage, not order: the order lives in main.zig.
+                      about. The rule checks coverage, not order: the order lives in main_corpus.zig.
 12. Path budget      — the minutes quoted in README, the index and both learning hubs come from
                       `learn_path.zig`, and the sidebar's first six groups are the five numbered
                       steps. A third tutorial that leaves the rail at "15 min" is a lie; a
@@ -437,7 +437,7 @@ for md in sorted(set(reader_files)):
 
 # The index mirrors the sidebar by hand. Coverage is the part a human forgets: adding a page and
 # not adding a row leaves it discoverable only through navigation. Order is not checked here — it
-# is generated from `GroupKey` in main.zig.
+# is generated from `GroupKey` in main_corpus.zig.
 def reader_pairs():
     """(Japanese page, English page) for every page a reader can reach."""
     pairs = []
@@ -494,7 +494,7 @@ for index, en in (("docs/INDEX.md", False), ("docs/INDEX.en.md", True)):
 # `docs/INDEX.md` and the two learning hubs quote those numbers by hand, so adding a tutorial
 # without editing them leaves the site claiming a 60-minute path that now takes 95 minutes.
 LEARN_PATH_ZIG = "src/docsite/learn_path.zig"
-MAIN_ZIG = "src/docsite/main.zig"
+GROUP_KEY_ZIG = "src/docsite/main_corpus.zig"
 if not os.path.isfile(LEARN_PATH_ZIG):
     errors.append(f"{LEARN_PATH_ZIG}: missing (the learning path has no single source of truth)")
 else:
@@ -531,17 +531,17 @@ else:
                         f"{LEARN_PATH_ZIG} says {minutes} (rule 12)"
                     )
 
-    main = open(MAIN_ZIG, encoding="utf-8").read() if os.path.isfile(MAIN_ZIG) else ""
+    main = open(GROUP_KEY_ZIG, encoding="utf-8").read() if os.path.isfile(GROUP_KEY_ZIG) else ""
     if re.search(r"fn order\(lang: i18n\.Lang\)", main):
         errors.append(
-            f"{MAIN_ZIG}: GroupKey.order() takes a language — the left menu must be the same list "
+            f"{GROUP_KEY_ZIG}: GroupKey.order() takes a language — the left menu must be the same list "
             f"on every page and in both languages (rule 12)"
         )
     order = re.search(r"fn order\(\) \[\]const GroupKey \{\s*return &\.\{(.*?)\};", main, re.S)
     keys = re.findall(r"\.([a-z_]+)", order.group(1)) if order else []
     if keys[:6] != ["learn", "start", "concepts", "tutorials", "patterns", "guides"]:
         errors.append(
-            f"{MAIN_ZIG}: the sidebar must open with the learning hub and the five numbered steps "
+            f"{GROUP_KEY_ZIG}: the sidebar must open with the learning hub and the five numbered steps "
             f"(got {keys[:6]}; rule 12)"
         )
 

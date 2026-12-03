@@ -96,7 +96,7 @@ reads `./zigw build` stops at a missing file. Reader pages may name `zts` and or
 rule 10 scans `README.md`, `docs/INDEX.md`, `docs/learn/`, `docs/reference/` and example READMEs.
 
 When you add a reader page, add **one row to each language's index**. Rule 11 checks coverage, not
-order: the sidebar order is generated from `GroupKey` in `src/docsite/main.zig`.
+order: the sidebar order is generated from `GroupKey` in `src/docsite/main_corpus.zig`.
 
 **The left menu is the same list on every page and in both languages.** `GroupKey.order()` takes no
 language; its first six groups are the learning hub plus the five numbered steps. Within a group the

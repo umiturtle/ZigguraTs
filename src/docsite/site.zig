@@ -1,4 +1,8 @@
-//! `M5-06` documentation site — the page shell, the sidebar and the search index.
+//! `M5-06` documentation site — the page shell and the sidebar.
+//!
+//! The link checker (`site_links.zig`), the generated section indexes (`site_directory.zig`) and
+//! the search index (`site_search.zig`) are separate files; this module re-exports them so the
+//! generator keeps a single `site.*` entry point.
 //!
 //! The site is generated *by the project itself* (dogfooding): `./zigw build docs` runs
 //! `src/docsite/main.zig`, which walks `docs/**.md` (+ `AGENTS.md`, `README.md`, the example
@@ -18,6 +22,10 @@ const markdown = @import("markdown.zig");
 const paths = @import("paths.zig");
 const learn_path = @import("learn_path.zig");
 const i18n = @import("i18n.zig");
+const escape = @import("escape.zig");
+const site_links = @import("site_links.zig");
+const site_directory = @import("site_directory.zig");
+const site_search = @import("site_search.zig");
 
 /// Re-exported from `paths.zig` so existing callers (`main.zig`, the API generator) keep using
 /// `site.relativeHref`; the renderer imports `paths.zig` directly to avoid an import cycle.
@@ -27,6 +35,7 @@ pub const relativeHref = paths.relativeHref;
 /// helpers accept both and the public entry points narrow it to `OutOfMemory` (see `markdown.zig`).
 const Error = Allocator.Error || error{WriteFailed};
 
+/// One sidebar link.
 pub const NavEntry = struct {
     /// Site-relative path of the generated page (`docs/tasks/M5-01-build-tools.html`).
     href: []const u8,
@@ -37,17 +46,31 @@ pub const NavEntry = struct {
 };
 
 pub const Group = struct {
+    /// Sidebar heading, already localised (`2 · 仕組みを知る`, `API`, …).
     heading: []const u8,
+    /// Pages of the group, in reading order.
     entries: []const NavEntry,
 };
 
 /// One step of the breadcrumb trail. The last crumb has no `href`.
-pub const Crumb = struct { label: []const u8, href: []const u8 = "" };
+pub const Crumb = struct {
+    /// Visible text of the crumb.
+    label: []const u8,
+    /// Site-relative target; `""` renders the crumb as the current page.
+    href: []const u8 = "",
+};
 
 /// A previous/next page in the reader's order (the sidebar order, which is the learning order).
-pub const NavLink = struct { title: []const u8, href: []const u8 };
+pub const NavLink = struct {
+    /// Title of the neighbouring page.
+    title: []const u8,
+    /// Site-relative path of the neighbouring page.
+    href: []const u8,
+};
 
+/// Everything [`renderPage`] needs to wrap a body in the site shell.
 pub const Layout = struct {
+    /// Suffix of every `<title>` and the brand next to the logo.
     site_title: []const u8 = "ziggurats",
     /// Currently rendered page; `""` for the landing page.
     active_href: []const u8 = "",
@@ -73,6 +96,7 @@ pub const Layout = struct {
     crumbs: []const Crumb = &.{},
     /// Reading order neighbours. `null` at the ends of a group.
     prev: ?NavLink = null,
+    /// The page after this one in reading order. `null` at the end of a group.
     next: ?NavLink = null,
     /// Language of the page. Drives `<html lang>`, every chrome string and the switcher.
     lang: i18n.Lang = .ja,
@@ -81,8 +105,32 @@ pub const Layout = struct {
     alt_href: ?[]const u8 = null,
 };
 
+/// Error set of [`renderPage`] and the other HTML writers.
 pub const layout_error = Error;
+/// Re-exported so callers can build a table of contents without importing the renderer.
 pub const Heading = markdown.Heading;
+
+// The link checker, the section index and the search index live in their own files; they are
+// re-exported here so `site.checkLinks` & co. stay the generator's single entry point.
+
+/// See [`site_links.BrokenLink`].
+pub const BrokenLink = site_links.BrokenLink;
+/// See [`site_links.LinkRef`].
+pub const LinkRef = site_links.LinkRef;
+/// See [`site_links.LinkCheck`].
+pub const LinkCheck = site_links.LinkCheck;
+/// Verifies every relative link against the pages that were written (see `site_links.zig`).
+pub const checkLinks = site_links.checkLinks;
+/// Resolves a relative link against the directory of the page that contains it.
+pub const resolveRelative = site_links.resolveRelative;
+/// See [`site_directory.DirectoryEntry`].
+pub const DirectoryEntry = site_directory.DirectoryEntry;
+/// Body of a generated section landing page (see `site_directory.zig`).
+pub const renderDirectoryBody = site_directory.renderDirectoryBody;
+/// See [`site_search.SearchEntry`].
+pub const SearchEntry = site_search.SearchEntry;
+/// Serialises the client-side search index (see `site_search.zig`).
+pub const renderSearchIndex = site_search.renderSearchIndex;
 
 /// The page shell. `{root}` is the relative prefix back to the site root, `{title}` the escaped
 /// document title; every other string is supplied by [`i18n.Strings`] so no user-facing literal
@@ -482,246 +530,7 @@ fn replaceAll(arena: Allocator, text: []const u8, needle: []const u8, replacemen
     return out.toOwnedSlice();
 }
 
-fn writeEscaped(writer: *std.Io.Writer, text: []const u8) !void {
-    for (text) |ch| {
-        switch (ch) {
-            '<' => try writer.writeAll("&lt;"),
-            '>' => try writer.writeAll("&gt;"),
-            '&' => try writer.writeAll("&amp;"),
-            '"' => try writer.writeAll("&quot;"),
-            else => try writer.writeByte(ch),
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Link verification
-// ---------------------------------------------------------------------------
-
-pub const BrokenLink = struct {
-    from: []const u8,
-    href: []const u8,
-    resolved: []const u8,
-};
-
-/// One `[text](href)` occurrence found on the page at `from`.
-pub const LinkRef = struct { from: []const u8, href: []const u8 };
-
-pub const LinkCheck = struct {
-    checked: usize = 0,
-    broken: []const BrokenLink = &.{},
-};
-
-/// Verifies that every relative link in `pages` points at a page we generated (or at a directory
-/// that has an `index.html`). Absolute URLs, `mailto:` and pure `#anchor` links are ignored; the
-/// caller has already rewritten `.md` → `.html`.
-pub fn checkLinks(
-    arena: Allocator,
-    pages: []const []const u8,
-    links: []const LinkRef,
-) Allocator.Error!LinkCheck {
-    var broken: std.ArrayListUnmanaged(BrokenLink) = .empty;
-    var checked: usize = 0;
-
-    for (links) |link| {
-        if (isExternal(link.href) or link.href.len == 0 or link.href[0] == '#') continue;
-        checked += 1;
-
-        const resolved = try resolveRelative(arena, link.from, link.href);
-        if (contains(pages, resolved)) continue;
-        // `../tasks/` (a link to a directory) resolves to that directory's generated index page.
-        if (contains(pages, try std.fmt.allocPrint(arena, "{s}/index.html", .{trimTrailingSlash(resolved)}))) continue;
-        try broken.append(arena, .{ .from = link.from, .href = link.href, .resolved = resolved });
-    }
-
-    return .{ .checked = checked, .broken = try broken.toOwnedSlice(arena) };
-}
-
-fn trimTrailingSlash(path: []const u8) []const u8 {
-    if (path.len > 1 and path[path.len - 1] == '/') return path[0 .. path.len - 1];
-    if (path.len == 1 and path[0] == '/') return "";
-    return path;
-}
-
-/// One entry of a generated section index (`docs/tasks/index.html`, …).
-pub const DirectoryEntry = struct {
-    href: []const u8,
-    title: []const u8,
-    summary: []const u8 = "",
-};
-
-/// Body of a section landing page: every page in that directory, with its first paragraph as a
-/// teaser. Rendered with the same shell as normal pages so the sidebar/TOC keep working.
-pub fn renderDirectoryBody(arena: Allocator, dir: []const u8, entries: []const DirectoryEntry) Error![]const u8 {
-    var out: std.Io.Writer.Allocating = .init(arena);
-    defer out.deinit();
-    const w = &out.writer;
-
-    const heading = try std.fmt.allocPrint(arena, "{s} の一覧（{d} 件）", .{ displayDir(dir), entries.len });
-    try w.writeAll("<h1>");
-    try writeEscaped(w, heading);
-    try w.writeAll("</h1>\n<ul class=\"dir-list\">\n");
-    for (entries) |entry| {
-        const file = entry.href[(std.mem.lastIndexOfScalar(u8, entry.href, '/') orelse 0) + 1 ..];
-        try w.writeAll("<li><a href=\"");
-        try writeEscaped(w, file);
-        try w.writeAll("\">");
-        try writeEscaped(w, entry.title);
-        try w.writeAll("</a>");
-        if (entry.summary.len > 0) {
-            try w.writeAll("<span class=\"dir-summary\">");
-            try writeEscaped(w, entry.summary);
-            try w.writeAll("</span>");
-        }
-        try w.writeAll("</li>\n");
-    }
-    try w.writeAll("</ul>\n");
-    return out.toOwnedSlice();
-}
-
-fn displayDir(dir: []const u8) []const u8 {
-    const names = [_]struct { dir: []const u8, label: []const u8 }{
-        .{ .dir = "docs/tasks", .label = "タスク" },
-        .{ .dir = "docs/decisions", .label = "設計判断（ADR）" },
-        .{ .dir = "docs/architecture", .label = "アーキテクチャ" },
-        .{ .dir = "docs/roadmap", .label = "ロードマップ" },
-        .{ .dir = "docs/reference", .label = "リファレンス" },
-        .{ .dir = "docs/learn/ja/guides", .label = "ガイド" },
-        .{ .dir = "docs/learn/en/guides", .label = "Guides" },
-        .{ .dir = "docs/learn/ja/concepts", .label = "概念" },
-        .{ .dir = "docs/learn/en/concepts", .label = "Concepts" },
-        .{ .dir = "docs/learn/ja/tutorials", .label = "チュートリアル" },
-        .{ .dir = "docs/learn/en/tutorials", .label = "Tutorials" },
-        .{ .dir = "docs/environment", .label = "実行環境" },
-        .{ .dir = "docs", .label = "ドキュメント" },
-        .{ .dir = "examples/frameworks", .label = "フレームワーク" },
-        .{ .dir = "examples/counter", .label = "カウンター" },
-        .{ .dir = "examples/gallery", .label = "ギャラリー" },
-        .{ .dir = "examples/c_embed", .label = "C 埋め込み" },
-    };
-    for (names) |entry| if (std.mem.eql(u8, dir, entry.dir)) return entry.label;
-    if (std.mem.lastIndexOfScalar(u8, dir, '/')) |slash| return dir[slash + 1 ..];
-    return dir;
-}
-
-fn isExternal(href: []const u8) bool {
-    return std.mem.startsWith(u8, href, "http://") or std.mem.startsWith(u8, href, "https://") or
-        std.mem.startsWith(u8, href, "mailto:") or std.mem.startsWith(u8, href, "//");
-}
-
-fn contains(haystack: []const []const u8, needle: []const u8) bool {
-    for (haystack) |item| if (std.mem.eql(u8, item, needle)) return true;
-    return false;
-}
-
-/// Resolves `href` (without its `#fragment`) against the directory of the page at `from`.
-pub fn resolveRelative(arena: Allocator, from: []const u8, href: []const u8) Allocator.Error![]const u8 {
-    var path = href;
-    if (std.mem.indexOfScalar(u8, path, '#')) |hash| path = path[0..hash];
-
-    var segments: std.ArrayListUnmanaged([]const u8) = .empty;
-    const base_end = std.mem.lastIndexOfScalar(u8, from, '/') orelse 0;
-    if (base_end > 0) {
-        var it = std.mem.splitScalar(u8, from[0..base_end], '/');
-        while (it.next()) |segment| {
-            if (segment.len == 0) continue;
-            try segments.append(arena, segment);
-        }
-    }
-    if (base_end == 0 and from.len > 0 and from[0] != '/') {
-        // The page lives at the site root.
-    }
-
-    if (std.mem.startsWith(u8, path, "/")) segments.clearRetainingCapacity();
-
-    var it = std.mem.splitScalar(u8, path, '/');
-    while (it.next()) |segment| {
-        if (segment.len == 0 or std.mem.eql(u8, segment, ".")) continue;
-        if (std.mem.eql(u8, segment, "..")) {
-            if (segments.items.len > 0) _ = segments.pop();
-            continue;
-        }
-        try segments.append(arena, segment);
-    }
-
-    var out: std.Io.Writer.Allocating = .init(arena);
-    defer out.deinit();
-    for (segments.items, 0..) |segment, index| {
-        if (index > 0) out.writer.writeByte('/') catch return error.OutOfMemory;
-        out.writer.writeAll(segment) catch return error.OutOfMemory;
-    }
-    return out.toOwnedSlice();
-}
-
-// ---------------------------------------------------------------------------
-// Search index
-// ---------------------------------------------------------------------------
-
-pub const SearchEntry = struct {
-    href: []const u8,
-    title: []const u8,
-    group: []const u8,
-    text: []const u8,
-    /// `ja` / `en`. The client sorts same-language hits first; without it, an English query
-    /// would be buried under Japanese pages that happen to contain the same Latin word.
-    lang: []const u8 = "ja",
-};
-
-/// A tiny client-side index: `window.ZTS_SEARCH = [...]`. No server, no dependency, ~1 byte per
-/// character and it works from `file://` as well (see `docs/` previews).
-pub fn renderSearchIndex(arena: Allocator, entries: []const SearchEntry) Error![]const u8 {
-    var out: std.Io.Writer.Allocating = .init(arena);
-    defer out.deinit();
-
-    try out.writer.writeAll("window.ZTS_SEARCH=");
-    try out.writer.writeAll("[");
-    for (entries, 0..) |entry, index| {
-        if (index > 0) try out.writer.writeAll(",");
-        try out.writer.writeAll("{\"u\":\"");
-        try writeJsString(&out.writer, entry.href);
-        try out.writer.writeAll("\",\"t\":\"");
-        try writeJsString(&out.writer, entry.title);
-        try out.writer.writeAll("\",\"g\":\"");
-        try writeJsString(&out.writer, entry.group);
-        try out.writer.writeAll("\",\"l\":\"");
-        try writeJsString(&out.writer, entry.lang);
-        try out.writer.writeAll("\",\"x\":\"");
-        // Cap the body: the index is shipped to every visitor.
-        try writeJsString(&out.writer, truncate(entry.text, 4000));
-        try out.writer.writeAll("\"}");
-    }
-    try out.writer.writeAll("];");
-    return out.toOwnedSlice();
-}
-
-fn truncate(text: []const u8, max: usize) []const u8 {
-    if (text.len <= max) return text;
-    var cut = max;
-    while (cut > 0 and (text[cut] & 0xC0) == 0x80) cut -= 1; // do not split a UTF-8 sequence
-    return text[0..cut];
-}
-
-fn writeJsString(writer: *std.Io.Writer, text: []const u8) !void {
-    for (text) |ch| {
-        switch (ch) {
-            '"' => try writer.writeAll("\\\""),
-            '\\' => try writer.writeAll("\\\\"),
-            '\n' => try writer.writeAll("\\n"),
-            '\r' => {},
-            '\t' => try writer.writeAll("\\t"),
-            '<' => try writer.writeAll("\\u003c"),
-            '>' => try writer.writeAll("\\u003e"),
-            '&' => try writer.writeAll("\\u0026"),
-            else => {
-                if (ch < 0x20) {
-                    try writer.print("\\u{x:0>4}", .{ch});
-                } else {
-                    try writer.writeByte(ch);
-                }
-            },
-        }
-    }
-}
+const writeEscaped = escape.writeText;
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -729,23 +538,10 @@ fn writeJsString(writer: *std.Io.Writer, text: []const u8) !void {
 
 const testing = std.testing;
 
-test "relativeHref walks up from the page directory" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    try testing.expectEqualStrings("tasks/M5-01-build-tools.html", try relativeHref(arena, "index.html", "tasks/M5-01-build-tools.html"));
-    try testing.expectEqualStrings("../../index.html", try relativeHref(arena, "docs/tasks/x.html", "index.html"));
-    try testing.expectEqualStrings("../decisions/0017.html", try relativeHref(arena, "docs/tasks/x.html", "docs/decisions/0017.html"));
-
-    // Same directory: no `../` at all.
-    try testing.expectEqualStrings("y.html", try relativeHref(arena, "docs/tasks/x.html", "docs/tasks/y.html"));
-    try testing.expectEqualStrings("mime.html", try relativeHref(arena, "docs/api/zts_web/index.html", "docs/api/zts_web/mime.html"));
-
-    // A directory whose name is a prefix of a sibling directory must not be treated as shared:
-    // `zts_web` is a prefix of `zts_webview` as a *string*, not as a path segment.
-    try testing.expectEqualStrings("../zts_webview/index.html", try relativeHref(arena, "docs/api/zts_web/mime.html", "docs/api/zts_webview/index.html"));
-    try testing.expectEqualStrings("../zts_web/index.html", try relativeHref(arena, "docs/api/zts_webview/mod.html", "docs/api/zts_web/index.html"));
+test {
+    _ = site_links;
+    _ = site_directory;
+    _ = site_search;
 }
 
 test "rootPrefix counts directories for asset URLs" {
@@ -756,71 +552,6 @@ test "rootPrefix counts directories for asset URLs" {
     try testing.expectEqualStrings("", try rootPrefix(arena, "index.html"));
     try testing.expectEqualStrings("../", try rootPrefix(arena, "docs/index.html"));
     try testing.expectEqualStrings("../../", try rootPrefix(arena, "docs/tasks/x.html"));
-}
-
-test "resolveRelative resolves dot segments against the page directory" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const cases = [_]struct { from: []const u8, href: []const u8, expected: []const u8 }{
-        .{ .from = "docs/tasks/M5-01.html", .href = "../architecture/build-tools.html", .expected = "docs/architecture/build-tools.html" },
-        .{ .from = "docs/tasks/M5-01.html", .href = "./M5-02.html", .expected = "docs/tasks/M5-02.html" },
-        .{ .from = "docs/tasks/M5-01.html", .href = "M5-02.html#3-設計", .expected = "docs/tasks/M5-02.html" },
-        .{ .from = "docs/tasks/M5-01.html", .href = "../../AGENTS.html", .expected = "AGENTS.html" },
-        .{ .from = "AGENTS.html", .href = "docs/INDEX.html", .expected = "docs/INDEX.html" },
-        .{ .from = "docs/INDEX.html", .href = "../examples/counter/README.html", .expected = "examples/counter/README.html" },
-    };
-    for (cases) |case| {
-        try testing.expectEqualStrings(case.expected, try resolveRelative(arena, case.from, case.href));
-    }
-}
-
-test "checkLinks reports only real breakage" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const pages = [_][]const u8{ "index.html", "docs/index.html", "docs/tasks/a.html", "docs/assets/site.css" };
-    const links = [_]LinkRef{
-        .{ .from = "docs/index.html", .href = "tasks/a.html" },
-        .{ .from = "docs/tasks/a.html", .href = "../index.html" },
-        .{ .from = "docs/index.html", .href = "https://tauri.app" },
-        .{ .from = "docs/tasks/a.html", .href = "../assets/site.css" },
-        .{ .from = "docs/tasks/a.html", .href = "#anchor" },
-    };
-    const ok = try checkLinks(arena, &pages, &links);
-    try testing.expectEqual(@as(usize, 3), ok.checked);
-    try testing.expectEqual(@as(usize, 0), ok.broken.len);
-
-    const bad_links = [_]LinkRef{
-        .{ .from = "docs/tasks/a.html", .href = "../nope.html" },
-    };
-    const bad = try checkLinks(arena, &pages, &bad_links);
-    try testing.expectEqual(@as(usize, 1), bad.broken.len);
-    try testing.expectEqualStrings("docs/nope.html", bad.broken[0].resolved);
-}
-
-test "search index is valid-ish JSON with escaped payloads" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const entries = [_]SearchEntry{
-        .{ .href = "docs/a.html", .title = "A \"quoted\" title", .group = "Tasks", .text = "line one\nline <two> & three" },
-    };
-    const json = try renderSearchIndex(arena, &entries);
-    try testing.expect(std.mem.startsWith(u8, json, "window.ZTS_SEARCH=[{\"u\":\"docs/a.html\",\"t\":\"A \\\"quoted\\\" title\""));
-    try testing.expect(std.mem.indexOf(u8, json, "line one\\nline \\u003ctwo\\u003e \\u0026 three") != null);
-    try testing.expect(std.mem.endsWith(u8, json, "];"));
-}
-
-test "truncate never splits a UTF-8 sequence" {
-    const text = "あああ"; // 9 bytes
-    const cut = truncate(text, 5);
-    try testing.expectEqual(@as(usize, 3), cut.len);
-    try testing.expectEqualStrings("あ", cut);
-    try testing.expectEqualStrings("ああ", truncate(text, 6));
 }
 
 test "renderPage produces a full document with nav, toc and assets" {

@@ -18,10 +18,10 @@ version was verified consistent with the implementation. The source of truth is
 ## Verified against
 
 - **Verified version**: `ziggurats 0.1.0` / Zig `0.17.1`
-- **Verified on**: `2026-12-03`
-- **Base commit**: `b9a2d11` (HEAD when verification began; the sha256 below identifies the implementation)
+- **Verified on**: `2026-12-04`
+- **Base commit**: `2cbbb55` (HEAD when verification began; the sha256 below identifies the implementation)
 - **Verified with**: `python3 scripts/check-docs.py` · `python3 scripts/gen-framework-tutorials.py --check` · `./zigw docs-check` · `./zigw quick-test` · `./zigw test -Mroot=src/cli/mod.zig` · `./zigw fmt --check src/ build.zig build.zig.zon`
-- **Implementation hash**: `3c6425a93797a80fc270f6d9d76f817834c382c2b5db374ccf35bfb60ec548ff`
+- **Implementation hash**: `9049254adf4cdf98ae08b303572fe4331c65c947faaf4e6f09a44f94d7f51a17`
 
 Implementation files compared: `build.zig`, `build.zig.zon`, `src/cli/args.zig`, `src/cli/main.zig`, `src/cli/template.zig`, `src/docsite/main.zig`, `src/docsite/learn_path.zig`, `src/docsite/i18n.zig`, `src/docsite/site.zig`, `src/docsite/frameworks.zig`, `src/docsite/frameworks.json`, `src/docsite/assets/site.js`, `src/docsite/assets/site.css`, `scripts/check-docs.py`, `scripts/gen-framework-tutorials.py`
 
@@ -30,14 +30,14 @@ Implementation files compared: `build.zig`, `build.zig.zon`, `src/cli/args.zig`,
 | Japanese | English | Last rewritten | Verified version |
 |---|---|---|---|
 | `README.md` | `README.en.md` | 2026-10-21 | 0.1.0 |
-| `docs/INDEX.md` | `docs/INDEX.en.md` | 2026-11-15 | 0.1.0 |
+| `docs/INDEX.md` | `docs/INDEX.en.md` | 2026-12-04 | 0.1.0 |
 | `docs/contributing/README.md` | `docs/contributing/README.en.md` | 2026-12-03 | 0.1.0 |
 | `docs/contributing/doc-sync.md` | `docs/contributing/doc-sync.en.md` | 2026-10-21 | 0.1.0 |
 | `docs/contributing/gitflow.md` | `docs/contributing/gitflow.en.md` | 2026-11-15 | 0.1.0 |
 | `docs/contributing/jujutsu.md` | `docs/contributing/jujutsu.en.md` | 2026-11-15 | 0.1.0 |
 | `docs/contributing/repository-map.md` | `docs/contributing/repository-map.en.md` | 2026-10-21 | 0.1.0 |
 | `docs/contributing/troubleshooting.md` | `docs/contributing/troubleshooting.en.md` | 2026-12-03 | 0.1.0 |
-| `docs/contributing/writing-docs.md` | `docs/contributing/writing-docs.en.md` | 2026-10-21 | 0.1.0 |
+| `docs/contributing/writing-docs.md` | `docs/contributing/writing-docs.en.md` | 2026-12-04 | 0.1.0 |
 | `docs/glossary.md` | `docs/glossary.en.md` | 2026-10-21 | 0.1.0 |
 | `docs/learn/ja/concepts/architecture.md` | `docs/learn/en/concepts/architecture.md` | 2026-10-21 | 0.1.0 |
 | `docs/learn/ja/concepts/commands.md` | `docs/learn/en/concepts/commands.md` | 2026-10-21 | 0.1.0 |

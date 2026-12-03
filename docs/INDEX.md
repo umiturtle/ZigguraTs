@@ -186,7 +186,7 @@ ziggurats には読者が 3 種類いて、使うコマンドもページも別�
 | ページ全体 | サイトの検索（`/` キー）。索引データは `assets/search-index.js` |
 | 機械可読な目次 | サイト直下の `llms.txt`（全文は `llms-full.txt`） |
 
-> **この索引の保守**: サイドバーの並びは [`src/docsite/main.zig`](../src/docsite/main.zig) の
+> **この索引の保守**: サイドバーの並びは [`src/docsite/main_corpus.zig`](../src/docsite/main_corpus.zig) の
 > `GroupKey`、学習パスの番号と所要分は [`src/docsite/learn_path.zig`](../src/docsite/learn_path.zig)
 > が正本です。ページを足したら、このページにも 1 行足してください。**足し忘れは
 > `check-docs.py` の規約 11 が落とします**（この索引は日本語版、
