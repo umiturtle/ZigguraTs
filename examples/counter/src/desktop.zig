@@ -42,6 +42,10 @@ pub fn main(init: std.process.Init) !void {
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--selftest")) {
+            if (comptime !zts.webview.has_headless_mock) {
+                std.debug.print("--selftest requires a build with -Dheadless-mock=true\n", .{});
+                return error.Unsupported;
+            }
             selftest = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             std.debug.print(
@@ -76,7 +80,7 @@ pub fn main(init: std.process.Init) !void {
 
     const win = try rt.openWindow(window_spec);
 
-    if (selftest) {
+    if (zts.webview.has_headless_mock and selftest) {
         try runSelftest(rt, win, &state);
         return;
     }

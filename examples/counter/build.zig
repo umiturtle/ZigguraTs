@@ -19,13 +19,20 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const strip: ?bool = if (optimize == .small) true else null;
+    const unwind_tables: ?std.builtin.UnwindTables = if (optimize == .small and target.result.os.tag != .windows) .none else null;
     const wasm_optimize = b.option(
         std.builtin.Optimize,
         "wasm-optimize",
         "Optimize mode for counter.wasm (debug/safe/fast/small; default small)",
     ) orelse .small;
 
-    const dep = b.dependency("z_ts", .{ .target = target, .optimize = optimize });
+    const headless_mock = b.option(bool, "headless-mock", "Override the z_ts headless mock default");
+    const dep = b.dependency("z_ts", .{
+        .target = target,
+        .optimize = optimize,
+        .@"headless-mock" = headless_mock,
+    });
 
     const zts_foundation = dep.module("zts_foundation");
     const zts_web = dep.module("zts_web");
@@ -57,24 +64,11 @@ pub fn build(b: *std.Build) void {
     build_web.addFileInput(b.path("web/tsconfig.json"));
     const web_dir = build_web.addOutputDirectoryArg("counter-web");
 
-    const frontend = embedFrontendDir(b, dep, .{
-        .src_dir = web_dir,
-        .module_name = "counter_frontend",
-    });
-
-    const desktop_imports: []const std.Build.Module.Import = &.{
-        .{ .name = "counter_frontend", .module = frontend.module },
-        .{ .name = "z_ts", .module = z_ts },
-        .{ .name = "zts_foundation", .module = zts_foundation },
-        .{ .name = "zts_web", .module = zts_web },
-        .{ .name = "zts_core", .module = zts_core },
-        .{ .name = "zts_rpc", .module = zts_rpc },
-        .{ .name = "zts_tauri", .module = zts_tauri },
-        .{ .name = "zts_wasm", .module = zts_wasm },
-    };
+    const manifest = embedFrontendDir(b, dep, web_dir);
+    const frontend = frontendModule(b, dep, manifest, target, optimize);
 
     const live_imports: []const std.Build.Module.Import = &.{
-        .{ .name = "counter_frontend", .module = frontend.module },
+        .{ .name = "counter_frontend", .module = frontend },
         .{ .name = "z_ts", .module = z_ts },
         .{ .name = "zts_bridge", .module = zts_bridge },
         .{ .name = "zts_foundation", .module = zts_foundation },
@@ -88,13 +82,10 @@ pub fn build(b: *std.Build) void {
     // -------------------------------------------------------------------------
     // 2. 成果物 ①: デスクトップ単一バイナリ
     // -------------------------------------------------------------------------
-    const desktop_mod = b.createModule(.{
-        .root_source_file = b.path("src/desktop.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = desktop_imports,
+    const desktop_exe = b.addExecutable(.{
+        .name = "counter",
+        .root_module = desktopModule(b, dep, frontend, target, optimize),
     });
-    const desktop_exe = b.addExecutable(.{ .name = "counter", .root_module = desktop_mod });
     b.installArtifact(desktop_exe);
 
     const desktop_step = b.step("desktop", "Build the desktop single binary (zig-out/bin/counter)");
@@ -108,6 +99,8 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/live.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
         .imports = live_imports,
     });
     const live_exe = b.addExecutable(.{ .name = "counter-live", .root_module = live_mod });
@@ -135,6 +128,8 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/wasm_app.zig"),
         .target = wasm_target,
         .optimize = wasm_optimize,
+        .strip = if (wasm_optimize == .small) true else null,
+        .unwind_tables = if (wasm_optimize == .small) .none else null,
         .imports = app_imports,
     });
     const wasm_exe = b.addExecutable(.{ .name = "counter", .root_module = wasm_app_mod });
@@ -146,8 +141,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/ssg_export.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
         .imports = &.{
-            .{ .name = "counter_frontend", .module = frontend.module },
+            .{ .name = "counter_frontend", .module = frontend },
             .{ .name = "zts_ssg", .module = zts_ssg },
             .{ .name = "zts_web", .module = zts_web },
             .{ .name = "zts_foundation", .module = zts_foundation },
@@ -189,7 +186,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
-            .{ .name = "counter_frontend", .module = frontend.module },
+            .{ .name = "counter_frontend", .module = frontend },
             .{ .name = "z_ts", .module = z_ts },
             .{ .name = "zts_bridge", .module = zts_bridge },
             .{ .name = "zts_foundation", .module = zts_foundation },
@@ -203,7 +200,15 @@ pub fn build(b: *std.Build) void {
     });
     const live_tests = b.addTest(.{ .root_module = live_test_mod });
 
-    const run_desktop_selftest = b.addRunArtifact(desktop_exe);
+    // Exercise the mock even when the installed desktop binary omits it. All imports in
+    // this executable come from the same dependency instance, including the manifest's zts_web.
+    const selftest_dep = b.dependency("z_ts", .{ .target = target, .optimize = optimize, .@"headless-mock" = true });
+    const selftest_frontend = frontendModule(b, selftest_dep, manifest, target, optimize);
+    const selftest_exe = b.addExecutable(.{
+        .name = "counter-selftest",
+        .root_module = desktopModule(b, selftest_dep, selftest_frontend, target, optimize),
+    });
+    const run_desktop_selftest = b.addRunArtifact(selftest_exe);
     run_desktop_selftest.addArg("--selftest");
 
     const test_step = b.step("test", "Run unit + live bridge E2E + static WebAssembly E2E");
@@ -221,21 +226,7 @@ pub fn build(b: *std.Build) void {
 // CSP ハッシュ / マニフェスト生成のロジックは全部ライブラリ側 (`src/build_tools/`) に 1 つだけ
 // 置き、このサンプルは「ステップを繋ぐだけ」で済む。
 // ---------------------------------------------------------------------------
-const EmbedFrontendDirOptions = struct {
-    src_dir: std.Build.LazyPath,
-    module_name: []const u8,
-};
-
-const EmbeddedFrontend = struct {
-    run: *std.Build.Step.Run,
-    module: *std.Build.Module,
-};
-
-fn embedFrontendDir(
-    b: *std.Build,
-    dep: *std.Build.Dependency,
-    opts: EmbedFrontendDirOptions,
-) EmbeddedFrontend {
+fn embedFrontendDir(b: *std.Build, dep: *std.Build.Dependency, src_dir: std.Build.LazyPath) std.Build.LazyPath {
     const scan_mod = b.createModule(.{
         .root_source_file = dep.builder.path("src/build_tools/embed_main.zig"),
         .target = b.graph.host,
@@ -247,17 +238,52 @@ fn embedFrontendDir(
     // 出力はディレクトリ（`assets_manifest.zig` + `files/**`）なので Zig は存在検証しない。
     run.has_side_effects = true;
     run.addArg("--src");
-    run.addDirectoryArg(opts.src_dir);
+    run.addDirectoryArg(src_dir);
     run.addArg("--out");
-    const generated_dir = run.addOutputDirectoryArg(opts.module_name);
+    const generated_dir = run.addOutputDirectoryArg("counter_frontend");
+    return generated_dir.path(b, "assets_manifest.zig");
+}
 
-    const module = b.createModule(.{
-        .root_source_file = generated_dir.path(b, "assets_manifest.zig"),
-        .target = b.graph.host,
-        .optimize = .debug,
+fn frontendModule(
+    b: *std.Build,
+    dep: *std.Build.Dependency,
+    manifest: std.Build.LazyPath,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.Optimize,
+) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = manifest,
+        .target = target,
+        .optimize = optimize,
+        .strip = if (optimize == .small) true else null,
+        .unwind_tables = if (optimize == .small and target.result.os.tag != .windows) .none else null,
         .link_libc = false,
         .imports = &.{.{ .name = "zts_web", .module = dep.module("zts_web") }},
     });
+}
 
-    return .{ .run = run, .module = module };
+fn desktopModule(
+    b: *std.Build,
+    dep: *std.Build.Dependency,
+    frontend: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.Optimize,
+) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("src/desktop.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = if (optimize == .small) true else null,
+        .unwind_tables = if (optimize == .small and target.result.os.tag != .windows) .none else null,
+        .imports = &.{
+            .{ .name = "counter_frontend", .module = frontend },
+            .{ .name = "z_ts", .module = dep.module("z_ts") },
+            .{ .name = "zts_foundation", .module = dep.module("zts_foundation") },
+            .{ .name = "zts_web", .module = dep.module("zts_web") },
+            .{ .name = "zts_core", .module = dep.module("zts_core") },
+            .{ .name = "zts_rpc", .module = dep.module("zts_rpc") },
+            .{ .name = "zts_tauri", .module = dep.module("zts_tauri") },
+            .{ .name = "zts_wasm", .module = dep.module("zts_wasm") },
+        },
+    });
 }

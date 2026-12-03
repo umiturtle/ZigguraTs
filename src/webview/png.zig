@@ -1,58 +1,26 @@
-//! Minimal PNG inspection + test-image encoding for `zts_webview`.
+//! Minimal stored-block PNG encoder for the mock backend and its tests.
 //!
-//! The screenshot API (`Engine.captureWindow` / `takeCapture`) hands PNG bytes back from three
-//! completely different native encoders (cairo, `NSBitmapImageRep`, WebView2 `CapturePreview`), so
-//! the only cross-platform way to learn the image size is to read the IHDR chunk. That parsing
-//! lives here, next to a *stored-block* PNG writer used by `HeadlessMock` and the unit tests — no
-//! zlib compressor is involved, so this file stays dependency-free and dead-code-eliminated out of
-//! production builds that never touch the mock.
-//!
-//! Everything here is deliberately strict: a truncated or non-PNG buffer returns an error instead
-//! of guessing, because a silently-zero size would make a blank CI artifact look like a pass.
+//! It does not need zlib. Native backends use their platform encoders and only import
+//! `png_header.zig` to read the dimensions of a finished screenshot.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
+const header = @import("png_header.zig");
 
 /// The 8-byte PNG magic (`\x89PNG\r\n\x1A\n`).
-pub const signature = [8]u8{ 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
-
+pub const signature = header.signature;
 /// Dimensions parsed out of a PNG's IHDR chunk.
-pub const Size = struct {
-    /// Width in pixels, read from the IHDR chunk.
-    width: u32,
-    /// Height in pixels, read from the IHDR chunk.
-    height: u32,
-};
-
-pub const Error = error{
-    NotPng,
-    Truncated,
-    InvalidChunk,
-};
-
+pub const Size = header.Size;
+/// Errors reported by the PNG header reader.
+pub const Error = header.Error;
 /// Reads `width` / `height` from the mandatory leading `IHDR` chunk.
 ///
 /// A conforming encoder always writes `IHDR` first, so a byte-accurate check of the signature, the
 /// chunk type and the length (13 bytes) is enough — no full decoder, no allocations.
-pub fn parseSize(bytes: []const u8) Error!Size {
-    if (bytes.len < 8 + 8 + 13 + 4) return Error.Truncated;
-    if (!std.mem.eql(u8, bytes[0..8], &signature)) return Error.NotPng;
-
-    const ihdr_len = std.mem.readInt(u32, bytes[8..12], .big);
-    if (ihdr_len != 13) return Error.InvalidChunk;
-    if (!std.mem.eql(u8, bytes[12..16], "IHDR")) return Error.InvalidChunk;
-
-    const width = std.mem.readInt(u32, bytes[16..20], .big);
-    const height = std.mem.readInt(u32, bytes[20..24], .big);
-    if (width == 0 or height == 0) return Error.InvalidChunk;
-    return .{ .width = width, .height = height };
-}
-
+pub const parseSize = header.parseSize;
 /// True when `bytes` starts with the PNG signature (cheap pre-check for logs / C callers).
-pub fn isPng(bytes: []const u8) bool {
-    return bytes.len >= signature.len and std.mem.eql(u8, bytes[0..signature.len], &signature);
-}
+pub const isPng = header.isPng;
 
 /// Encodes an 8-bit RGBA image as a valid PNG using **stored (uncompressed) deflate blocks**.
 ///
