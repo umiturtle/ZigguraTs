@@ -42,58 +42,95 @@ pub fn renderLanding(arena: Allocator, lang: i18n.Lang, groups: []const site.Gro
         \\</head>
         \\<body class="landing" data-root="{s}" data-lang="{s}">
         \\<header class="topbar landing-topbar">
-        \\  <a class="brand" href="{s}index.html"><span class="brand-mark">Z</span><span class="brand-name">ziggurats</span></a>
-        \\  <span class="brand-tagline">Tauri in Zig</span>
+        \\  <a class="brand" href="{s}{s}"><span class="brand-mark">{s}</span><span class="brand-name">ziggurats</span></a>
+        \\  <span class="version-pill">v0.2.0</span>
+        \\  {s}
         \\  <div class="topbar-actions">
         \\    <nav class="langs" aria-label="{s}"><a href="{s}index.html" hreflang="ja"{s}>日本語</a><a href="{s}en/index.html" hreflang="en"{s}>English</a></nav>
         \\    <button class="icon-btn" type="button" aria-label="{s}" data-theme-toggle>
         \\      <svg class="i-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.2" /><path d="M12 2v2.6M12 19.4V22M2 12h2.6M19.4 12H22M4.9 4.9l1.9 1.9M17.2 17.2l1.9 1.9M19.1 4.9l-1.9 1.9M6.8 17.2l-1.9 1.9" /></svg>
         \\      <svg class="i-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z" /></svg>
         \\    </button>
-        \\    <a class="icon-btn gh" href="https://github.com/umiturtle/Z-Ts" target="_blank" rel="noopener" aria-label="{s}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.34-3.37-1.34-.45-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.6.07-.6 1 .07 1.53 1.03 1.53 1.03.89 1.53 2.34 1.09 2.91.83.09-.65.35-1.09.63-1.34-2.22-.25-4.55-1.11-4.55-4.94 0-1.09.39-1.98 1.03-2.68-.1-.25-.45-1.27.1-2.65 0 0 .84-.27 2.75 1.02a9.5 9.5 0 0 1 5 0c1.91-1.29 2.75-1.02 2.75-1.02.55 1.38.2 2.4.1 2.65.64.7 1.03 1.59 1.03 2.68 0 3.84-2.34 4.68-4.57 4.93.36.31.68.92.68 1.85v2.75c0 .27.18.58.69.48A10 10 0 0 0 12 2Z" /></svg></a>
+        \\    <a class="icon-btn gh" href="https://github.com/umiturtle/ZigguraTs" target="_blank" rel="noopener" aria-label="{s}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.34-3.37-1.34-.45-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.6.07-.6 1 .07 1.53 1.03 1.53 1.03.89 1.53 2.34 1.09 2.91.83.09-.65.35-1.09.63-1.34-2.22-.25-4.55-1.11-4.55-4.94 0-1.09.39-1.98 1.03-2.68-.1-.25-.45-1.27.1-2.65 0 0 .84-.27 2.75 1.02a9.5 9.5 0 0 1 5 0c1.91-1.29 2.75-1.02 2.75-1.02.55 1.38.2 2.4.1 2.65.64.7 1.03 1.59 1.03 2.68 0 3.84-2.34 4.68-4.57 4.93.36.31.68.92.68 1.85v2.75c0 .27.18.58.69.48A10 10 0 0 0 12 2Z" /></svg></a>
         \\  </div>
         \\</header>
+        \\
+    , .{
+        lang.code(),                                        str.landing_lede,
+        lang.other().code(),                                prefix,
+        if (lang == .en) "index.html" else "en/index.html", prefix,
+        prefix,                                             prefix,
+        lang.code(),                                        prefix,
+        if (lang == .en) "en/index.html" else "index.html", site.brand_mark_svg,
+        try site.renderTopnav(arena, lang, prefix, ""),     str.language,
+        prefix,                                             if (lang == .ja) " class=\"active\" aria-current=\"true\"" else "",
+        prefix,                                             if (lang == .en) " class=\"active\" aria-current=\"true\"" else "",
+        str.theme,                                          str.github,
+    });
+
+    try w.print(
         \\<main class="landing-main">
-        \\  <section class="hero">
-        \\    <p class="eyebrow"><span class="dot" aria-hidden="true"></span>{s}</p>
-        \\    <h1>{s}<br /><span class="accent">{s}</span></h1>
-        \\    <p class="lede">{s}</p>
-        \\    <div class="cta">
-        \\      <a class="button primary" href="{s}{s}/start.html">{s}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6" /></svg></a>
-        \\      <a class="button" href="{s}{s}/tutorials/index.html">{s}</a>
-        \\      <a class="button ghost" href="{s}docs/api/index.html">{s}</a>
-        \\      <a class="button ghost" href="https://github.com/umiturtle/Z-Ts/releases/latest" target="_blank" rel="noopener">{s}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v10m0 0 4-4m-4 4-4-4M5 19h14" /></svg></a>
+        \\  <section class="hero-grid">
+        \\    <div class="hero">
+        \\      <p class="eyebrow"><span class="dot" aria-hidden="true"></span>{s}</p>
+        \\      <h1>{s}<br /><span class="accent">{s}</span></h1>
+        \\      <p class="lede">{s}</p>
+        \\      <div class="cta">
+        \\        <a class="button primary" href="{s}{s}/start.html">{s}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6" /></svg></a>
+        \\        <a class="button" href="{s}{s}/tutorials/index.html">{s}</a>
+        \\        <a class="button ghost" href="{s}docs/api/index.html">{s}</a>
+        \\        <a class="button ghost" href="https://github.com/umiturtle/ZigguraTs/releases/latest" target="_blank" rel="noopener">{s}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v10m0 0 4-4m-4 4-4-4M5 19h14" /></svg></a>
+        \\      </div>
+        \\      <p class="hero-meta">{s}</p>
         \\    </div>
-        \\    <p class="hero-meta">{s}</p>
-        \\  </section>
-        \\  <section class="terminal-card" aria-label="zts">
-        \\    <div class="terminal-bar"><span class="t-dot r"></span><span class="t-dot y"></span><span class="t-dot g"></span><span class="terminal-title">zts</span></div>
-        \\    <pre class="code"><code><span class="c-cmd">$ zts init my-app</span>
+        \\    <div class="terminal-card" aria-label="zts">
+        \\      <div class="terminal-bar">
+        \\        <span class="t-dot r"></span><span class="t-dot y"></span><span class="t-dot g"></span>
+        \\        <span class="terminal-title">zts · quickstart</span>
+        \\        <button class="terminal-copy" type="button" data-copy-terminal>{s}</button>
+        \\      </div>
+        \\      <pre class="code"><code><span class="c-cmd">$ zts init my-app</span>
         \\<span class="c-out">zts: created my-app (6 files)</span>
         \\<span class="c-cmd">$ cd my-app &amp;&amp; zts dev</span>
         \\<span class="c-out">zts: my_app — serving web/ at http://127.0.0.1:5173/</span>
         \\<span class="c-cmd">$ zts build</span>
         \\<span class="c-out">zts: building my_app (ReleaseSmall)
         \\zts: built zig-out/bin/my_app</span></code></pre>
+        \\    </div>
         \\  </section>
         \\
     , .{
-        lang.code(),                                                        str.landing_lede,
-        lang.other().code(),                                                prefix,
-        if (lang == .en) "index.html" else "en/index.html",                 prefix,
-        prefix,                                                             prefix,
-        lang.code(),                                                        prefix,
-        str.language,                                                       prefix,
-        if (lang == .ja) " class=\"active\" aria-current=\"true\"" else "", prefix,
-        if (lang == .en) " class=\"active\" aria-current=\"true\"" else "", str.theme,
-        str.github,                                                         str.landing_eyebrow,
-        str.landing_title_a,                                                str.landing_title_b,
-        str.landing_lede,                                                   prefix,
-        learn,                                                              str.landing_cta_start,
-        prefix,                                                             learn,
-        str.landing_cta_tutorial,                                           prefix,
-        str.landing_cta_api,                                                str.landing_cta_download,
-        str.landing_meta,
+        str.landing_eyebrow,      str.landing_title_a,
+        str.landing_title_b,      str.landing_lede,
+        prefix,                   learn,
+        str.landing_cta_start,    prefix,
+        learn,                    str.landing_cta_tutorial,
+        prefix,                   str.landing_cta_api,
+        str.landing_cta_download, str.landing_meta,
+        str.copy,
+    });
+
+    // ---- 3-artefact bento ----------------------------------------------------
+    try w.print(
+        \\<section class="bento" aria-labelledby="bento-title">
+        \\  <h2 class="section-title" id="bento-title">{s}</h2>
+        \\  <div class="bento-grid">
+        \\    <article class="bento-card"><span class="bento-tag">{s}</span><h3>{s}</h3><p>{s}</p></article>
+        \\    <article class="bento-card"><span class="bento-tag">{s}</span><h3>{s}</h3><p>{s}</p></article>
+        \\    <article class="bento-card"><span class="bento-tag">{s}</span><h3>{s}</h3><p>{s}</p></article>
+        \\  </div>
+        \\</section>
+    , .{
+        str.bento_title,
+        str.bento_1_tag,
+        str.bento_1_t,
+        str.bento_1_b,
+        str.bento_2_tag,
+        str.bento_2_t,
+        str.bento_2_b,
+        str.bento_3_tag,
+        str.bento_3_t,
+        str.bento_3_b,
     });
 
     // ---- the path, before any other choice ------------------------------------
@@ -156,15 +193,15 @@ pub fn renderLanding(arena: Allocator, lang: i18n.Lang, groups: []const site.Gro
             .blurb = "Every public declaration, generated from the /// comments, plus a glossary and an index of every error name.",
             .cta_label = "API reference",
             .cta_href = "docs/api/index.html",
-            .links = &.{ "docs/api/zts_tauri/index.html", "docs/glossary.html", "docs/reference/errors.html" },
+            .links = &.{ "docs/api/zts_tauri/index.html", "docs/glossary.en.html", "docs/reference/errors.html" },
         },
         .{
             .icon = "M6 3v12a3 3 0 0 0 3 3h6M12 3v12M4 21h6M14 21h6",
             .title = "See a working example",
             .blurb = "Nine frameworks drawing the same screen, a three-artefact counter, and a C99 embed — all built in CI.",
             .cta_label = "Examples",
-            .cta_href = "examples/frameworks/README.html",
-            .links = &.{ "examples/counter/README.html", "examples/c_embed/README.html", "examples/gallery/README.html" },
+            .cta_href = "examples/frameworks/README.en.html",
+            .links = &.{ "examples/counter/README.en.html", "examples/c_embed/README.en.html", "examples/gallery/README.en.html" },
         },
         .{
             .icon = "M9 12l2 2 4-4M12 3l8 4v6c0 5-3.5 7.5-8 8-4.5-.5-8-3-8-8V7z",
@@ -186,18 +223,18 @@ pub fn renderLanding(arena: Allocator, lang: i18n.Lang, groups: []const site.Gro
         .{
             .icon = "M4 5h16v12H4zM8 21h8M12 17v4",
             .title = "名前から引く",
-            .blurb = "全公開宣言（`///` から自動生成）、用語集、そしてエラー名の索引。",
+            .blurb = "全公開宣言（/// から自動生成）、用語集、そしてエラー名の索引。",
             .cta_label = "API リファレンス",
             .cta_href = "docs/api/index.html",
-            .links = &.{ "docs/api/zts_tauri/index.html", "docs/glossary.en.html", "docs/reference/errors.html" },
+            .links = &.{ "docs/api/zts_tauri/index.html", "docs/glossary.html", "docs/reference/errors.html" },
         },
         .{
             .icon = "M6 3v12a3 3 0 0 0 3 3h6M12 3v12M4 21h6M14 21h6",
             .title = "動くサンプルを見る",
             .blurb = "9 フレームワークが同じ画面を描くデモ、3 成果物のカウンター、C99 への埋め込み。すべて CI がビルドしています。",
             .cta_label = "サンプル",
-            .cta_href = "examples/frameworks/README.en.html",
-            .links = &.{ "examples/counter/README.en.html", "examples/c_embed/README.en.html", "examples/gallery/README.en.html" },
+            .cta_href = "examples/frameworks/README.html",
+            .links = &.{ "examples/counter/README.html", "examples/c_embed/README.html", "examples/gallery/README.html" },
         },
         .{
             .icon = "M9 12l2 2 4-4M12 3l8 4v6c0 5-3.5 7.5-8 8-4.5-.5-8-3-8-8V7z",
@@ -262,7 +299,22 @@ pub fn renderLanding(arena: Allocator, lang: i18n.Lang, groups: []const site.Gro
         }
         try stats.writer.writeAll(rest);
     }
-    try w.print("<p class=\"landing-stats\">{s}</p></section>", .{stats.written()});
+    try w.print(
+        \\<div class="metrics-strip">
+        \\  <div class="metric-item"><strong>{d}</strong><span>{s}</span></div>
+        \\  <div class="metric-item"><strong>{d}</strong><span>{s}</span></div>
+        \\  <div class="metric-item"><strong>{d}</strong><span>{s}</span></div>
+        \\</div>
+        \\<p class="landing-stats">{s}</p></section>
+    , .{
+        api.decl_count,
+        if (lang == .ja) "公開宣言" else "Declarations",
+        api.pages.len,
+        if (lang == .ja) "API ページ" else "API pages",
+        error_count,
+        if (lang == .ja) "エラー索引" else "Indexed errors",
+        stats.written(),
+    });
 
     // ---- everything else, folded -------------------------------------------
     // The sidebar order *is* the site map, so the folded list is generated from it: a renamed page
@@ -281,7 +333,7 @@ pub fn renderLanding(arena: Allocator, lang: i18n.Lang, groups: []const site.Gro
     try w.writeAll("</nav></details></section>");
     try w.writeAll("</main>");
     try w.print(
-        \\<footer class="footer landing-footer"><span>© ziggurats — {s}</span><span class="footer-meta"><a href="https://github.com/umiturtle/Z-Ts" target="_blank" rel="noopener">{s}</a></span></footer>
+        \\<footer class="footer landing-footer"><span>© ziggurats — {s}</span><span class="footer-meta"><a href="https://github.com/umiturtle/ZigguraTs" target="_blank" rel="noopener">{s}</a></span></footer>
         \\<script src="{s}assets/site.js"></script>
         \\</body>
         \\</html>

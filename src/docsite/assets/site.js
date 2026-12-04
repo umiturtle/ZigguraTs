@@ -69,6 +69,7 @@
   var COPIED = isJa ? "コピー済み" : "Copied";
 
   doc.querySelectorAll("pre.code").forEach(function (pre) {
+    if (pre.closest(".terminal-card")) return;
     var code = pre.querySelector("code");
     var langClass = code ? Array.prototype.find.call(code.classList, function (c) {
       return c.indexOf("language-") === 0;
@@ -123,13 +124,45 @@
     wrap.insertBefore(head, pre);
   });
 
+  doc.querySelectorAll("[data-copy-terminal]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var card = btn.closest(".terminal-card");
+      var cmdNodes = card ? card.querySelectorAll(".c-cmd") : [];
+      var cmds = Array.prototype.map.call(cmdNodes, function (n) {
+        return (n.textContent || "").replace(/^\$\s*/, "");
+      }).join("\n");
+      if (!cmds) return;
+      var done = function () {
+        btn.textContent = COPIED;
+        btn.classList.add("done");
+        setTimeout(function () {
+          btn.textContent = COPY;
+          btn.classList.remove("done");
+        }, 1500);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(cmds).then(done, function () { /* ignore */ });
+      } else {
+        var area = doc.createElement("textarea");
+        area.value = cmds;
+        area.setAttribute("aria-hidden", "true");
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        body.appendChild(area);
+        area.select();
+        try { doc.execCommand("copy"); done(); } catch (e) { /* ignore */ }
+        body.removeChild(area);
+      }
+    });
+  });
+
   /* -------------------------------------------------------------- 3. search */
 
   var input = doc.getElementById("search");
   var results = doc.getElementById("search-results");
   var index = window.ZTS_SEARCH || [];
-  // Pages live at different depths (`docs/tasks/x.html`), so hits resolve against the site root
-  // recorded on <body>.
+  // Pages live at different depths (`docs/reference/cli.html`), so hits resolve against the site
+  // root recorded on <body>.
   var siteRoot = (body && body.getAttribute("data-root")) || "";
 
   function fold(text) { return (text || "").toLowerCase(); }

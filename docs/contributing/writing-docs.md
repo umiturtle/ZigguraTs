@@ -2,7 +2,7 @@
 
 > **対象読者**: ziggurats のドキュメントを書く・直す人（人間とエージェント）。
 > **アプリを作る人は読む必要がありません** → [`../learn/ja/guides/index.md`](../learn/ja/guides/index.md)。
-> なぜこの形なのか（調査と原則）は [`../architecture/docs-as-a-product.md`](../architecture/docs-as-a-product.md)。
+> なぜこの形なのか（調査と原則）は [`../architecture/docs-as-a-product.md`](../../internal/architecture/docs-as-a-product.md)。
 
 ドキュメントが腐る原因は、ほぼ 1 つです。**書いた時点のコードと、書いた文章がずれる**。
 レビューでは見つからない（レビュアーは差分しか見ない）ので、機械に見張らせます。
@@ -30,12 +30,11 @@ CI も同じ 4 段を回します（[`.github/workflows/ci.yml`](../../.github/w
 |---|---|---|---|
 | 学ぶ | `docs/learn/ja/` と `docs/learn/en/` | アプリ作者 | [`guides/rpc.md`](../learn/ja/guides/rpc.md) / [`en/guides/rpc.md`](../learn/en/guides/rpc.md) |
 | 引く | `docs/reference/`、`docs/api/`（生成）、[`../glossary.md`](../glossary.md) | アプリ作者 | [`cli.md`](../reference/cli.md) |
-| 確かめる | `docs/decisions/`、`docs/architecture/` | メンテナ | [`docs-as-a-product.md`](../architecture/docs-as-a-product.md) |
-| 操る | `docs/contributing/`、`docs/environment/`、`docs/tasks/` | メンテナ | このページ |
+| 確かめる | `internal/decisions/`、`internal/architecture/` | メンテナ・エージェント | [`docs-as-a-product.md`](../../internal/architecture/docs-as-a-product.md) |
+| 操る | `docs/contributing/`、`internal/environment/`、`internal/tasks/` | メンテナ・エージェント | このページ |
 
-**迷ったら「アプリ作者が読むか」で決めます。** 読むなら上 2 層、読まないなら下 2 層です。
-内部資料は公開サイトでは「内部資料」1 エントリに畳まれ、検索索引にも入りません
-（[`../tasks/M5-09-docs-ux.md`](../tasks/M5-09-docs-ux.md) の U3）。
+**迷ったら「アプリ作者が読むか」で決めます。** 読むなら上 2 層（`docs/`）、読まないなら下 2 層（`internal/`）です。
+`internal/` と [`AGENTS.md`](../../AGENTS.md) は公開ドキュメントサイトにも検索索引にも入りません。
 
 ## 2. ページの骨格
 
@@ -63,7 +62,7 @@ CI も同じ 4 段を回します（[`.github/workflows/ci.yml`](../../.github/w
 | 移行 | `docs/learn/<lang>/guides/migrate-*` | 移行 |
 | エラー | `docs/reference/errors.html`（生成） | エラー |
 | API | `docs/api/**`（生成） | API |
-| 内部 | それ以外（`docs/architecture/` 等） | 内部 |
+| リポジトリ開発 | `docs/contributing/*` | 詳細 |
 
 `## ` 見出しは自動で目次になり、`#anchor` としてリンクできます。**見出し名を変えると
 アンカーも変わる**ので、リンク元も一緒に直します。
@@ -144,7 +143,7 @@ test "スキーマは名前空間を 1 つ持つ" {
 
 > なぜ実行しないのか: 例の多くはウィンドウやイベントループを要します。`--test-no-exec` は
 > **型検査とコンパイル**を行うので、改名・引数変更・削除はすべて検出できます。出力の一致まで
-> 見る `// Output:` 方式は未実装です（[`../tasks/M5-09-docs-ux.md`](../tasks/M5-09-docs-ux.md) の U14）。
+> 見る `// Output:` 方式は未実装です（[`../tasks/M5-09-docs-ux.md`](../../internal/tasks/archive/M5-09-docs-ux.md) の U14）。
 
 ## 5. 注記（GitHub 互換）
 
@@ -201,8 +200,8 @@ TypeScript の `tsconfig` リファレンスに倣い、**1 項目 = 既定値 +
 
 | 書きたいこと | 書く場所 |
 |---|---|
-| なぜこの設計なのか | `docs/decisions/ADR-….md` |
-| どのマイルストーンで入ったか | `docs/tasks/M#-##-*.md` |
+| なぜこの設計なのか | `internal/decisions/ADR-….md` |
+| どのマイルストーンで入ったか | `internal/tasks/M#-##-*.md` |
 | どう使うか | `///`、`docs/learn/`、`docs/reference/` |
 
 `src/docsite/` `src/cli/` `src/bundler/` `src/build_tools/` はツールなので対象外です
@@ -308,7 +307,7 @@ TypeScript の `tsconfig` リファレンスに倣い、**1 項目 = 既定値 +
 | `broken relative link -> '../api/zts_tauri/dialog.html'` | モジュールは `<pkg>/<module>/mod.html` に生成される | リンク先を `.../dialog/mod.html` にするか、Markdown 側で `[`dialog`](../api/zts_tauri/index.html)` と索引へ張る |
 | `anchor(s) point at nothing` | 見出しを変えた／メンバは TOC に出ない | 見出しを戻すか、リンクを宣言（`#Decl`）に向ける |
 | `flag '--x' is documented but does not exist` | 実装より先に文章を書いた | `src/cli/args.zig` に足すか、リファレンスから消す |
-| `internal reference 'M4-03' in a doc comment` | 層の混線 | 理由を `docs/decisions/` へ、用法を `///` に |
+| `internal reference 'M4-03' in a doc comment` | 層の混線 | 理由を `internal/decisions/` へ、用法を `///` に |
 | `duplicate glossary term` | 同じ用語を 2 回定義 | 1 つに統合し、片方からリンク |
 | `docs/learn/en/…: missing translation (exists in ja)` | 片方の言語にしか無い | 同じパスで翻訳を足す（規約 8） |
 | `docs/learn/…: mentions 'zigw'` | 読者向けページに開発用ラッパーを書いた | `zts` と `zig` の手順に直す（規約 10）。`zigw` は `docs/contributing/` だけ |
@@ -325,6 +324,6 @@ TypeScript の `tsconfig` リファレンスに倣い、**1 項目 = 既定値 +
 
 ## 関連
 
-- 改善の作業計画と成功指標: [`../tasks/M5-09-docs-ux.md`](../tasks/M5-09-docs-ux.md)
-- なぜこの設計か（12 サイトの調査）: [`../architecture/docs-as-a-product.md`](../architecture/docs-as-a-product.md)
+- 改善の作業計画と成功指標: [`../tasks/M5-09-docs-ux.md`](../../internal/tasks/archive/M5-09-docs-ux.md)
+- なぜこの設計か（12 サイトの調査）: [`../architecture/docs-as-a-product.md`](../../internal/architecture/docs-as-a-product.md)
 - リポジトリの操作全般: [`README.md`](README.md)

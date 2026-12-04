@@ -88,5 +88,5 @@ zig-out/gallery/
 ```
 
 See [the framework demos](../frameworks/README.en.md) and
-[the capture ADR](../../docs/decisions/0009-screenshot-capture-and-ci-gallery.md) (Japanese,
+[the capture ADR](../../internal/decisions/0009-screenshot-capture-and-ci-gallery.md) (Japanese,
 internal).

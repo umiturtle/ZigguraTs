@@ -1,6 +1,6 @@
-//! Pages that have no Markdown source of their own: the internals index, the generated directory
-//! landing pages, the error index, the localised 404, and the machine-readable companions
-//! (`llms.txt`, `llms-full.txt`, `sitemap.xml`).
+//! Pages that have no Markdown source of their own: the generated directory landing pages, the
+//! error index, the localised 404, and the machine-readable companions (`llms.txt`,
+//! `llms-full.txt`, `sitemap.xml`).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -11,10 +11,8 @@ const link_mod = @import("main_links.zig");
 const render = @import("main_render.zig");
 
 const GroupKey = corpus.GroupKey;
-const internals_href = corpus.internals_href;
 const errors_href = corpus.errors_href;
 const ErrorEntry = link_mod.ErrorEntry;
-const writeEscaped = render.writeEscaped;
 
 pub const Section = struct { dir: []const u8, entries: []const site.DirectoryEntry };
 
@@ -86,82 +84,6 @@ fn truncateChars(text: []const u8, max: usize) []const u8 {
     return if (slice.len == text.len) slice else std.mem.trimEnd(u8, slice, " ");
 }
 
-const InternalsSection = struct { heading: []const u8, prefix: []const u8 };
-
-const internals_sections = [_]InternalsSection{
-    .{ .heading = "アーキテクチャ（設計メモ）", .prefix = "docs/architecture/" },
-    .{ .heading = "設計判断（ADR）", .prefix = "docs/decisions/" },
-    .{ .heading = "ロードマップ", .prefix = "docs/roadmap/" },
-    .{ .heading = "タスクシート", .prefix = "docs/tasks/" },
-    .{ .heading = "環境・CI", .prefix = "docs/environment/" },
-};
-
-/// The one page that lists everything the sidebar deliberately stopped showing, with teasers so it
-/// stays navigable. Every entry keeps working — this de-emphasises the internals, it does not hide
-/// them.
-/// Shown at the top of every internal page: keeps the "this is not the manual" signal visible even
-/// when the page is reached from an old link or a search engine.
-pub fn internalsBanner(arena: Allocator, href: []const u8) ![]const u8 {
-    const root = try site.rootPrefix(arena, href);
-    return std.fmt.allocPrint(
-        arena,
-        "<p class=\"internal-banner\"><span>内部資料</span> 実装の意図と経緯の記録です。使うためのドキュメントは " ++
-            "<a href=\"{s}docs/INDEX.html\">ドキュメント索引</a> / <a href=\"{s}docs/api/index.html\">API リファレンス</a> にあります。</p>\n",
-        .{ root, root },
-    );
-}
-
-pub fn renderInternalsBody(arena: Allocator, rendered: anytype) ![]const u8 {
-    var out: std.Io.Writer.Allocating = .init(arena);
-    defer out.deinit();
-    const w = &out.writer;
-
-    try w.writeAll("<h1>内部資料</h1>\n<p class=\"api-blurb\">実装の<strong>意図・経緯・作業記録</strong>です。");
-    try w.writeAll("「どう使うか」は <a href=\"../INDEX.html\">ドキュメント索引</a> と ");
-    try w.writeAll("<a href=\"../api/index.html\">API リファレンス</a> にあります。ここは「なぜそうなっているか」を");
-    try w.writeAll("知りたいときだけ読む場所で、サイトのナビゲーションと検索からは意図的に外しています。</p>\n");
-
-    for (internals_sections) |section| {
-        var count: usize = 0;
-        for (rendered) |page| {
-            if (std.mem.startsWith(u8, page.source, section.prefix)) count += 1;
-        }
-        if (count == 0) continue;
-
-        try w.writeAll("<h2>");
-        try writeEscaped(w, section.heading);
-        try w.print(" <span class=\"api-count\">{d}</span></h2>\n<ul class=\"internals-list\">\n", .{count});
-        for (rendered) |page| {
-            if (!std.mem.startsWith(u8, page.source, section.prefix)) continue;
-            try w.writeAll("<li><a href=\"");
-            try writeEscaped(w, try site.relativeHref(arena, internals_href, page.href));
-            try w.writeAll("\">");
-            try writeEscaped(w, page.title);
-            try w.writeAll("</a>");
-            const text = teaser(page.document.plain, page.title);
-            if (text.len > 0) {
-                try w.writeAll("<p>");
-                try writeEscaped(w, text);
-                try w.writeAll("</p>");
-            }
-            try w.writeAll("</li>\n");
-        }
-        try w.writeAll("</ul>\n");
-    }
-
-    // `AGENTS.md` sits at the repository root but is agent-facing like the rest of this page.
-    for (rendered) |page| {
-        if (!std.mem.eql(u8, page.source, "AGENTS.md")) continue;
-        try w.writeAll("<h2>エージェント運用</h2>\n<ul class=\"internals-list\">\n<li><a href=\"");
-        try writeEscaped(w, try site.relativeHref(arena, internals_href, page.href));
-        try w.writeAll("\">");
-        try writeEscaped(w, page.title);
-        try w.writeAll("</a><p>新規チャット・記憶リセット直後に読む運用ハブ（開発憲法）。</p></li>\n</ul>\n");
-    }
-
-    return out.toOwnedSlice();
-}
-
 const site_url = "https://umiturtle.github.io/Z-Ts/";
 
 pub fn renderLlmsTxt(arena: Allocator, groups_ja: []const site.Group, groups_en: []const site.Group, rendered: anytype) ![]const u8 {
@@ -186,8 +108,6 @@ pub fn renderLlmsTxt(arena: Allocator, groups_ja: []const site.Group, groups_en:
         try w.print("# {s}\n\n", .{lang[0]});
         const groups = if (lang_index == 0) groups_ja else groups_en;
         for (groups) |group| {
-            if (std.mem.eql(u8, group.heading, GroupKey.internals.heading(.ja))) continue;
-            if (std.mem.eql(u8, group.heading, GroupKey.internals.heading(.en))) continue;
             try w.print("## {s}\n\n", .{group.heading});
             for (group.entries) |entry| {
                 // One line per page: the title, then the first sentence of the page itself so the
@@ -215,7 +135,7 @@ pub fn renderLlmsFull(arena: Allocator, rendered: anytype) ![]const u8 {
     defer out.deinit();
     const w = &out.writer;
     for (rendered) |page| {
-        if (page.key == .internals or page.key == .hidden) continue;
+        if (page.key == .hidden) continue;
         try w.print("\n\n===== {s} ====\nURL: {s}{s}\n\n", .{ page.title, site_url, page.href });
         try w.writeAll(page.document.plain);
     }
@@ -294,7 +214,7 @@ pub fn renderErrorsBody(arena: Allocator, errors: []const ErrorEntry) ![]const u
         try w.writeAll("<p class=\"error-files\">");
         for (entry.files, 0..) |file, i| {
             if (i > 0) try w.writeAll(" · ");
-            try w.print("<a href=\"https://github.com/umiturtle/Z-Ts/blob/main/{s}\">{s}</a>", .{ file, file });
+            try w.print("<a href=\"https://github.com/umiturtle/ZigguraTs/blob/main/{s}\">{s}</a>", .{ file, file });
         }
         try w.writeAll("</p>\n</section>\n");
     }

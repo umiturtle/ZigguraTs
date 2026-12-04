@@ -165,7 +165,7 @@ curl http://127.0.0.1:5173/__zts_dev__/state    # {"v":3,"ok":true,"hot":"css"}
 
 `v` は**成功した更新**のたびに増えます。`hot` は `"css"`（その場で差し替え）か `"full"`（リロード）
 です。`ok` が `false` のままなら、ターミナルに出ている Zig のエラーを直してください。
-設計と計測値は [`../architecture/incremental-dev-build.md`](../architecture/incremental-dev-build.md)。
+設計と計測値は [`../architecture/incremental-dev-build.md`](../../internal/architecture/incremental-dev-build.md)。
 
 ## `zts build`
 

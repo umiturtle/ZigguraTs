@@ -195,13 +195,15 @@ jobs:
           # reported by the generator, so a new undocumented public symbol turns this red instead of
           # quietly lowering a percentage nobody watches. Internal FFI tables are excluded above.
           if ! grep -q "api_undoc=0 " ci-output.log; then
-            echo "::error::an undocumented public declaration or member slipped in - see docs/tasks/M5-07-api-reference.md."
+            echo "::error::an undocumented public declaration or member slipped in - see internal/tasks/archive/M5-07-api-reference.md."
             grep -o "api_undoc=[0-9]*" ci-output.log || true
             exit 1
           fi
           test -f zig-out/docs/docs/api/index.html
           test -f zig-out/docs/docs/api/zts_rpc/schema.html
-          test -f zig-out/docs/docs/internals/index.html
+          test ! -e zig-out/docs/AGENTS.html
+          test ! -e zig-out/docs/docs/internals
+          test ! -e zig-out/docs/internal
           test -f zig-out/docs/index.html
           test -f zig-out/docs/docs/INDEX.html
           test -f zig-out/docs/assets/search-index.js
@@ -954,7 +956,7 @@ jobs:
                 exit 1
               fi
             done
-            # Every OS must have decoded the *bundled* fonts (see docs/environment/github-actions.md).
+            # Every OS must have decoded the *bundled* fonts (see internal/environment/github-actions.md).
             for os in linux macos windows; do
               node scripts/verify-screenshots.mjs "artifacts/screenshots-$os" --require-native --require-counts 17 --require-zig
             done

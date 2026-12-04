@@ -1,5 +1,5 @@
 name: Task
-description: A milestone task (one Issue → one `docs/tasks/<ID>-<slug>.md` shard → one `feature/<slug>` PR).
+description: A milestone task (one Issue → one `internal/tasks/<ID>-<slug>.md` shard → one `feature/<slug>` PR).
 title: "[M?-??] "
 labels: ["task"]
 body:

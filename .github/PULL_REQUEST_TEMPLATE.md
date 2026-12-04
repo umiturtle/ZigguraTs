@@ -1,6 +1,6 @@
 ## What / Why
 
-<!-- One sentence each. Link the task sheet under docs/tasks/ if there is one. -->
+<!-- One sentence each. Link the task sheet under internal/tasks/ if there is one. -->
 
 Closes #<issue>
 
@@ -28,7 +28,7 @@ Branch names, bases, issue links, and release/hotfix versions are validated by `
 - [ ] PR base matches the table above (`--base develop` for features; `bash scripts/gitflow.sh --check-pr-base <base> <head>`)
 - [ ] PR links a tracked issue via `Closes #<issue>` / `Fixes #<issue>` / `Resolves #<issue>` / `Refs #<issue>` (`--check-pr-issue`)
 - [ ] Release/hotfix version matches `build.zig.zon`, `src/root.zig`, `src/cli/args.zig`, and `CHANGELOG.md` (`bash scripts/gitflow.sh --check-release-version <head>`)
-- [ ] No `AGENTS.md` / `docs/roadmap/milestones.md` checkbox was edited
+- [ ] No `AGENTS.md` / `internal/roadmap/milestones.md` checkbox was edited
 
 ## Checks
 

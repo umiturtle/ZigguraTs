@@ -70,7 +70,7 @@ const allowed = policy.allows("plugin:fs|read_text_file", .{ .window_label = "ma
 ```
 
 It is **fail-closed**: a command not granted by a capability is denied, exactly like upstream. The
-details are in [`docs/architecture/tauri-config-import-acl.md`](../../../architecture/tauri-config-import-acl.md).
+details are in [`internal/architecture/tauri-config-import-acl.md`](../../../../internal/architecture/tauri-config-import-acl.md).
 
 ## 3. Port a command
 
@@ -111,7 +111,7 @@ typing for your own `bindings.gen.ts`.
 ## 5. Choose how the frontend is served
 
 Tauri switches between `devUrl` and `frontendDist`; ziggurats **embeds at build time** by default (see
-[build tools](../../../architecture/build-tools.md)). `dist/` is `@embedFile`d, so no asset
+[build tools](../../../../internal/architecture/build-tools.md)). `dist/` is `@embedFile`d, so no asset
 directory has to ship next to the binary.
 
 | Before | After |

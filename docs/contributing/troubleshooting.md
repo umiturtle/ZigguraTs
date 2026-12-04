@@ -34,7 +34,7 @@ export HTTPS_PROXY=http://…   # 必要なら
 ```
 
 `/tmp` はコンテナごとに消えます。**チャットをまたぐと毎回 4 秒の再導入が走る**のは仕様です
-（内部資料 [`../environment/arena-and-caching.md`](../environment/arena-and-caching.md)）。
+（内部資料 [`../environment/arena-and-caching.md`](../../internal/environment/arena-and-caching.md)）。
 
 ### `quick-test` / `doctest` が `agora_core` を見つけられない
 
@@ -80,7 +80,7 @@ test_step.dependOn(check_bindings.step);   // ← & を付けない
 ```
 
 `--check` はキャッシュされると「常に緑」になるため、検証 Run には
-`has_side_effects = true` を付けています（内部資料 [`../architecture/build-tools.md`](../architecture/build-tools.md) §3）。
+`has_side_effects = true` を付けています（内部資料 [`../architecture/build-tools.md`](../../internal/architecture/build-tools.md) §3）。
 
 ### `error: invalid fingerprint: 0x…`（`build.zig.zon`）
 
@@ -233,7 +233,7 @@ Winsock が「そのソケットには無効な操作」と判断した、とい
 `OK parity …` の行に `layout` と `pixels=max:…% mad:…` が出ます。許容差は
 「レイアウト 1px + 0.5px×文字数、背景 ±4/255、平均輝度 ≤3.0、画素 ≤12%、MAD ≤8」。
 フォント同梱と `--require-native` を確認してください
-（内部資料 [`../architecture/screenshot-parity.md`](../architecture/screenshot-parity.md)）。
+（内部資料 [`../architecture/screenshot-parity.md`](../../internal/architecture/screenshot-parity.md)）。
 
 ---
 

@@ -158,7 +158,7 @@ curl http://127.0.0.1:5173/__zts_dev__/state    # {"v":3,"ok":true,"hot":"css"}
 
 `v` increments on **each successful update**; `hot` is `"css"` (swap in place) or `"full"` (reload).
 If `ok` stays `false`, fix the Zig error shown in the terminal. Design and measurements:
-[`../architecture/incremental-dev-build.md`](../architecture/incremental-dev-build.md).
+[`../architecture/incremental-dev-build.md`](../../internal/architecture/incremental-dev-build.md).
 
 ## `zts build`
 

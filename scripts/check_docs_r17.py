@@ -169,6 +169,6 @@ def check_rule_17() -> list[str]:
     # instead of an internal `Host` method (rule 3 keeps internal identifiers out of reader pages).
     for path in ("docs/reference/tauri-usage.md", "docs/reference/tauri-usage.en.md"):
         _r17_require(path, errors, "isMinimized()", "isMaximized()", "setFullscreen", "tauri://window-flags-changed")
-    _r17_require("docs/architecture/zts-webview-backends.md", errors, "WindowStateEvent", "applyWindowExtras", "WindowCreationOptions")
+    _r17_require("internal/architecture/zts-webview-backends.md", errors, "WindowStateEvent", "applyWindowExtras", "WindowCreationOptions")
 
     return errors

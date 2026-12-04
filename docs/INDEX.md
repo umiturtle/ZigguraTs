@@ -158,22 +158,9 @@ ziggurats には読者が 3 種類いて、使うコマンドもページも別�
 | [ドキュメント同期台帳](contributing/doc-sync.md) | いつ最終書き換えか・どのバージョンまで実装と無矛盾を確認したか |
 | [ドキュメントの書き方](contributing/writing-docs.md) | 4 層・ページ骨格・`zig check`・注記・用語集・内部 ID 禁止・生成物 |
 
-### 内部資料
+### 内部資料（エージェント・メンテナ向け）
 
-サイトのサイドバーでは **[設計メモ・ADR・タスク](architecture/00-overview.md)** の 1 エントリに
-畳んであります（読者が順に読むものではないため）。実装の意図と経緯を調べるときだけ開いてください。
-
-| 置き場所 | 中身 |
-|---|---|
-| [`architecture/`](architecture/00-overview.md) | なぜこの構成なのか（依存 DAG・境界契約・各サブシステム設計） |
-| [`decisions/`](decisions/0001-zig-017-and-sharded-agent-workflow.md) | アーキテクチャ意思決定記録（ADR）。新しいファイルを足すだけ |
-| [`roadmap/milestones.md`](roadmap/milestones.md) | M0〜M5 のマイルストーンと並列 Wave の依存マップ |
-| [`tasks/`](tasks/TEMPLATE.md) | 1 タスク = 1 ファイルの作業計画と記憶チェックポイント |
-| [`environment/`](environment/arena-and-caching.md) | Arena のキャッシュ・GitHub Actions の運用 |
-| [`reference/tauri-internals.md`](reference/tauri-internals.md) | IPC プロトコル・マクロ・内蔵プラグインの解剖（移植の参考・内部資料扱い） |
-| [`decisions/0018-documentation-site.md`](decisions/0018-documentation-site.md) | このサイト自体の設計（4 層・リンク検査・検索・`llms.txt`） |
-| [`architecture/incremental-dev-build.md`](architecture/incremental-dev-build.md) | `zts dev` のインクリメンタルビルド（型検査・dirty flag・依存グラフ・計測） |
-| [`architecture/tauri-feature-gap.md`](architecture/tauri-feature-gap.md) | 上流 Tauri v2 との機能ギャップ。理念に反さず実装すべきものの優先度付きリスト |
+設計意図・ADR・ロードマップ・タスク記録は公開ドキュメントサイトおよび検索索引から分離され、リポジトリ直下の [`internal/`](../internal/README.md) と [`AGENTS.md`](../AGENTS.md) に格納されています。アプリ作者は読む必要がありません。
 
 ## 名前から引く
 

@@ -13,8 +13,8 @@ against one specific kind of drift.
 | You want to say | Where |
 |---|---|
 | How to use it | `///`, `docs/learn/`, `docs/reference/` |
-| Why it is shaped this way | `docs/decisions/` (add-only), `docs/architecture/` |
-| Which milestone introduced it | `docs/tasks/M#-##-*.md` |
+| Why it is shaped this way | `internal/decisions/` (add-only), `internal/architecture/` |
+| Which milestone introduced it | `internal/tasks/M#-##-*.md` |
 | Where to start reading | the learning hub and the index |
 
 `src/docsite/`, `src/cli/`, `src/bundler/` and `src/build_tools/` are tools, not public API, so their
@@ -35,8 +35,7 @@ One sentence saying what the page gives you.
 ```
 
 Rule 7 requires exactly one `# ` H1 (it becomes the sidebar label and `<title>`) and the
-`> **Audience**` / `> **対象読者**` banner in the first 12 lines. Index pages and the implementation
-autopsy are exempt.
+`> **Audience**` / `> **対象読者**` banner in the first 12 lines. Index pages are exempt.
 
 ### Joining or leaving the learning path
 
@@ -88,7 +87,7 @@ both references must change. The error index is generated from `error{…}` sets
 
 ## 8. Do not show internal IDs to readers
 
-Design numbers (`M4-03`) and ADR numbers belong in `docs/decisions/` and `docs/tasks/`, not in
+Design numbers (`M4-03`) and ADR numbers belong in `internal/decisions/` and `internal/tasks/`, not in
 published `///` comments or reader prose. Rule 3 fails on either.
 
 Repository-only tools stay out of reader pages too: `zigw` is not in Releases, so an app author who
@@ -97,6 +96,8 @@ rule 10 scans `README.md`, `docs/INDEX.md`, `docs/learn/`, `docs/reference/` and
 
 When you add a reader page, add **one row to each language's index**. Rule 11 checks coverage, not
 order: the sidebar order is generated from `GroupKey` in `src/docsite/main_corpus.zig`.
+
+Note also that internal documents (`internal/`) and [`AGENTS.md`](../../AGENTS.md) are intentionally excluded from the generated docs site and search index.
 
 **The left menu is the same list on every page and in both languages.** `GroupKey.order()` takes no
 language; its first six groups are the learning hub plus the five numbered steps. Within a group the
@@ -178,7 +179,7 @@ be regenerated together with the generator when the repository is renamed.
 | `broken relative link -> '../api/…/dialog.html'` | modules render at `<pkg>/<module>/mod.html` | link to `.../dialog/mod.html` or to the package index |
 | `anchor(s) point at nothing` | a heading was renamed, or a member is not in the TOC | restore the heading or link to the declaration anchor |
 | `flag '--x' is documented but does not exist` | prose written before code | add the flag or remove the row (both languages) |
-| `internal reference 'M4-03' in a doc comment` | layers mixed | reasoning to `docs/decisions/`, usage to `///` |
+| `internal reference 'M4-03' in a doc comment` | layers mixed | reasoning to `internal/decisions/`, usage to `///` |
 | `duplicate glossary term` | one term defined twice | merge, then link from the other |
 | `docs/learn/en/…: missing translation` | one language only | add the same path (rule 8) |
 | `mentions 'zigw'` in a reader page | wrong toolchain | use `zts` / `zig` (rule 10); `zigw` only in `docs/contributing/` |
@@ -194,5 +195,5 @@ be regenerated together with the generator when the repository is renamed.
 ## Related
 
 - [`doc-sync.en.md`](doc-sync.en.md) — the verification ledger and how to refresh it
-- [`../tasks/M5-09-docs-ux.md`](../tasks/M5-09-docs-ux.md) — the improvement plan and success criteria
+- [`../tasks/M5-09-docs-ux.md`](../../internal/tasks/archive/M5-09-docs-ux.md) — the improvement plan and success criteria
 - [`../../src/docsite/learn_path.zig`](../../src/docsite/learn_path.zig) — the single source of path order

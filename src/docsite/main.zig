@@ -172,17 +172,16 @@ pub fn generate(arena: Allocator, io: Io, out_path: []const u8, publish_demos: b
     const groups_en = try sidebar.buildGroups(arena, .en, rendered, api.packages);
     const groups = groups_ja;
 
-    // 2b. Section landing pages: `docs/tasks/index.html` lists every task with a one-line teaser,
-    //     so a link to `docs/tasks/` (a directory) still works on the published site.
+    // 2b. Section landing pages: `docs/reference/index.html` lists every page with a one-line
+    //     teaser, so a link to a directory still works on the published site.
     const sections = try pages.buildSectionIndexes(arena, rendered);
 
     // 3. Link verification. The site mirrors the repository layout, so a page's relative links
     //    keep working unchanged; the only exceptions are links to files that are *not* part of the
-    //    site (`.zig` sources, workflows, C files) — those are pointed at GitHub instead.
+    //    site (`.zig` sources, workflows, `internal/` docs, C files) — those are pointed at GitHub instead.
     var written: std.ArrayListUnmanaged([]const u8) = .empty;
     try written.append(arena, "index.html");
     try written.append(arena, "en/index.html");
-    try written.append(arena, corpus.internals_href);
     try written.append(arena, corpus.errors_href);
     for (rendered) |page| try written.append(arena, page.href);
     for (sections) |section| try written.append(arena, try std.fmt.allocPrint(arena, "{s}/index.html", .{section.dir}));
@@ -203,16 +202,35 @@ pub fn generate(arena: Allocator, io: Io, out_path: []const u8, publish_demos: b
 
         for (first_pass.broken) |broken| {
             // Repository paths that the site does not publish are linked on GitHub (blob for a
-            // file, tree for a directory such as `src/tauri/menu/`).
-            const to = switch (repoPathKind(io, broken.resolved)) {
-                .missing => {
-                    try still_broken.append(arena, broken);
-                    continue;
+            // file, tree for a directory such as `src/tauri/menu/`). Excluded Markdown files
+            // (such as `AGENTS.md` and `internal/**/*.md`) reach pass 1 as `.html`, so map them
+            // back to their `.md` source when checking the repository tree.
+            const fragment = if (std.mem.indexOfScalar(u8, broken.href, '#')) |hash| broken.href[hash..] else "";
+            switch (repoPathKind(io, broken.resolved)) {
+                .file => {
+                    const to = try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ repo_blob_base, broken.resolved, fragment });
+                    try rewrites.append(arena, .{ .page = broken.from, .href = broken.href, .to = to });
                 },
-                .file => try std.fmt.allocPrint(arena, "{s}{s}", .{ repo_blob_base, broken.resolved }),
-                .directory => try std.fmt.allocPrint(arena, "{s}{s}", .{ repo_tree_base, broken.resolved }),
-            };
-            try rewrites.append(arena, .{ .page = broken.from, .href = broken.href, .to = to });
+                .directory => {
+                    const to = try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ repo_tree_base, broken.resolved, fragment });
+                    try rewrites.append(arena, .{ .page = broken.from, .href = broken.href, .to = to });
+                },
+                .missing => {
+                    const md_resolved = (try htmlPathToMarkdown(arena, broken.resolved)) orelse {
+                        try still_broken.append(arena, broken);
+                        continue;
+                    };
+                    if (repoPathKind(io, md_resolved) != .file) {
+                        try still_broken.append(arena, broken);
+                        continue;
+                    }
+                    const to = try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ repo_blob_base, md_resolved, fragment });
+                    try rewrites.append(arena, .{ .page = broken.from, .href = broken.href, .to = to });
+                    if (try htmlPathToMarkdown(arena, broken.href)) |orig_md_href| {
+                        try rewrites.append(arena, .{ .page = broken.from, .href = orig_md_href, .to = to });
+                    }
+                },
+            }
         }
 
         if (still_broken.items.len > 0) {
@@ -264,11 +282,8 @@ pub fn generate(arena: Allocator, io: Io, out_path: []const u8, publish_demos: b
 
     for (rendered) |page| {
         const page_groups = if (page.lang == .en) groups_en else groups_ja;
-        const related = if (page.key == .internals) "" else try render.renderRelatedApi(arena, page.href, page.lang, page.xrefs);
-        const body = if (page.key == .internals)
-            try std.fmt.allocPrint(arena, "{s}{s}", .{ try pages.internalsBanner(arena, page.href), page.document.html })
-        else
-            try std.fmt.allocPrint(arena, "{s}{s}", .{ page.document.html, related });
+        const related = try render.renderRelatedApi(arena, page.href, page.lang, page.xrefs);
+        const body = try std.fmt.allocPrint(arena, "{s}{s}", .{ page.document.html, related });
         const nav = sidebar.neighbors(page_groups, page.href);
         const html = try site.renderPage(arena, .{
             .title = page.title,
@@ -346,20 +361,6 @@ pub fn generate(arena: Allocator, io: Io, out_path: []const u8, publish_demos: b
         report.bytes += html.len;
     }
 
-    // 4c. The one page that lists everything the sidebar deliberately no longer shows.
-    {
-        const body = try pages.renderInternalsBody(arena, rendered);
-        const html = try site.renderPage(arena, .{
-            .title = "内部資料（設計・ADR・タスク）",
-            .active_href = corpus.internals_href,
-            .groups = groups,
-            .body = body,
-        }, corpus.internals_href);
-        try render.writeInDir(io, arena, out_dir, corpus.internals_href, html);
-        report.pages += 1;
-        report.bytes += html.len;
-    }
-
     // 5. Two landing pages (ja at `/`, en at `/en/`), same generator, same content map.
     for ([_]i18n.Lang{ .ja, .en }) |lang| {
         const landing = try landing_page.renderLanding(arena, lang, if (lang == .en) groups_en else groups_ja, api, errors.len);
@@ -373,7 +374,7 @@ pub fn generate(arena: Allocator, io: Io, out_path: []const u8, publish_demos: b
 
     report.bytes += try assets.publishSiteAssets(arena, io, out_dir);
 
-    // 5a. Machine-readable companions (P11 in docs/architecture/docs-as-a-product.md):
+    // 5a. Machine-readable companions (P11 in internal/architecture/docs-as-a-product.md):
     // `llms.txt` is the table of contents an agent can read in one request, `llms-full.txt` is the
     // concatenated prose, and `sitemap.xml` is what crawlers expect. All three are generated from
     // the same page list as the sidebar, so they cannot disagree with it.
@@ -400,11 +401,10 @@ pub fn generate(arena: Allocator, io: Io, out_path: []const u8, publish_demos: b
         report.bytes += html.len;
     }
 
-    // Search is for readers: the internals (design notes, ADRs, task sheets) are deliberately not
-    // indexed, and the API reference is indexed down to the individual declaration.
+    // Search is for readers: the API reference is indexed down to individual declarations.
     var search_list: std.ArrayListUnmanaged(site.SearchEntry) = .empty;
     for (rendered) |page| {
-        if (page.key == .internals or page.key == .hidden) continue;
+        if (page.key == .hidden) continue;
         try search_list.append(arena, .{
             .href = page.href,
             .title = page.title,
@@ -471,8 +471,8 @@ pub fn generate(arena: Allocator, io: Io, out_path: []const u8, publish_demos: b
     return report;
 }
 
-const repo_blob_base = "https://github.com/umiturtle/Z-Ts/blob/main/";
-const repo_tree_base = "https://github.com/umiturtle/Z-Ts/tree/main/";
+const repo_blob_base = "https://github.com/umiturtle/ZigguraTs/blob/main/";
+const repo_tree_base = "https://github.com/umiturtle/ZigguraTs/tree/main/";
 
 /// A path that exists in the working tree, as a file (`blob`) or a directory (`tree`).
 const RepoPath = enum { missing, file, directory };
@@ -480,6 +480,28 @@ const RepoPath = enum { missing, file, directory };
 fn repoPathKind(io: Io, path: []const u8) RepoPath {
     const stat = Io.Dir.cwd().statFile(io, path, .{}) catch return .missing;
     return if (stat.kind == .directory) .directory else .file;
+}
+
+fn htmlPathToMarkdown(arena: std.mem.Allocator, href: []const u8) std.mem.Allocator.Error!?[]const u8 {
+    const hash_at = std.mem.indexOfScalar(u8, href, '#');
+    const path_part = href[0..(hash_at orelse href.len)];
+    const fragment = href[(hash_at orelse href.len)..];
+    if (!std.mem.endsWith(u8, path_part, ".html")) return null;
+    return try std.fmt.allocPrint(arena, "{s}.md{s}", .{ path_part[0 .. path_part.len - 5], fragment });
+}
+
+test "htmlPathToMarkdown maps excluded html links back to markdown paths" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expectEqualStrings("../../AGENTS.md", (try htmlPathToMarkdown(arena, "../../AGENTS.html")).?);
+    try std.testing.expectEqualStrings(
+        "../../internal/README.md#overview",
+        (try htmlPathToMarkdown(arena, "../../internal/README.html#overview")).?,
+    );
+    try std.testing.expectEqual(@as(?[]const u8, null), try htmlPathToMarkdown(arena, "src/root.zig#L10"));
+    try std.testing.expectEqual(@as(?[]const u8, null), try htmlPathToMarkdown(arena, "internal/architecture/"));
 }
 
 test {

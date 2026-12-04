@@ -194,9 +194,9 @@ defer res.deinit();
 - API: [`zts_ssg`](../../../api/zts_ssg/index.html) / [`exporter`](../../../api/zts_ssg/exporter.html) /
   [`zts_wasm`](../../../api/zts_wasm/index.html) / [`runtime`](../../../api/zts_wasm/runtime.html)
 - A working example: [`examples/counter/README.md`](../../../../examples/counter/README.md)
-- Build integration: [`docs/architecture/build-tools.md`](../../../architecture/build-tools.md) (`embedFrontend`)
-- Internals: [`docs/architecture/ssg-and-wasm.md`](../../../architecture/ssg-and-wasm.md) /
-  [`docs/decisions/0005-isomorphic-ssg-and-wasm-pipeline.md`](../../../decisions/0005-isomorphic-ssg-and-wasm-pipeline.md)
+- Build integration: [`internal/architecture/build-tools.md`](../../../../internal/architecture/build-tools.md) (`embedFrontend`)
+- Internals: [`internal/architecture/ssg-and-wasm.md`](../../../../internal/architecture/ssg-and-wasm.md) /
+  [`internal/decisions/0005-isomorphic-ssg-and-wasm-pipeline.md`](../../../../internal/decisions/0005-isomorphic-ssg-and-wasm-pipeline.md)
 
 ## The configuration is checked by the compiler
 

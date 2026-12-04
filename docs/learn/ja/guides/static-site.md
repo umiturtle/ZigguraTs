@@ -195,9 +195,9 @@ defer res.deinit();
   [`zts_wasm`](../../../api/zts_wasm/index.html) / [`runtime`](../../../api/zts_wasm/runtime.html)
 - 実例: [`examples/counter/README.md`](../../../../examples/counter/README.md)
 - API ページの読み方: [API リファレンスの索引](../../../api/index.html)
-- ビルド統合: [`../architecture/build-tools.md`](../../../architecture/build-tools.md)（`embedFrontend`）
-- 内部資料: [`../architecture/ssg-and-wasm.md`](../../../architecture/ssg-and-wasm.md) /
-  [`../decisions/0005-isomorphic-ssg-and-wasm-pipeline.md`](../../../decisions/0005-isomorphic-ssg-and-wasm-pipeline.md)
+- ビルド統合: [`../architecture/build-tools.md`](../../../../internal/architecture/build-tools.md)（`embedFrontend`）
+- 内部資料: [`../architecture/ssg-and-wasm.md`](../../../../internal/architecture/ssg-and-wasm.md) /
+  [`../decisions/0005-isomorphic-ssg-and-wasm-pipeline.md`](../../../../internal/decisions/0005-isomorphic-ssg-and-wasm-pipeline.md)
 
 ## 設定は型で確かめる（CI がコンパイル）
 

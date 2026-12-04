@@ -10,7 +10,7 @@ const Allocator = std.mem.Allocator;
 
 /// Relative link from the page at `from` to the page at `to` (both site-relative).
 ///
-/// The directories the two pages share are dropped, so `docs/tasks/a.html` → `docs/index.html`
+/// The directories the two pages share are dropped, so `docs/reference/a.html` → `docs/index.html`
 /// becomes `../index.html` rather than `../../docs/index.html`.
 pub fn relativeHref(arena: Allocator, from: []const u8, to: []const u8) Allocator.Error![]const u8 {
     const from_dir = from[0 .. std.mem.lastIndexOfScalar(u8, from, '/') orelse 0];
@@ -56,7 +56,7 @@ test "relativeHref keeps sibling and ancestor links short" {
         .{ .from = "docs/api/zts_rpc/schema.html", .to = "docs/api/index.html", .expected = "../index.html" },
         .{ .from = "docs/api/zts_rpc/schema.html", .to = "docs/guides/using-rpc.html", .expected = "../../guides/using-rpc.html" },
         .{ .from = "index.html", .to = "docs/api/index.html", .expected = "docs/api/index.html" },
-        .{ .from = "docs/tasks/a.html", .to = "docs/tasks/b.html", .expected = "b.html" },
+        .{ .from = "docs/reference/a.html", .to = "docs/reference/b.html", .expected = "b.html" },
         // The prefix-vs-segment bug that produced `href="iew/index.html"`.
         .{ .from = "docs/api/zts_web/index.html", .to = "docs/api/zts_webview/index.html", .expected = "../zts_webview/index.html" },
     };

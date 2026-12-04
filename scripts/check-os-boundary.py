@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Mechanical checks for the OS boundary (native layer) of ziggurats.
 
-This is the regression net for the audit in `docs/architecture/os-boundary-audit.md`.
+This is the regression net for the audit in `internal/architecture/os-boundary-audit.md`.
 It is deliberately a *static* checker: every rule below caught a real defect that the
 existing test graph could not see because `zig build test` compiles each module in its
 own target.
@@ -693,7 +693,7 @@ def main() -> int:
         lines = [
             "# Known OS-boundary debt. One finding per line: rule|path|detail.",
             "# Delete a line when the debt is fixed; adding one requires an entry in",
-            "# docs/architecture/os-boundary-audit.md.",
+            "# internal/architecture/os-boundary-audit.md.",
         ]
         lines += [key(*f) for f in sorted(set(findings))]
         with open(path, "w", encoding="utf-8") as fh:

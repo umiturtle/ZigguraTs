@@ -121,12 +121,12 @@ test "relativeHref walks up from the page directory" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    try testing.expectEqualStrings("tasks/M5-01-build-tools.html", try paths.relativeHref(arena, "index.html", "tasks/M5-01-build-tools.html"));
-    try testing.expectEqualStrings("../../index.html", try paths.relativeHref(arena, "docs/tasks/x.html", "index.html"));
-    try testing.expectEqualStrings("../decisions/0017.html", try paths.relativeHref(arena, "docs/tasks/x.html", "docs/decisions/0017.html"));
+    try testing.expectEqualStrings("reference/cli.html", try paths.relativeHref(arena, "index.html", "reference/cli.html"));
+    try testing.expectEqualStrings("../../index.html", try paths.relativeHref(arena, "docs/reference/x.html", "index.html"));
+    try testing.expectEqualStrings("../contributing/README.html", try paths.relativeHref(arena, "docs/reference/x.html", "docs/contributing/README.html"));
 
     // Same directory: no `../` at all.
-    try testing.expectEqualStrings("y.html", try paths.relativeHref(arena, "docs/tasks/x.html", "docs/tasks/y.html"));
+    try testing.expectEqualStrings("y.html", try paths.relativeHref(arena, "docs/reference/x.html", "docs/reference/y.html"));
     try testing.expectEqualStrings("mime.html", try paths.relativeHref(arena, "docs/api/zts_web/index.html", "docs/api/zts_web/mime.html"));
 
     // A directory whose name is a prefix of a sibling directory must not be treated as shared:
@@ -141,11 +141,11 @@ test "resolveRelative resolves dot segments against the page directory" {
     const arena = arena_state.allocator();
 
     const cases = [_]struct { from: []const u8, href: []const u8, expected: []const u8 }{
-        .{ .from = "docs/tasks/M5-01.html", .href = "../architecture/build-tools.html", .expected = "docs/architecture/build-tools.html" },
-        .{ .from = "docs/tasks/M5-01.html", .href = "./M5-02.html", .expected = "docs/tasks/M5-02.html" },
-        .{ .from = "docs/tasks/M5-01.html", .href = "M5-02.html#3-設計", .expected = "docs/tasks/M5-02.html" },
-        .{ .from = "docs/tasks/M5-01.html", .href = "../../AGENTS.html", .expected = "AGENTS.html" },
-        .{ .from = "AGENTS.html", .href = "docs/INDEX.html", .expected = "docs/INDEX.html" },
+        .{ .from = "docs/reference/cli.html", .href = "../contributing/README.html", .expected = "docs/contributing/README.html" },
+        .{ .from = "docs/reference/cli.html", .href = "./errors.html", .expected = "docs/reference/errors.html" },
+        .{ .from = "docs/reference/cli.html", .href = "errors.html#3-設計", .expected = "docs/reference/errors.html" },
+        .{ .from = "docs/reference/cli.html", .href = "../../README.html", .expected = "README.html" },
+        .{ .from = "README.html", .href = "docs/INDEX.html", .expected = "docs/INDEX.html" },
         .{ .from = "docs/INDEX.html", .href = "../examples/counter/README.html", .expected = "examples/counter/README.html" },
     };
     for (cases) |case| {
@@ -158,20 +158,20 @@ test "checkLinks reports only real breakage" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const pages = [_][]const u8{ "index.html", "docs/index.html", "docs/tasks/a.html", "docs/assets/site.css" };
+    const pages = [_][]const u8{ "index.html", "docs/index.html", "docs/reference/a.html", "docs/assets/site.css" };
     const links = [_]LinkRef{
-        .{ .from = "docs/index.html", .href = "tasks/a.html" },
-        .{ .from = "docs/tasks/a.html", .href = "../index.html" },
+        .{ .from = "docs/index.html", .href = "reference/a.html" },
+        .{ .from = "docs/reference/a.html", .href = "../index.html" },
         .{ .from = "docs/index.html", .href = "https://tauri.app" },
-        .{ .from = "docs/tasks/a.html", .href = "../assets/site.css" },
-        .{ .from = "docs/tasks/a.html", .href = "#anchor" },
+        .{ .from = "docs/reference/a.html", .href = "../assets/site.css" },
+        .{ .from = "docs/reference/a.html", .href = "#anchor" },
     };
     const ok = try checkLinks(arena, &pages, &links);
     try testing.expectEqual(@as(usize, 3), ok.checked);
     try testing.expectEqual(@as(usize, 0), ok.broken.len);
 
     const bad_links = [_]LinkRef{
-        .{ .from = "docs/tasks/a.html", .href = "../nope.html" },
+        .{ .from = "docs/reference/a.html", .href = "../nope.html" },
     };
     const bad = try checkLinks(arena, &pages, &bad_links);
     try testing.expectEqual(@as(usize, 1), bad.broken.len);
@@ -183,9 +183,9 @@ test "checkLinks accepts a link to a directory that has an index page" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const pages = [_][]const u8{ "docs/index.html", "docs/tasks/index.html" };
+    const pages = [_][]const u8{ "docs/index.html", "docs/reference/index.html" };
     const links = [_]LinkRef{
-        .{ .from = "docs/index.html", .href = "tasks/" },
+        .{ .from = "docs/index.html", .href = "reference/" },
         .{ .from = "docs/index.html", .href = "//cdn.example/x.js" },
         .{ .from = "docs/index.html", .href = "mailto:someone@example.com" },
     };

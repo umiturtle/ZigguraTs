@@ -23,9 +23,9 @@ the core stays `link_libc = false` (Pure Zig).
 
 | Goal | How |
 |---|---|
-| **Single binary** | the frontend's `dist/` is embedded at build time with gzip twins and CSP hashes ([how embedding works](docs/architecture/build-tools.md)) |
+| **Single binary** | the frontend's `dist/` is embedded at build time with gzip twins and CSP hashes ([how embedding works](internal/architecture/build-tools.md)) |
 | **Three artefacts** | native WebView / browser Live Preview (SSE) / server-less static SSG |
-| **Identical rendering across OSes** | bundled fonts, layout fingerprints and pixel comparison of three OSes in CI ([pixel parity design](docs/architecture/screenshot-parity.md)) |
+| **Identical rendering across OSes** | bundled fonts, layout fingerprints and pixel comparison of three OSes in CI ([pixel parity design](internal/architecture/screenshot-parity.md)) |
 | **Nine frameworks** | Angular / Solid / Svelte / SolidStart / Next.js / Nuxt / Astro / SvelteKit / React |
 | **Upstream compatibility** | runs **unmodified** `@tauri-apps/api` v2 and reads `tauri.conf.json` / `capabilities/*.json` |
 
@@ -88,7 +88,7 @@ zts_ssg         ← outward SSG (write dist/) and embedding (dist/ → Zig modul
 
 **Boundary promise**: each package is self-contained below `mod.zig`, and the core links no C
 library (the OS boundary uses explicit `extern fn … callconv(.c)` bindings only). See
-[`docs/architecture/00-overview.md`](docs/architecture/00-overview.md).
+[`internal/architecture/00-overview.md`](internal/architecture/00-overview.md).
 
 ## Finding your way around the repository
 
@@ -131,15 +131,15 @@ step 1.
 | Repository troubleshooting | [`docs/contributing/troubleshooting.en.md`](docs/contributing/troubleshooting.en.md) |
 | Generate the documentation site | `zig build docs` (→ `zig-out/docs/`) |
 
-**For people reading the inside** (why and how it got this way)
+**For maintainers & agents** ([`internal/`](internal/README.md) — excluded from the public site)
 
 | Goal | Go to |
 |---|---|
-| Overview / dependency DAG | [`docs/architecture/00-overview.md`](docs/architecture/00-overview.md) |
-| Milestones | [`docs/roadmap/milestones.md`](docs/roadmap/milestones.md) |
-| Task progress and design notes | [`docs/tasks/`](docs/tasks/) (one task = one file) |
-| Architecture decision records | [`docs/decisions/`](docs/decisions/) |
-| Tauri v2 usage / internals | [`docs/reference/tauri-usage.en.md`](docs/reference/tauri-usage.en.md) / [`docs/reference/tauri-internals.en.md`](docs/reference/tauri-internals.en.md) |
+| Overview / dependency DAG | [`internal/architecture/00-overview.md`](internal/architecture/00-overview.md) |
+| Milestones | [`internal/roadmap/milestones.md`](internal/roadmap/milestones.md) |
+| Task progress and design notes | [`internal/tasks/`](internal/tasks/) (one task = one file) |
+| Architecture decision records | [`internal/decisions/`](internal/decisions/) |
+| Tauri v2 usage / internals | [`docs/reference/tauri-usage.en.md`](docs/reference/tauri-usage.en.md) / [`internal/architecture/tauri-internals.en.md`](internal/architecture/tauri-internals.en.md) |
 | Agent operating rules | [`AGENTS.md`](AGENTS.md) |
 | Documentation index (sidebar order) | [`docs/INDEX.en.md`](docs/INDEX.en.md) |
 | File layout / parallel-work unit | [`docs/contributing/repository-map.en.md`](docs/contributing/repository-map.en.md) |
@@ -161,8 +161,8 @@ step 1.
   boundary and security-boundary behaviour.
 * **Read upstream first** — do not guess a spec; read `vendor/{tauri,wry,tao,muda}`.
 * **Keep `build.zig` changes minimal**; shared logic belongs in
-  [`src/build_tools/`](docs/architecture/build-tools.md) and
-  [`src/docsite/`](docs/architecture/documentation-site.md).
+  [`src/build_tools/`](internal/architecture/build-tools.md) and
+  [`src/docsite/`](internal/architecture/documentation-site.md).
 * CI (GitHub Actions) verifies Linux / macOS / Windows plus the pixel-comparison job.
 * Documentation is **one task / one module / one decision = one file**. No aggregate `PROGRESS.md`
   at the root (it is a conflict source for parallel agents).
