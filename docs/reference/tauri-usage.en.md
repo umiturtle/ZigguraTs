@@ -6,7 +6,7 @@
 Based on the upstream reference (`vendor/tauri`), this page describes **how a Tauri application is
 laid out and which APIs the backend (Rust) and frontend (JS/TS) actually use**. It is the baseline
 for ziggurats's public API and compatibility decisions. For the internal anatomy of those APIs, see
-[the implementation autopsy](tauri-internals.en.md); for the ziggurats side, start with
+[the implementation autopsy](../../internal/architecture/tauri-internals.en.md); for the ziggurats side, start with
 [concepts](../learn/en/concepts/index.md).
 
 ---

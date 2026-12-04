@@ -242,7 +242,7 @@ so **do not forget `deinit()`** (`defer` is enough).
   [`Ctx`](../../../api/zts_rpc/ctx.html#Ctx) / [`codec`](../../../api/zts_rpc/codec.html) /
   [`tsgen`](../../../api/zts_rpc/tsgen.html)
 - A real app: [`examples/counter/README.md`](../../../../examples/counter/README.md) (every command implemented)
-- Design background: [`docs/architecture/rpc-codec.md`](../../../architecture/rpc-codec.md),
-  [`docs/decisions/0004-tauri-v2-wire-and-deterministic-tsgen.md`](../../../decisions/0004-tauri-v2-wire-and-deterministic-tsgen.md)
+- Design background: [`internal/architecture/rpc-codec.md`](../../../../internal/architecture/rpc-codec.md),
+  [`internal/decisions/0004-tauri-v2-wire-and-deterministic-tsgen.md`](../../../../internal/decisions/0004-tauri-v2-wire-and-deterministic-tsgen.md)
 - The transport side: [Plugins](plugins.md) and [Static sites](static-site.md) (the same schema
   running in WASM)

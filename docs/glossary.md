@@ -14,7 +14,7 @@ ziggurats のドキュメントと API で使う言葉を、1 か所に集めた
 配布・開発の単位。`zts_foundation` / `zts_web` / `zts_rpc` / `zts_bridge` / `zts_webview` /
 `zts_tauri` / `zts_ssg` / `zts_wasm` / `zts_build` / `zts_cli` の 10 個があり、それぞれが 1 つの
 Zig モジュールとして独立してリンクできます。どれがどれに依存するかは
-[パッケージ構成](../docs/architecture/00-overview.md) の図を見てください。
+[パッケージ構成](../internal/architecture/00-overview.md) の図を見てください。
 
 ## Handle
 
@@ -154,7 +154,7 @@ SSG が出力する `_zts/manifest.json`。どのファイルがどのハッシ�
 ## Layer violation
 
 「公開 API の説明に内部事情（設計番号・実装用語）が混ざる」こと。
-`scripts/check-docs.py` が `///` を検査して落とします。理由は `docs/decisions/`、
+`scripts/check-docs.py` が `///` を検査して落とします。理由は `internal/decisions/`、
 使い方は `///`、という分担を守るための機械的な歯止めです。
 
 ## doctest

@@ -103,25 +103,26 @@ for f in FORBIDDEN_FILES:
     if os.path.exists(f):
         errors.append(
             f"Forbidden monolithic file '{f}' exists. "
-            "Use sharded files under 'docs/tasks/<ID>-<slug>.md' instead to prevent parallel merge conflicts."
+            "Use sharded files under 'internal/tasks/<ID>-<slug>.md' instead to prevent parallel merge conflicts."
         )
 
 REQUIRED_DOCS = [
     "AGENTS.md",
     "docs/INDEX.md",
     "docs/glossary.md",
-    "docs/architecture/00-overview.md",
-    "docs/roadmap/milestones.md",
-    "docs/tasks/TEMPLATE.md",
-    "docs/environment/arena-and-caching.md",
-    "docs/environment/github-actions.md",
+    "internal/README.md",
+    "internal/architecture/00-overview.md",
+    "internal/roadmap/milestones.md",
+    "internal/tasks/TEMPLATE.md",
+    "internal/environment/arena-and-caching.md",
+    "internal/environment/github-actions.md",
 ]
 for req in REQUIRED_DOCS:
     if not os.path.isfile(req):
         errors.append(f"Missing required documentation file: '{req}'")
 
 REQUIRED_TASK_KEYS = ["Status", "Branch", "Scope", "Next Step"]
-for path in sorted(glob.glob("docs/tasks/*.md")):
+for path in sorted(glob.glob("internal/tasks/*.md")):
     if os.path.basename(path) == "TEMPLATE.md":
         continue
     content = open(path, encoding="utf-8").read()
@@ -129,19 +130,18 @@ for path in sorted(glob.glob("docs/tasks/*.md")):
         if not re.search(rf"^- \*\*{re.escape(key)}\*\*:\s*.+$", content, re.M):
             errors.append(f"{path}: missing required header field '- **{key}**: ...'")
 
-# Finished shards live in `docs/tasks/archive/` so `status.sh` only lists live work. Their links
-# are still checked below (`docs/**/*.md` is recursive); here we only pin which side each one is on.
+# Finished shards live in `internal/tasks/archive/` so `status.sh` only lists live work.
 TASK_STATUS_RE = re.compile(r"^-? *\**Status\**:\s*`?([a-z_]+)`?", re.M)
-for path in sorted(glob.glob("docs/tasks/*.md")) + sorted(glob.glob("docs/tasks/archive/*.md")):
+for path in sorted(glob.glob("internal/tasks/*.md")) + sorted(glob.glob("internal/tasks/archive/*.md")):
     if os.path.basename(path) == "TEMPLATE.md":
         continue
     m = TASK_STATUS_RE.search(open(path, encoding="utf-8").read())
     status = m.group(1) if m else None
     archived = os.path.dirname(path).endswith("archive")
     if archived and status != "done":
-        errors.append(f"{path}: archived task shard must be `done` (found {status!r}); move it back to docs/tasks/")
+        errors.append(f"{path}: archived task shard must be `done` (found {status!r}); move it back to internal/tasks/")
     if not archived and status == "done":
-        errors.append(f"{path}: `done` task shard must be moved to docs/tasks/archive/")
+        errors.append(f"{path}: `done` task shard must be moved to internal/tasks/archive/")
 
 # ---------------------------------------------------------------------------
 # 2. Links
@@ -151,7 +151,6 @@ for path in sorted(glob.glob("docs/tasks/*.md")) + sorted(glob.glob("docs/tasks/
 # though `os.path.exists` is false before `zig build docs` has run.
 GENERATED_PAGES = {
     "docs/index.html",
-    "docs/internals/index.html",
     "docs/api/index.html",
     "docs/reference/errors.html",
 }
@@ -182,7 +181,7 @@ def strip_fences(text: str) -> str:
 
 
 link_pat = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]+)?\)")
-md_files = ["AGENTS.md", "README.md", "README.en.md"] + glob.glob("docs/**/*.md", recursive=True)
+md_files = ["AGENTS.md", "README.md", "README.en.md"] + glob.glob("docs/**/*.md", recursive=True) + glob.glob("internal/**/*.md", recursive=True)
 md_files = sorted(f for f in md_files if os.path.isfile(f))
 
 for md in md_files:
@@ -227,7 +226,7 @@ for path in sorted(glob.glob("src/**/*.zig", recursive=True)):
         if m:
             errors.append(
                 f"{path}:{lineno}: internal reference '{m.group(0)}' in a doc comment "
-                "(put the rationale in docs/decisions/, the usage in ///)"
+                "(put the rationale in internal/decisions/, the usage in ///)"
             )
 
 # The same rule for reader-facing prose. A milestone ID in `docs/guides/` is the same leak as one
@@ -336,11 +335,9 @@ for md in ["README.md"] + READER_PAGES + ["docs/glossary.md", "docs/contributing
     h1 = [line for line in body.splitlines() if line.startswith("# ")]
     if len(h1) != 1:
         errors.append(f"{md}: expected exactly one '# ' heading, found {len(h1)}")
-    # Guides are read by choice: the first lines must tell the reader whether to read on. The
-    # README files are indexes (their list of pages *is* the banner) and `tauri-internals.md` is
-    # an autopsy filed under `reference/`, so both are exempt.
+    # README and index pages carry their own overview banners.
     needs_banner = md.startswith(("docs/learn/", "docs/reference/"))
-    if needs_banner and not md.endswith(("README.md", "index.md")) and md != "docs/reference/tauri-internals.md":
+    if needs_banner and not md.endswith(("README.md", "index.md")):
         head = "\n".join(body.splitlines()[:12])
         # Japanese pages carry `> **対象読者**`, English ones `> **Audience**`. Both say the same
         # thing, so both satisfy the rule; a page with neither is a page nobody can triage.
@@ -1187,7 +1184,7 @@ errors.extend(check_rule_17())
 
 R18_HELPER = "scripts/publish-check-run-summary.js"
 R18_TEST = "tests/ci/publish-check-run-summary.test.cjs"
-R18_DOC = "docs/environment/github-actions.md"
+R18_DOC = "internal/environment/github-actions.md"
 
 
 def r18_read(path):

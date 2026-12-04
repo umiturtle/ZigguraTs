@@ -53,7 +53,7 @@
 
 Zig が `PATH` に無い場合、初回は約 4 秒かけて `/tmp/umiturtle-zig/` へ展開します。`/tmp` は
 コンテナごとに消えるので、**チャットをまたぐたびに再導入が走るのは仕様**です
-（詳細は [`../environment/arena-and-caching.md`](../environment/arena-and-caching.md)）。
+（詳細は [`../environment/arena-and-caching.md`](../../internal/environment/arena-and-caching.md)）。
 
 ## 2. 30 秒で現状を復元する
 
@@ -148,13 +148,13 @@ cd examples/counter
 | `tests/` | パッケージをまたぐ E2E |
 
 パッケージ境界の約束（依存 DAG・`link_libc = false`・OS 境界は `extern fn … callconv(.c)` のみ）は
-[`../architecture/00-overview.md`](../architecture/00-overview.md) にあります。
+[`../architecture/00-overview.md`](../../internal/architecture/00-overview.md) にあります。
 
 ## 5. 変更の作法
 
 1. **着手前**: `bash scripts/status.sh` で並列エージェントを確認し、
-   [`../tasks/TEMPLATE.md`](../tasks/TEMPLATE.md) から `docs/tasks/<ID>-<slug>.md` を作って
-   `Status: in_progress` / `Branch: <自分のブランチ>` で**最初に push** する（分散ロック）。
+   [`internal/tasks/TEMPLATE.md`](../../internal/tasks/TEMPLATE.md) から `internal/tasks/<ID>-<slug>.md` を作って
+   `Status: in_progress` / `Branch: <自分のブランチ>` で共有する（分散ロック）。
 2. **TDD**: 🔴 RED → 🟢 GREEN → 🔵 REFACTOR → 📝 COMMIT。公開関数ごとに正常系・異常系・
    境界値・セキュリティ境界を最低 5〜10 ケース。
 3. **コアは Pure Zig**: `zts_foundation` / `zts_web` / `zts_rpc` / `zts_webview` は
@@ -165,9 +165,9 @@ cd examples/counter
    **CI は 0 以外を失敗扱い**にします（[`../api/index.html`](../api/index.html)）。
 6. **コミット前に**: `./zigw fmt --check src/ tests/ examples/ build.zig` と
    `python3 scripts/check-docs.py`。
-7. **ドキュメントをどこに書くか**: アプリ作者向け（手順）は `docs/guides/`、振る舞いの約束は
-   `docs/reference/`、**このリポジトリの操作**は `docs/contributing/`、実装の意図は
-   `docs/architecture/` `docs/decisions/` `docs/tasks/`。迷ったら
+7. **ドキュメントをどこに書くか**: アプリ作者向け（手順）は `docs/learn/`、振る舞いの約束は
+   `docs/reference/`、**このリポジトリの操作**は `docs/contributing/`、実装の意図・AI エージェント向け資料は
+   `internal/architecture/` `internal/decisions/` `internal/tasks/`。迷ったら
    [`../learn/ja/guides/index.md`](../learn/ja/guides/index.md) §2 の表に従ってください。
 
 ## 6. CI と配布
@@ -175,7 +175,7 @@ cd examples/counter
 `.github/workflows/ci.yml` は **Linux / macOS / Windows の 3 ジョブ + 3 OS の画素比較ジョブ +
 `ci-cli`（`zts` のスモーク）**を回します。`ci-cli` はチェックアウトの**外**にプロジェクトを
 作り、`zts init` → `doctor` → `build` → 実行 → `zts package --format tar.gz` まで通すので、
-「利用者がリポジトリを知らなくても使える」ことが常時検証されます（[`../tasks/archive/M5-08-docs-audience-split.md`](../tasks/archive/M5-08-docs-audience-split.md)）。
+「利用者がリポジトリを知らなくても使える」ことが常時検証されます（[`../tasks/archive/M5-08-docs-audience-split.md`](../../internal/tasks/archive/M5-08-docs-audience-split.md)）。
 Linux では加えて、**公開アーカイブを焼き込んだ release ビルド**が `.url` 依存のプロジェクトを
 生成し、空の Zig キャッシュから取得してビルドできることまで確認します。
 
@@ -222,6 +222,6 @@ Linux では加えて、**公開アーカイブを焼き込んだ release ビル
 |---|---|
 | アプリを作る（利用者向け） | [チュートリアル（3 本）](../learn/ja/tutorials/index.md) |
 | `zts` CLI の仕様 | [`../reference/cli.md`](../reference/cli.md) |
-| 全体アーキテクチャ | [`../architecture/00-overview.md`](../architecture/00-overview.md) |
-| 設計判断の記録 | [`../decisions/`](../decisions/) |
+| 全体アーキテクチャ | [`../architecture/00-overview.md`](../../internal/architecture/00-overview.md) |
+| 設計判断の記録 | [`../decisions/`](../../internal/decisions/) |
 | エージェント運用ルール | [`../../AGENTS.md`](../../AGENTS.md) |

@@ -97,14 +97,14 @@ bash scripts/gitflow.sh --check-release-version release/0.2.0
 PR_BODY="Closes #74" bash scripts/gitflow.sh --check-pr-issue feature/window-state
 ```
 
-- [`docs/tasks/TEMPLATE.md`](../tasks/TEMPLATE.md) の `- **Issue**:`、`- **Author**:`、`- **Reviewer**:` を埋め、**作成者（Author）と別のエージェントまたは人間（Reviewer）** がレビュー・CI 確認を行います。作成者自身は自分の PR を承認・マージしません。
+- [`internal/tasks/TEMPLATE.md`](../../internal/tasks/TEMPLATE.md) の `- **Issue**:`、`- **Author**:`、`- **Reviewer**:` を埋め、**作成者（Author）と別のエージェントまたは人間（Reviewer）** がレビュー・CI 確認を行います。作成者自身は自分の PR を承認・マージしません。
 
 ## リリース手順（`scripts/release.sh` と自動サイクル）
 
 バージョンの正本は `build.zig.zon` の `.version` です。`src/root.zig`、`src/cli/args.zig`、
 `CHANGELOG.md`、配布 URL・アーカイブ名、および同期台帳がすべて同じ値であることは
 `scripts/gitflow.sh` と `scripts/check-docs.py` が検査します。自動化スクリプト
-[`scripts/release.sh`](../../scripts/release.sh) が一連の手順を担います:
+[`scripts/release.sh`](../../scripts/release.sh) が一連の手順を担います：
 
 ```bash
 bash scripts/release.sh --status                # 現在バージョン・最新タグ・back-merge 要否を確認
@@ -158,8 +158,8 @@ bash scripts/release.sh --self-test             # CI (ci-static) が実行する
   切って push し、**`--base develop`** で PR を出します（`main` が default branch なので省略厳禁。`bash scripts/gitflow.sh --check-pr-base develop feature/<slug>` で検証できます）。
 - これにより、エージェント間で共有される `arena/*` は触らずに、レビューとマージの単位だけを
   gitflow の命名に揃えられます。
-- [`AGENTS.md`](../../AGENTS.md) と `docs/roadmap/milestones.md` のチェックボックスは
-  全ブランチ共有なので編集しません。進捗は `docs/tasks/<ID>-*.md` の 1 タスク 1 ファイルに
+- [`AGENTS.md`](../../AGENTS.md) と `internal/roadmap/milestones.md` のチェックボックスは
+  全ブランチ共有なので編集しません。進捗は `internal/tasks/<ID>-*.md` の 1 タスク 1 ファイルに
   分けます。
 
 ## 関連
@@ -167,6 +167,6 @@ bash scripts/release.sh --self-test             # CI (ci-static) が実行する
 - [Jujutsu（jj）で作業する（任意）](jujutsu.md) — git ブランチとブックマークを対応させる
 - [リポジトリの地図](repository-map.md)
 - [ドキュメント同期台帳](doc-sync.md)
-- [GitHub Actions の運用](../environment/github-actions.md)
+- [GitHub Actions の運用](../../internal/environment/github-actions.md)
 - 変更履歴: `CHANGELOG.md`
 - アプリ作者向けの依存の張り方 → [`../learn/ja/guides/package.md`](../learn/ja/guides/package.md)

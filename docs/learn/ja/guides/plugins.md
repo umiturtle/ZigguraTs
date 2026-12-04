@@ -194,7 +194,7 @@ var scope = try tauri.fs.Scope.init(allocator, &.{
 defer scope.deinit();
 ```
 
-設計の全文は [`../architecture/tauri-fs-plugin.md`](../../../architecture/tauri-fs-plugin.md)（内部資料）。
+設計の全文は [`../architecture/tauri-fs-plugin.md`](../../../../internal/architecture/tauri-fs-plugin.md)（内部資料）。
 
 ### dialog / clipboard — [`dialog`](../../../api/zts_tauri/dialog/mod.html) / [`clipboard`](../../../api/zts_tauri/clipboard/mod.html)
 
@@ -327,7 +327,7 @@ var bound = S.bind(.{ .store = &state, .log = &state, .os = &state });
 | `plugin-http` / `websocket` / `upload` / `updater` | TLS スタックの外部依存が必要。Pure Zig `std` には TLS クライアントが無い |
 | `sql` / `stronghold` / モバイル専用プラグイン | DB / 暗号ライブラリの外部依存、または 3 デスクトップ OS 対象外 |
 | `global-shortcut` / OS 通知 / `deep-link` / `autostart` | OS フック・レジストリ・plist・`.desktop` 書き込みが必要。`link_libc = false` と 3 OS 同一挙動を壊す |
-| コード署名 / notarytool / MSI / NSIS / AppImage | 外部ツール呼び出しに留まり、純 Zig で書く価値が無い（[`packaging-and-bench.md`](../../../architecture/packaging-and-bench.md) §5） |
+| コード署名 / notarytool / MSI / NSIS / AppImage | 外部ツール呼び出しに留まり、純 Zig で書く価値が無い（[`packaging-and-bench.md`](../../../../internal/architecture/packaging-and-bench.md) §5） |
 
 ## 次に読むもの
 
@@ -337,6 +337,6 @@ var bound = S.bind(.{ .store = &state, .log = &state, .os = &state });
 - コマンドの書き方: [`rpc.md`](rpc.md)
 - API ページの読み方（`@import` の 1 行・`L43` の意味）: [API リファレンスの索引](../../../api/index.html)
 - 移行: [`migrate-from-tauri.md`](migrate-from-tauri.md)
-- 内部資料: [`../architecture/tauri-menu-tray.md`](../../../architecture/tauri-menu-tray.md) /
-  [`../architecture/tauri-dialog-clipboard.md`](../../../architecture/tauri-dialog-clipboard.md) /
-  [`../decisions/0014-config-import-and-acl.md`](../../../decisions/0014-config-import-and-acl.md)
+- 内部資料: [`../architecture/tauri-menu-tray.md`](../../../../internal/architecture/tauri-menu-tray.md) /
+  [`../architecture/tauri-dialog-clipboard.md`](../../../../internal/architecture/tauri-dialog-clipboard.md) /
+  [`../decisions/0014-config-import-and-acl.md`](../../../../internal/decisions/0014-config-import-and-acl.md)

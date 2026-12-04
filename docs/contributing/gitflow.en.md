@@ -98,7 +98,7 @@ Because `main` is the default branch, omitting `--base` in `gh pr create` target
 PR_BODY="Closes #74" bash scripts/gitflow.sh --check-pr-issue feature/window-state
 ```
 
-- Fill in `- **Issue**:`, `- **Author**:`, and `- **Reviewer**:` in [`docs/tasks/TEMPLATE.md`](../tasks/TEMPLATE.md) so a **different agent or human** reviews the diff and confirms CI before merge. The author never approves or merges their own PR.
+- Fill in `- **Issue**:`, `- **Author**:`, and `- **Reviewer**:` in [`internal/tasks/TEMPLATE.md`](../../internal/tasks/TEMPLATE.md) so a **different agent or human** reviews the diff and confirms CI before merge. The author never approves or merges their own PR.
 
 ## Cutting a release (`scripts/release.sh` and automated cycle)
 
@@ -156,14 +156,14 @@ matrix, and `ci-static` runs both `gitflow.sh --self-test` and `release.sh --sel
   pushes it, and passes **`--base develop`** explicitly (never omit `--base` since `main` is the default branch; check with `bash scripts/gitflow.sh --check-pr-base develop feature/<slug>`).
 - That keeps the shared `arena/*` refs untouched while making the review and merge unit follow the
   gitflow names.
-- [`AGENTS.md`](../../AGENTS.md) and `docs/roadmap/milestones.md` checkboxes are shared by every
-  branch and are never edited. Progress lives in one file per task under `docs/tasks/<ID>-*.md`.
+- [`AGENTS.md`](../../AGENTS.md) and `internal/roadmap/milestones.md` checkboxes are shared by every
+  branch and are never edited. Progress lives in one file per task under `internal/tasks/<ID>-*.md`.
 
 ## Related
 
 - [Working with Jujutsu (jj, optional)](jujutsu.en.md) — map git branches to bookmarks
 - [Repository map](repository-map.en.md)
 - [Documentation sync ledger](doc-sync.en.md)
-- [GitHub Actions operations](../environment/github-actions.md)
+- [GitHub Actions operations](../../internal/environment/github-actions.md)
 - Changelog: `CHANGELOG.md`
 - For app authors adding the dependency → [`../learn/en/guides/package.md`](../learn/en/guides/package.md)

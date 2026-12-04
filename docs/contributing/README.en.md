@@ -38,7 +38,7 @@ python3 scripts/check-docs.py && ./zigw fmt --check src/ build.zig build.zig.zon
 ```
 
 `status.sh` prints the sharded task sheets and the parallel-agent radar. Never put progress logs in
-`AGENTS.md` or the roadmap's checkboxes; one task gets one `docs/tasks/<ID>-<slug>.md`.
+`AGENTS.md` or the roadmap's checkboxes; one task gets one `internal/tasks/<ID>-<slug>.md`.
 
 ## 3. Command index
 
@@ -50,7 +50,7 @@ python3 scripts/check-docs.py && ./zigw fmt --check src/ build.zig build.zig.zon
 | `./zigw test -Mroot=src/docsite/mod.zig` | docsite renderer tests |
 | `zig build test` | the full `std.Build` runner, as CI does it |
 | `./zigw doctest` / `python3 scripts/doc-tests.py` | compiles every `zig check` fence |
-| `python3 scripts/check-docs.py` | the 13 documentation rules |
+| `python3 scripts/check-docs.py` | the documentation structure & sync rules |
 
 ### 3.2 Builds
 
@@ -83,13 +83,13 @@ lives, how often it changes, and the split unit for parallel work. The short ver
 | Learn | steps and minimum examples | app author | `docs/learn/{ja,en}/` |
 | Look up | Zig source (`///`) | app author | generated `docs/api/**`, `docs/reference/`, `docs/glossary.md` |
 | Verify | behaviour contracts | app author | `docs/reference/cli.md`, `docs/reference/tauri-usage.md` |
-| Read the inside | ADRs, design notes, task sheets | maintainer | `docs/architecture/`, `docs/decisions/`, `docs/tasks/`, `docs/environment/` |
+| Read the inside | ADRs, design notes, task sheets | maintainer & agents | `internal/architecture/`, `internal/decisions/`, `internal/tasks/`, `internal/environment/` |
 
 ## 5. Change etiquette
 
-1. **One task, one file.** Create `docs/tasks/<ID>-<slug>.md` from
-   [`../tasks/TEMPLATE.md`](../tasks/TEMPLATE.md) and push it first, so other agents can see the lock.
-2. Keep `AGENTS.md` and `docs/roadmap/milestones.md` untouched (parallel branches share them).
+1. **One task, one file.** Create `internal/tasks/<ID>-<slug>.md` from
+   [`internal/tasks/TEMPLATE.md`](../../internal/tasks/TEMPLATE.md) so other agents can see the lock.
+2. Keep `AGENTS.md` progress-free and `internal/roadmap/milestones.md` checkboxes untouched (parallel branches share them).
 3. Keep module tests inside `src/<module>/mod.zig`; shared files (`build.zig`, `src/root.zig`)
    get one alphabetically ordered line at most.
 4. Before a PR: `check-docs.py`, `fmt --check`, `./zigw docs-check`, then CI on all three OSes.
@@ -121,7 +121,7 @@ differences, screenshot parity and Pages deployment.
 |---|---|
 | Build an app | [Tutorials](../learn/en/tutorials/index.md) |
 | `zts` CLI specification | [CLI reference](../reference/cli.en.md) |
-| The whole architecture | [Architecture overview](../architecture/00-overview.md) (Japanese, internal) |
-| Design decisions | [`../decisions/`](../decisions/0001-zig-017-and-sharded-agent-workflow.md) (Japanese, internal) |
+| The whole architecture | [Architecture overview](../../internal/architecture/00-overview.md) (Japanese, internal) |
+| Design decisions | [`../decisions/`](../../internal/decisions/0001-zig-017-and-sharded-agent-workflow.md) (Japanese, internal) |
 | Doc conventions | [Writing the docs](writing-docs.en.md) |
 | Verification record | [Documentation sync ledger](doc-sync.en.md) |

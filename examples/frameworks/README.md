@@ -3,7 +3,7 @@
 Angular / Solid / Svelte / SolidStart / Next.js / Nuxt / Astro / SvelteKit / React の 9 つで
 **まったく同じ 1 画面**（760×520 のダッシュボード風カウンター）を作り、それぞれの静的出力を
 スクリーンショット・ギャラリーで撮って **3 OS で相互比較** するためのサンプル集です。
-仕組み全体は [`../../docs/architecture/screenshot-parity.md`](../../docs/architecture/screenshot-parity.md)。
+仕組み全体は [`../../internal/architecture/screenshot-parity.md`](../../internal/architecture/screenshot-parity.md)。
 
 ```
 examples/frameworks/<name>/          ソース（ビルドすると dist/ が出る。node_modules はコミットしない）
@@ -57,7 +57,7 @@ Zig 側は共通で、フロントエンドの書き方だけが変わります�
 
 スクリーンショット回帰そのものは
 [`examples/gallery/README.md`](../gallery/README.md) と
-[`docs/architecture/screenshot-parity.md`](../../docs/architecture/screenshot-parity.md) を参照してください。
+[`internal/architecture/screenshot-parity.md`](../../internal/architecture/screenshot-parity.md) を参照してください。
 
 ## 何を確かめるデモか
 

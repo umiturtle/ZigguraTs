@@ -17,9 +17,9 @@
 
 - **確認バージョン**: `ziggurats 0.2.0` / Zig `0.17.1`
 - **確認日**: `2026-12-04`
-- **基準コミット**: `33f9b96`（確認開始時点の HEAD。実装の同一性は下のハッシュで判定）
+- **基準コミット**: `4062804`（確認開始時点の HEAD。実装の同一性は下のハッシュで判定）
 - **確認コマンド**: `python3 scripts/check-docs.py` · `python3 scripts/gen-framework-tutorials.py --check` · `./zigw docs-check` · `./zigw quick-test` · `./zigw test -Mroot=src/cli/mod.zig` · `./zigw fmt --check src/ build.zig build.zig.zon`
-- **実装ハッシュ**: `a1cd30b79bbe8360f5b8afb7f5bac47d2c2ddf81160ceedbaff1e88ada3b3dad`
+- **実装ハッシュ**: `a19590b08d89c8bda590c400ab590cc90e24c753cbf182cca0532b33a3893508`
 
 実装として突き合わせたファイル: `build.zig`, `build.zig.zon`, `src/cli/args.zig`, `src/cli/main.zig`, `src/cli/template.zig`, `src/docsite/main.zig`, `src/docsite/learn_path.zig`, `src/docsite/i18n.zig`, `src/docsite/site.zig`, `src/docsite/frameworks.zig`, `src/docsite/frameworks.json`, `src/docsite/assets/site.js`, `src/docsite/assets/site.css`, `scripts/check-docs.py`, `scripts/gen-framework-tutorials.py`
 
@@ -29,26 +29,26 @@
 |---|---|---|---|
 | `README.md` | `README.en.md` | 2026-12-04 | 0.2.0 |
 | `docs/INDEX.md` | `docs/INDEX.en.md` | 2026-12-04 | 0.2.0 |
-| `docs/contributing/README.md` | `docs/contributing/README.en.md` | 2026-12-03 | 0.2.0 |
+| `docs/contributing/README.md` | `docs/contributing/README.en.md` | 2026-12-04 | 0.2.0 |
 | `docs/contributing/doc-sync.md` | `docs/contributing/doc-sync.en.md` | 2026-10-21 | 0.2.0 |
 | `docs/contributing/gitflow.md` | `docs/contributing/gitflow.en.md` | 2026-12-04 | 0.2.0 |
 | `docs/contributing/jujutsu.md` | `docs/contributing/jujutsu.en.md` | 2026-11-15 | 0.2.0 |
-| `docs/contributing/repository-map.md` | `docs/contributing/repository-map.en.md` | 2026-10-21 | 0.2.0 |
-| `docs/contributing/troubleshooting.md` | `docs/contributing/troubleshooting.en.md` | 2026-12-03 | 0.2.0 |
+| `docs/contributing/repository-map.md` | `docs/contributing/repository-map.en.md` | 2026-12-04 | 0.2.0 |
+| `docs/contributing/troubleshooting.md` | `docs/contributing/troubleshooting.en.md` | 2026-12-04 | 0.2.0 |
 | `docs/contributing/writing-docs.md` | `docs/contributing/writing-docs.en.md` | 2026-12-04 | 0.2.0 |
-| `docs/glossary.md` | `docs/glossary.en.md` | 2026-10-21 | 0.2.0 |
+| `docs/glossary.md` | `docs/glossary.en.md` | 2026-12-04 | 0.2.0 |
 | `docs/learn/ja/concepts/architecture.md` | `docs/learn/en/concepts/architecture.md` | 2026-10-21 | 0.2.0 |
 | `docs/learn/ja/concepts/commands.md` | `docs/learn/en/concepts/commands.md` | 2026-10-21 | 0.2.0 |
 | `docs/learn/ja/concepts/index.md` | `docs/learn/en/concepts/index.md` | 2026-10-21 | 0.2.0 |
 | `docs/learn/ja/concepts/plugins.md` | `docs/learn/en/concepts/plugins.md` | 2026-10-21 | 0.2.0 |
 | `docs/learn/ja/concepts/security.md` | `docs/learn/en/concepts/security.md` | 2026-10-21 | 0.2.0 |
-| `docs/learn/ja/guides/index.md` | `docs/learn/en/guides/index.md` | 2026-10-21 | 0.2.0 |
+| `docs/learn/ja/guides/index.md` | `docs/learn/en/guides/index.md` | 2026-12-04 | 0.2.0 |
 | `docs/learn/ja/guides/install.md` | `docs/learn/en/guides/install.md` | 2026-12-04 | 0.2.0 |
-| `docs/learn/ja/guides/migrate-from-tauri.md` | `docs/learn/en/guides/migrate-from-tauri.md` | 2026-10-21 | 0.2.0 |
-| `docs/learn/ja/guides/package.md` | `docs/learn/en/guides/package.md` | 2026-10-21 | 0.2.0 |
-| `docs/learn/ja/guides/plugins.md` | `docs/learn/en/guides/plugins.md` | 2026-10-21 | 0.2.0 |
-| `docs/learn/ja/guides/rpc.md` | `docs/learn/en/guides/rpc.md` | 2026-12-03 | 0.2.0 |
-| `docs/learn/ja/guides/static-site.md` | `docs/learn/en/guides/static-site.md` | 2026-10-21 | 0.2.0 |
+| `docs/learn/ja/guides/migrate-from-tauri.md` | `docs/learn/en/guides/migrate-from-tauri.md` | 2026-12-04 | 0.2.0 |
+| `docs/learn/ja/guides/package.md` | `docs/learn/en/guides/package.md` | 2026-12-04 | 0.2.0 |
+| `docs/learn/ja/guides/plugins.md` | `docs/learn/en/guides/plugins.md` | 2026-12-04 | 0.2.0 |
+| `docs/learn/ja/guides/rpc.md` | `docs/learn/en/guides/rpc.md` | 2026-12-04 | 0.2.0 |
+| `docs/learn/ja/guides/static-site.md` | `docs/learn/en/guides/static-site.md` | 2026-12-04 | 0.2.0 |
 | `docs/learn/ja/guides/troubleshooting.md` | `docs/learn/en/guides/troubleshooting.md` | 2026-10-21 | 0.2.0 |
 | `docs/learn/ja/index.md` | `docs/learn/en/index.md` | 2026-10-21 | 0.2.0 |
 | `docs/learn/ja/patterns/boundaries.md` | `docs/learn/en/patterns/boundaries.md` | 2026-10-21 | 0.2.0 |
@@ -72,12 +72,11 @@
 | `docs/learn/ja/tutorials/todo.md` | `docs/learn/en/tutorials/todo.md` | 2026-10-21 | 0.2.0 |
 | `docs/learn/ja/tutorials/ui.md` | `docs/learn/en/tutorials/ui.md` | 2026-10-21 | 0.2.0 |
 | `docs/reference/cli.md` | `docs/reference/cli.en.md` | 2026-12-04 | 0.2.0 |
-| `docs/reference/tauri-internals.md` | `docs/reference/tauri-internals.en.md` | 2026-10-21 | 0.2.0 |
-| `docs/reference/tauri-usage.md` | `docs/reference/tauri-usage.en.md` | 2026-10-21 | 0.2.0 |
-| `examples/c_embed/README.md` | `examples/c_embed/README.en.md` | 2026-10-21 | 0.2.0 |
+| `docs/reference/tauri-usage.md` | `docs/reference/tauri-usage.en.md` | 2026-12-04 | 0.2.0 |
+| `examples/c_embed/README.md` | `examples/c_embed/README.en.md` | 2026-12-04 | 0.2.0 |
 | `examples/counter/README.md` | `examples/counter/README.en.md` | 2026-12-03 | 0.2.0 |
-| `examples/frameworks/README.md` | `examples/frameworks/README.en.md` | 2026-10-21 | 0.2.0 |
-| `examples/gallery/README.md` | `examples/gallery/README.en.md` | 2026-10-21 | 0.2.0 |
+| `examples/frameworks/README.md` | `examples/frameworks/README.en.md` | 2026-12-04 | 0.2.0 |
+| `examples/gallery/README.md` | `examples/gallery/README.en.md` | 2026-12-04 | 0.2.0 |
 
 ## 更新のしかた
 

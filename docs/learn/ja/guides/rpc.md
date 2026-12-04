@@ -241,8 +241,8 @@ try std.testing.expectEqualStrings(
   [`Ctx`](../../../api/zts_rpc/ctx.html#Ctx) / [`codec`](../../../api/zts_rpc/codec.html) /
   [`tsgen`](../../../api/zts_rpc/tsgen.html)
 - 実例: [`examples/counter/README.md`](../../../../examples/counter/README.md)（全コマンドが実装済み）
-- 設計の背景: [`../architecture/rpc-codec.md`](../../../architecture/rpc-codec.md)（内部資料）,
-  [`../decisions/0004-tauri-v2-wire-and-deterministic-tsgen.md`](../../../decisions/0004-tauri-v2-wire-and-deterministic-tsgen.md)
+- 設計の背景: [`../architecture/rpc-codec.md`](../../../../internal/architecture/rpc-codec.md)（内部資料）,
+  [`../decisions/0004-tauri-v2-wire-and-deterministic-tsgen.md`](../../../../internal/decisions/0004-tauri-v2-wire-and-deterministic-tsgen.md)
 - API ページの読み方: [API リファレンスの索引](../../../api/index.html)
 - 送り手側: [`plugins.md`](plugins.md)（Tauri 標準プラグイン） /
   [`static-site.md`](static-site.md)（同じスキーマを WASM で動かす）

@@ -32,9 +32,8 @@ not you, move on — none of these pages is required reading.
 
 ## If you want the internal notes
 
-Design rationale (why the layout is what it is, which milestone introduced what) lives in
-`docs/architecture/`, `docs/decisions/` and `docs/tasks/`. **App authors never need them** — the
-published site folds them into a single "internals" entry.
+Design rationale (why the layout is what it is, which milestone introduced what) is separated under
+`internal/` (`internal/architecture/`, `internal/decisions/`, `internal/tasks/`). **App authors never need them** — they are kept out of the published site and search index.
 
 ## Next
 

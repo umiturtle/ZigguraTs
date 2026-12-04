@@ -246,4 +246,4 @@ The same input produces **the same bytes** (timestamps are fixed). Rebuilding do
 - Every flag: [`docs/reference/cli.md`](../../../reference/cli.md#zts-package)
 - Back to the tutorial: [Build a counter](../tutorials/counter.md)
 - How it works inside (why PE rewriting, and so on):
-  [`docs/architecture/packaging-and-bench.md`](../../../architecture/packaging-and-bench.md)
+  [`internal/architecture/packaging-and-bench.md`](../../../../internal/architecture/packaging-and-bench.md)

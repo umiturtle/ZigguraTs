@@ -17,7 +17,7 @@ python3 scripts/check-docs.py && ./zigw fmt --check src/ build.zig build.zig.zon
 ```
 
 The [`../../AGENTS.md`](../../AGENTS.md) 30-second routine and
-[`../environment/arena-and-caching.md`](../environment/arena-and-caching.md) explain why a cold
+[`../environment/arena-and-caching.md`](../../internal/environment/arena-and-caching.md) explain why a cold
 container behaves differently.
 
 ## Build / toolchain
@@ -42,7 +42,7 @@ only the native boundary needs those headers.
 
 | Symptom | Cause / fix |
 |---|---|
-| `expected type '*Build.Step', found '*const *Build.Step'` | Zig 0.17 changed the `std.Build` API; the dependency takes a mutable pointer. See [`../architecture/build-tools.md`](../architecture/build-tools.md) |
+| `expected type '*Build.Step', found '*const *Build.Step'` | Zig 0.17 changed the `std.Build` API; the dependency takes a mutable pointer. See [`../architecture/build-tools.md`](../../internal/architecture/build-tools.md) |
 | `bindings.gen.ts is stale` | Regenerate the bindings from `Schema`; the file is generated, never hand-edited |
 | `error: invalid fingerprint: 0x…` in `build.zig.zon` | `zts init` rewrites it after one build; do not copy the fingerprint between projects |
 | `error: WriteFailed` out of `Allocator.Error!` | Zig 0.17's `Io.Writer` errors are separate from allocation errors; widen the error set |
@@ -51,7 +51,7 @@ only the native boundary needs those headers.
 ## Native WebView
 
 **Text renders as tofu on Linux, or differs between OSes.** Ship one font with the demo and set the
-same CSS font stack everywhere; see [`../architecture/screenshot-parity.md`](../architecture/screenshot-parity.md)
+same CSS font stack everywhere; see [`../architecture/screenshot-parity.md`](../../internal/architecture/screenshot-parity.md)
 and [`../../examples/frameworks/README.en.md`](../../examples/frameworks/README.en.md).
 
 **Screenshots are black or cannot be captured.** Use `Xvfb` on Linux, wait for the "ready" signal
@@ -73,8 +73,8 @@ it in the macOS job. Do not add a target-specific `if` to shared Zig code.
 | `missing counterpart / verification stamp` (rule 13) | add the `.en.md` mirror and re-run `python3 scripts/check-docs.py --sync` |
 | `legacy project name … in prose` (rule 14) | write `ziggurats` (lowercase); only repository URLs / checkout paths keep the old name |
 
-The full symptom list with commands is in [`../environment/github-actions.md`](../environment/github-actions.md)
-and [`../environment/arena-and-caching.md`](../environment/arena-and-caching.md) (Japanese, internal).
+The full symptom list with commands is in [`../environment/github-actions.md`](../../internal/environment/github-actions.md)
+and [`../environment/arena-and-caching.md`](../../internal/environment/arena-and-caching.md) (Japanese, internal).
 
 ## Frontend
 

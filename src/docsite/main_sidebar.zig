@@ -16,7 +16,6 @@ const GroupKey = corpus.GroupKey;
 const docStem = corpus.docStem;
 const groupFor = corpus.groupFor;
 const pageKind = corpus.pageKind;
-const internals_href = corpus.internals_href;
 const errors_href = corpus.errors_href;
 
 pub fn buildGroups(arena: Allocator, lang: i18n.Lang, rendered: anytype, packages: []const apidoc.Package) ![]const site.Group {
@@ -33,19 +32,11 @@ pub fn buildGroups(arena: Allocator, lang: i18n.Lang, rendered: anytype, package
                     .source = pkg.spec.root,
                 });
             }
-        } else if (key == .internals) {
-            // One entry, not thirty: the whole point is that the sidebar stays reader-facing.
-            try entries.append(arena, .{
-                .href = internals_href,
-                .title = if (lang == .en) "Design notes · ADRs · tasks" else "設計メモ・ADR・タスク",
-                .source = "docs/",
-            });
         } else {
             for (rendered) |page| {
                 if (page.key != key) continue;
                 // A page with a real counterpart belongs to exactly one sidebar. A page without
-                // one (the internal notes, still Japanese-only) stays visible in both, so flipping
-                // the switcher never shortens the menu. `alt_href` is the existence probe.
+                // one stays visible in both, so flipping the switcher never shortens the menu.
                 if (page.alt_href != null and page.lang != lang) continue;
                 try entries.append(arena, .{
                     .href = page.href,
@@ -168,9 +159,9 @@ fn navRank(key: GroupKey, source: []const u8) ?usize {
                 if (std.mem.eql(u8, path, stem)) return i;
             }
         },
-        // `api` and `internals` are assembled in order (index first, then packages / one entry),
+        // `api` is assembled in order (index first, then packages),
         // and `hidden` never reaches the sidebar.
-        .api, .internals, .hidden => {},
+        .api, .hidden => {},
     }
     return null;
 }
@@ -355,7 +346,7 @@ test "English menu labels are translated only for Japanese-only pages" {
 test "English mirror pages are classified exactly like their Japanese originals" {
     try std.testing.expectEqual(GroupKey.reference, groupFor("docs/glossary.en.md"));
     try std.testing.expectEqual(GroupKey.reference, groupFor("docs/reference/cli.en.md"));
-    try std.testing.expectEqual(GroupKey.internals, groupFor("docs/reference/tauri-internals.en.md"));
+    try std.testing.expectEqual(GroupKey.reference, groupFor("docs/reference/tauri-usage.en.md"));
     try std.testing.expectEqual(GroupKey.dev, groupFor("docs/contributing/doc-sync.en.md"));
     try std.testing.expectEqual(GroupKey.samples, groupFor("examples/counter/README.en.md"));
     try std.testing.expectEqual(GroupKey.hidden, groupFor("docs/INDEX.en.md"));

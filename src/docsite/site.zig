@@ -1,14 +1,14 @@
-//! `M5-06` documentation site — the page shell and the sidebar.
+//! Documentation site — the page shell, topnav, and collapsible sidebar.
 //!
 //! The link checker (`site_links.zig`), the generated section indexes (`site_directory.zig`) and
 //! the search index (`site_search.zig`) are separate files; this module re-exports them so the
 //! generator keeps a single `site.*` entry point.
 //!
 //! The site is generated *by the project itself* (dogfooding): `./zigw build docs` runs
-//! `src/docsite/main.zig`, which walks `docs/**.md` (+ `AGENTS.md`, `README.md`, the example
-//! READMEs), renders every page with [`markdown`], writes `dist/docs/*.html`, copies the static
-//! CSS/JS and emits `search-index.js` (+ `sitemap.xml`, `llms.txt`, `llms-full.txt` and `404.html`
-//! from `main.zig`).
+//! `src/docsite/main.zig`, which walks `docs/**.md` (+ `README.md`, example READMEs), renders every
+//! page with [`markdown`], writes `dist/docs/*.html`, copies the static CSS/JS and emits
+//! `search-index.js` (+ `sitemap.xml`, `llms.txt`, `llms-full.txt` and `404.html`). Internal files
+//! under `internal/` and `AGENTS.md` are excluded from the published site.
 //!
 //! Two things make this a real gate rather than a nice-to-have:
 //! * **link verification** — every relative link in the corpus is resolved against the set of pages
@@ -31,17 +31,53 @@ const site_search = @import("site_search.zig");
 /// `site.relativeHref`; the renderer imports `paths.zig` directly to avoid an import cycle.
 pub const relativeHref = paths.relativeHref;
 
+/// Stepped-pyramid Ziggurat SVG mark shared across the page topbar and landing hero.
+pub const brand_mark_svg = "<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><rect x=\"7\" y=\"4\" width=\"10\" height=\"3.5\" rx=\"1\" fill=\"currentColor\"/><rect x=\"4\" y=\"9.8\" width=\"16\" height=\"3.5\" rx=\"1\" fill=\"currentColor\"/><rect x=\"1.5\" y=\"15.6\" width=\"21\" height=\"4\" rx=\"1\" fill=\"currentColor\"/></svg>";
+
+/// Builds the global top navigation links shared by all site pages.
+pub fn renderTopnav(arena: Allocator, lang: i18n.Lang, prefix: []const u8, active_href: []const u8) Allocator.Error![]const u8 {
+    const s = i18n.strings(lang);
+    const Item = struct { href: []const u8, match: []const u8, label: []const u8 };
+    const items: []const Item = if (lang == .en) &.{
+        .{ .href = "docs/learn/en/start.html", .match = "docs/learn/en/start", .label = s.nav_start },
+        .{ .href = "docs/learn/en/guides/index.html", .match = "docs/learn/en/guides/", .label = s.nav_guides },
+        .{ .href = "docs/reference/cli.en.html", .match = "docs/reference/", .label = s.nav_reference },
+        .{ .href = "docs/api/index.html", .match = "docs/api/", .label = s.nav_api },
+        .{ .href = "examples/counter/README.en.html", .match = "examples/", .label = s.nav_examples },
+    } else &.{
+        .{ .href = "docs/learn/ja/start.html", .match = "docs/learn/ja/start", .label = s.nav_start },
+        .{ .href = "docs/learn/ja/guides/index.html", .match = "docs/learn/ja/guides/", .label = s.nav_guides },
+        .{ .href = "docs/reference/cli.html", .match = "docs/reference/", .label = s.nav_reference },
+        .{ .href = "docs/api/index.html", .match = "docs/api/", .label = s.nav_api },
+        .{ .href = "examples/counter/README.html", .match = "examples/", .label = s.nav_examples },
+    };
+    var out: std.Io.Writer.Allocating = .init(arena);
+    errdefer out.deinit();
+    out.writer.writeAll("<nav class=\"topnav\" aria-label=\"Main\">") catch return error.OutOfMemory;
+    for (items) |item| {
+        const is_active = active_href.len > 0 and std.mem.startsWith(u8, active_href, item.match);
+        out.writer.print("<a{s} href=\"{s}{s}\">{s}</a>", .{
+            if (is_active) " class=\"active\"" else "",
+            prefix,
+            item.href,
+            item.label,
+        }) catch return error.OutOfMemory;
+    }
+    out.writer.writeAll("</nav>") catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
 /// `std.Io.Writer.Allocating` reports allocation failure as `error.WriteFailed`; the internal
 /// helpers accept both and the public entry points narrow it to `OutOfMemory` (see `markdown.zig`).
 const Error = Allocator.Error || error{WriteFailed};
 
 /// One sidebar link.
 pub const NavEntry = struct {
-    /// Site-relative path of the generated page (`docs/tasks/M5-01-build-tools.html`).
+    /// Site-relative path of the generated page (`docs/reference/cli.html`).
     href: []const u8,
     /// Human title (the page's first `#` heading).
     title: []const u8,
-    /// Source path relative to the repository root (`docs/tasks/M5-01-build-tools.md`).
+    /// Source path relative to the repository root (`docs/reference/cli.md`).
     source: []const u8,
 };
 
@@ -155,9 +191,9 @@ const head_template =
     \\  <button class="icon-btn menu-toggle" type="button" aria-label="{menu}" aria-expanded="false" data-menu-toggle>
     \\    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16" /></svg>
     \\  </button>
-    \\  <a class="brand" href="{root}{home_href}"><span class="brand-mark">Z</span><span class="brand-name">ziggurats</span></a>
-    \\  <span class="topbar-sep" aria-hidden="true"></span>
-    \\  <span class="brand-tagline">Tauri in Zig</span>
+    \\  <a class="brand" href="{root}{home_href}"><span class="brand-mark">{brand_svg}</span><span class="brand-name">ziggurats</span></a>
+    \\  <span class="version-pill">v0.2.0</span>
+    \\  {topnav}
     \\  <div class="topbar-actions">
     \\    <div class="search" role="search">
     \\      <svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="M16.5 16.5 21 21" /></svg>
@@ -170,7 +206,7 @@ const head_template =
     \\      <svg class="i-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.2" /><path d="M12 2v2.6M12 19.4V22M2 12h2.6M19.4 12H22M4.9 4.9l1.9 1.9M17.2 17.2l1.9 1.9M19.1 4.9l-1.9 1.9M6.8 17.2l-1.9 1.9" /></svg>
     \\      <svg class="i-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z" /></svg>
     \\    </button>
-    \\    <a class="icon-btn gh" href="https://github.com/umiturtle/Z-Ts" target="_blank" rel="noopener" aria-label="{github}">
+    \\    <a class="icon-btn gh" href="https://github.com/umiturtle/ZigguraTs" target="_blank" rel="noopener" aria-label="{github}">
     \\      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.34-3.37-1.34-.45-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.6.07-.6 1 .07 1.53 1.03 1.53 1.03.89 1.53 2.34 1.09 2.91.83.09-.65.35-1.09.63-1.34-2.22-.25-4.55-1.11-4.55-4.94 0-1.09.39-1.98 1.03-2.68-.1-.25-.45-1.27.1-2.65 0 0 .84-.27 2.75 1.02a9.5 9.5 0 0 1 5 0c1.91-1.29 2.75-1.02 2.75-1.02.55 1.38.2 2.4.1 2.65.64.7 1.03 1.59 1.03 2.68 0 3.84-2.34 4.68-4.57 4.93.36.31.68.92.68 1.85v2.75c0 .27.18.58.69.48A10 10 0 0 0 12 2Z" /></svg>
     \\    </a>
     \\  </div>
@@ -221,11 +257,25 @@ pub fn renderPage(arena: Allocator, layout: Layout, href: []const u8) Error![]u8
     // ---------------------------------------------------------------- sidebar
     var nav: std.Io.Writer.Allocating = .init(arena);
     defer nav.deinit();
-    for (layout.groups) |group| {
+    for (layout.groups, 0..) |group, group_idx| {
         if (group.entries.len == 0) continue;
-        try nav.writer.writeAll("<section class=\"nav-group\"><h2 class=\"nav-heading\">");
+        var is_open = group_idx < 2;
+        if (!is_open and std.mem.startsWith(u8, href, "docs/api/") and std.mem.startsWith(u8, group.entries[0].href, "docs/api/")) {
+            is_open = true;
+        }
+        if (!is_open) {
+            for (group.entries) |entry| {
+                if (std.mem.eql(u8, entry.href, href)) {
+                    is_open = true;
+                    break;
+                }
+            }
+        }
+        try nav.writer.writeAll("<details class=\"nav-group\"");
+        if (is_open) try nav.writer.writeAll(" open");
+        try nav.writer.writeAll("><summary class=\"nav-heading\"><span>");
         try writeEscaped(&nav.writer, group.heading);
-        try nav.writer.writeAll("</h2><ul>");
+        try nav.writer.writeAll("</span><svg class=\"nav-chev\" viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M9 6l6 6-6 6\" /></svg></summary><ul>");
         for (group.entries) |entry| {
             const active = std.mem.eql(u8, entry.href, href);
             try nav.writer.writeAll("<li><a");
@@ -236,7 +286,7 @@ pub fn renderPage(arena: Allocator, layout: Layout, href: []const u8) Error![]u8
             try writeEscaped(&nav.writer, entry.title);
             try nav.writer.writeAll("</span></a></li>");
         }
-        try nav.writer.writeAll("</ul></section>");
+        try nav.writer.writeAll("</ul></details>");
     }
 
     // ------------------------------------------------------------- page head
@@ -359,7 +409,7 @@ pub fn renderPage(arena: Allocator, layout: Layout, href: []const u8) Error![]u8
         try body.writer.writeAll("</nav>");
     }
     if (layout.source.len > 0) {
-        try body.writer.writeAll("<p class=\"edit-link\"><a href=\"https://github.com/umiturtle/Z-Ts/blob/main/");
+        try body.writer.writeAll("<p class=\"edit-link\"><a href=\"https://github.com/umiturtle/ZigguraTs/blob/main/");
         try writeEscaped(&body.writer, layout.source);
         try body.writer.writeAll("\" target=\"_blank\" rel=\"noopener\">");
         try writeEscaped(&body.writer, s.edit);
@@ -412,6 +462,8 @@ pub fn renderPage(arena: Allocator, layout: Layout, href: []const u8) Error![]u8
         .title = try esc.e(arena, title),
         .root = root,
         .home_href = if (layout.lang == .en) "en/index.html" else "index.html",
+        .brand_svg = brand_mark_svg,
+        .topnav = try renderTopnav(arena, layout.lang, root, href),
         .description = if (layout.lang == .en)
             "ziggurats — Tauri v2 reimplemented in Zig 0.17: six orthogonal packages for desktop, WebAssembly and static sites."
         else
@@ -425,8 +477,8 @@ pub fn renderPage(arena: Allocator, layout: Layout, href: []const u8) Error![]u8
         .nav_label = try esc.e(arena, s.nav_label),
         .toc = try esc.e(arena, s.toc),
         .footer_note = try esc.e(arena, s.footer_note),
-        .github_url = "https://github.com/umiturtle/Z-Ts",
-        .index_href = "docs/INDEX.html",
+        .github_url = "https://github.com/umiturtle/ZigguraTs",
+        .index_href = if (layout.lang == .en) "docs/INDEX.en.html" else "docs/INDEX.html",
         .lang_links = langs.written(),
         .nav = nav.written(),
         .page_head = head.written(),
@@ -551,7 +603,7 @@ test "rootPrefix counts directories for asset URLs" {
 
     try testing.expectEqualStrings("", try rootPrefix(arena, "index.html"));
     try testing.expectEqualStrings("../", try rootPrefix(arena, "docs/index.html"));
-    try testing.expectEqualStrings("../../", try rootPrefix(arena, "docs/tasks/x.html"));
+    try testing.expectEqualStrings("../../", try rootPrefix(arena, "docs/reference/x.html"));
 }
 
 test "renderPage produces a full document with nav, toc and assets" {
@@ -561,14 +613,14 @@ test "renderPage produces a full document with nav, toc and assets" {
 
     const entries = try arena.alloc(NavEntry, 2);
     entries[0] = .{ .href = "docs/index.html", .title = "索引", .source = "docs/INDEX.md" };
-    entries[1] = .{ .href = "docs/tasks/a.html", .title = "タスク A", .source = "docs/tasks/a.md" };
+    entries[1] = .{ .href = "docs/reference/a.html", .title = "CLI", .source = "docs/reference/a.md" };
     const groups = try arena.alloc(Group, 1);
     groups[0] = .{ .heading = "ドキュメント", .entries = entries };
     const toc = try arena.alloc(markdown.Heading, 1);
     toc[0] = .{ .level = 2, .id = "目的", .text = "目的" };
 
     const html = try renderPage(arena, .{
-        .active_href = "docs/tasks/a.html",
+        .active_href = "docs/reference/a.html",
         .groups = groups,
         .body = "<p>body</p>\n",
         .toc = toc,
@@ -576,13 +628,14 @@ test "renderPage produces a full document with nav, toc and assets" {
         .kind = "guide",
         .crumbs = &.{.{ .label = "ziggurats", .href = "index.html" }},
         .lang = .ja,
-    }, "docs/tasks/a.html");
+    }, "docs/reference/a.html");
 
     try testing.expect(std.mem.startsWith(u8, html, "<!doctype html>"));
     try testing.expect(std.mem.indexOf(u8, html, "<html lang=\"ja\"") != null);
-    try testing.expect(std.mem.indexOf(u8, html, "<title>タスク A — ziggurats</title>") != null);
+    try testing.expect(std.mem.indexOf(u8, html, "<title>CLI — ziggurats</title>") != null);
     try testing.expect(std.mem.indexOf(u8, html, "href=\"../../assets/site.css\"") != null);
-    try testing.expect(std.mem.indexOf(u8, html, "class=\"active\" aria-current=\"page\" href=\"a.html\"><span>タスク A") != null);
+    try testing.expect(std.mem.indexOf(u8, html, "<details class=\"nav-group\" open>") != null);
+    try testing.expect(std.mem.indexOf(u8, html, "class=\"active\" aria-current=\"page\" href=\"a.html\"><span>CLI") != null);
     try testing.expect(std.mem.indexOf(u8, html, "href=\"../index.html\"") != null);
     try testing.expect(std.mem.indexOf(u8, html, "<a href=\"#目的\">目的</a>") != null);
     try testing.expect(std.mem.indexOf(u8, html, "<p>body</p>") != null);

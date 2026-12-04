@@ -3,7 +3,7 @@
 1 つの実行ファイルが **17 パターンのウィンドウを順に作り、それぞれを PNG に落として
 `manifest.json` を書く** 検証用ギャラリーです（8 つの手書きパターン + 9 フレームワーク）。CI（Linux / macOS / Windows）がこれを実行し、
 `scripts/verify-screenshots.mjs` が画素を機械検証したうえで artifact に保存します。
-設計判断は [`../../docs/decisions/0009-screenshot-capture-and-ci-gallery.md`](../../docs/decisions/0009-screenshot-capture-and-ci-gallery.md)。
+設計判断は [`../../internal/decisions/0009-screenshot-capture-and-ci-gallery.md`](../../internal/decisions/0009-screenshot-capture-and-ci-gallery.md)。
 
 ## 使い方
 

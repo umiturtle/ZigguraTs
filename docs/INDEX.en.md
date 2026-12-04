@@ -158,24 +158,11 @@ All four are built on three OSes in CI, with their screenshots compared pixel by
 | [Documentation sync ledger](contributing/doc-sync.en.md) | When each page was last rewritten and which version was verified |
 | [Writing the docs](contributing/writing-docs.en.md) | Four layers, page skeleton, `zig check`, notes, glossary, generated output |
 
-### Internals
+### Internals (maintainers & AI agents)
 
-The sidebar folds these into a single **[design notes · ADRs · tasks](architecture/00-overview.md)**
-entry; they are not a chapter to read in order. They are the project's memory and remain
-Japanese-only — an English reader who needs one can use the browser's translation. Open them only
-when you are looking for why the implementation looks the way it does.
-
-| Location | Contents |
-|---|---|
-| [`architecture/`](architecture/00-overview.md) | Why this shape (dependency DAG, boundary contracts, subsystem designs) |
-| [`decisions/`](decisions/0001-zig-017-and-sharded-agent-workflow.md) | Architecture decision records (add only, never edit) |
-| [`roadmap/milestones.md`](roadmap/milestones.md) | Milestones and the parallel-wave dependency map |
-| [`tasks/`](tasks/TEMPLATE.md) | One task = one file, with memory checkpoints |
-| [`environment/`](environment/arena-and-caching.md) | Arena caching and GitHub Actions operations |
-| [`reference/tauri-internals.en.md`](reference/tauri-internals.en.md) | IPC protocol, macros and built-in plugins dissected (for porters) |
-| [`decisions/0018-documentation-site.md`](decisions/0018-documentation-site.md) | The design of this site itself |
-| [`architecture/incremental-dev-build.md`](architecture/incremental-dev-build.md) | Incremental builds in `zts dev` (type-check, dirty flags, import graph, measurements) |
-| [`architecture/tauri-feature-gap.en.md`](architecture/tauri-feature-gap.en.md) | Tauri v2 feature gap — a prioritised list of what is worth implementing without breaking the principles |
+Design rationale, ADRs, roadmaps, and task shards live outside the human documentation site and
+search index under [`internal/`](../internal/README.md) and [`AGENTS.md`](../AGENTS.md). App
+authors never need them.
 
 ## Look a name up
 

@@ -22,9 +22,9 @@ ziggurats は、Tauri v2 の **IPC プロトコル・プラグイン・設定フ
 
 | 目標 | 手段 |
 |---|---|
-| **単一バイナリ** | フロントエンドの `dist/` をビルド時に gzip + CSP ハッシュ付きで埋め込む（[埋め込みの仕組み](docs/architecture/build-tools.md)） |
+| **単一バイナリ** | フロントエンドの `dist/` をビルド時に gzip + CSP ハッシュ付きで埋め込む（[埋め込みの仕組み](internal/architecture/build-tools.md)） |
 | **3 つの成果物** | ネイティブ WebView / ブラウザ Live Preview（SSE）/ サーバ不要の静的 SSG |
-| **OS 間で同じ表示** | 同梱フォント・レイアウト指紋・画素許容差で 3 OS のスクショを CI が相互比較（[画素一致の設計](docs/architecture/screenshot-parity.md)） |
+| **OS 間で同じ表示** | 同梱フォント・レイアウト指紋・画素許容差で 3 OS のスクショを CI が相互比較（[画素一致の設計](internal/architecture/screenshot-parity.md)） |
 | **9 フレームワーク対応** | Angular / Solid / Svelte / SolidStart / Next.js / Nuxt / Astro / SvelteKit / React |
 | **上流との互換** | `@tauri-apps/api` v2 を**無改変**で動かし、`tauri.conf.json` / `capabilities/*.json` を読む |
 
@@ -85,7 +85,7 @@ zts_ssg         ← 外向き SSG（dist/ 書き出し）と埋め込み（dist/
 
 **境界の約束**: 各パッケージは `mod.zig` 以下で自己完結し、コアは C ライブラリをリンクしない
 （OS 境界は `extern fn … callconv(.c)` の明示バインディングのみ）。詳しくは
-[`docs/architecture/00-overview.md`](docs/architecture/00-overview.md)。
+[`internal/architecture/00-overview.md`](internal/architecture/00-overview.md)。
 
 ## リポジトリの歩き方
 
@@ -127,17 +127,17 @@ zts_ssg         ← 外向き SSG（dist/ 書き出し）と埋め込み（dist/
 | 本体のトラブルシューティング | [`docs/contributing/troubleshooting.md`](docs/contributing/troubleshooting.md) |
 | ドキュメントサイトを生成する | `zig build docs`（→ `zig-out/docs/`） |
 
-**中を読む人向け**（実装の意図・経緯）
+**中を読む人・エージェント向け**（[`internal/`](internal/README.md) — 公開サイトには載りません）
 
 | 目的 | 行き先 |
 |---|---|
-| 全体像・依存 DAG | [`docs/architecture/00-overview.md`](docs/architecture/00-overview.md) |
-| マイルストーン（M0〜M5） | [`docs/roadmap/milestones.md`](docs/roadmap/milestones.md) |
-| 各タスクの進捗・設計メモ | [`docs/tasks/`](docs/tasks/) （1 タスク = 1 ファイル） |
-| 設計判断の記録（ADR） | [`docs/decisions/`](docs/decisions/) |
-| Tauri v2 の使い方 / 内部解剖 | [`docs/reference/tauri-usage.md`](docs/reference/tauri-usage.md) / [`docs/reference/tauri-internals.md`](docs/reference/tauri-internals.md) |
+| 全体像・依存 DAG | [`internal/architecture/00-overview.md`](internal/architecture/00-overview.md) |
+| マイルストーン | [`internal/roadmap/milestones.md`](internal/roadmap/milestones.md) |
+| 各タスクの進捗・設計メモ | [`internal/tasks/`](internal/tasks/) （1 タスク = 1 ファイル） |
+| 設計判断の記録（ADR） | [`internal/decisions/`](internal/decisions/) |
+| Tauri v2 の使い方 / 内部解剖 | [`docs/reference/tauri-usage.md`](docs/reference/tauri-usage.md) / [`internal/architecture/tauri-internals.md`](internal/architecture/tauri-internals.md) |
 | AI エージェント向け運用ルール | [`AGENTS.md`](AGENTS.md) |
-| ドキュメント索引（サイトと同じ並び） | [`docs/INDEX.md`](docs/INDEX.md) / [`docs/INDEX.en.md`](docs/INDEX.en.md) |
+| 公開ドキュメント索引（サイトと同じ並び） | [`docs/INDEX.md`](docs/INDEX.md) / [`docs/INDEX.en.md`](docs/INDEX.en.md) |
 | ファイル配置・並列開発の分割単位 | [`docs/contributing/repository-map.md`](docs/contributing/repository-map.md) |
 | 最終書き換え日・確認バージョンの台帳 | [`docs/contributing/doc-sync.md`](docs/contributing/doc-sync.md) |
 
@@ -156,8 +156,8 @@ zts_ssg         ← 外向き SSG（dist/ 書き出し）と埋め込み（dist/
   リークゼロ。公開関数ごとに正常系・異常系・境界値・セキュリティ境界を最低 5〜10 ケース。
 * **上流コード精読ファースト** — 推測で仕様を作らず `vendor/{tauri,wry,tao,muda}` を読む。
 * **`build.zig` の変更は最小限** に留め、共通ロジックは
-  [`src/build_tools/`](docs/architecture/build-tools.md) と
-  [`src/docsite/`](docs/architecture/documentation-site.md) に置く。
+  [`src/build_tools/`](internal/architecture/build-tools.md) と
+  [`src/docsite/`](internal/architecture/documentation-site.md) に置く。
 * CI（GitHub Actions）が Linux / macOS / Windows の 3 環境 + 画素比較ジョブで検証する。
 * ドキュメントは **1 タスク / 1 モジュール / 1 決定 = 1 ファイル**。ルートに
   `PROGRESS.md` のような集約ファイルを作らない（並列エージェントの衝突源になる）。

@@ -72,7 +72,7 @@ const allowed = policy.allows("plugin:fs|read_text_file", .{ .window_label = "ma
 ```
 
 **fail-closed** です。capability に書かれていないコマンドは拒否されます（上流と同じ）。
-仕様の詳細は内部資料 [`../architecture/tauri-config-import-acl.md`](../../../architecture/tauri-config-import-acl.md)。
+仕様の詳細は内部資料 [`../architecture/tauri-config-import-acl.md`](../../../../internal/architecture/tauri-config-import-acl.md)。
 
 ## 3. コマンドを写す
 
@@ -113,7 +113,7 @@ zig build tsgen             # web/bindings.gen.ts を再生成
 ## 5. フロントエンドの配信方法を選ぶ
 
 Tauri は `devUrl` / `frontendDist` で切り替えますが、ziggurats では**ビルド時に埋め込む**のが基本です
-（[埋め込みの仕組み](../../../architecture/build-tools.md)）。`dist/` をそのまま `@embedFile` するので、実行時にアセットディレクトリを
+（[埋め込みの仕組み](../../../../internal/architecture/build-tools.md)）。`dist/` をそのまま `@embedFile` するので、実行時にアセットディレクトリを
 配る必要がありません。
 
 | 移行前 | 移行後 |

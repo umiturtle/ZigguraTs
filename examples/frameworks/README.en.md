@@ -64,7 +64,7 @@ If the repository is renamed, replace the base URL in this one table.
 
 For the screenshot regression itself see
 [`examples/gallery/README.en.md`](../gallery/README.en.md) and
-[`docs/architecture/screenshot-parity.md`](../../docs/architecture/screenshot-parity.md).
+[`internal/architecture/screenshot-parity.md`](../../internal/architecture/screenshot-parity.md).
 
 ## What this demo proves
 
@@ -113,5 +113,5 @@ fails unless all nine manifest entries report `zig_online: true` and `zig_invoke
 - `Date.now()`, random ids and animation timing must not appear in the rendered page — determinism
   is a requirement of the screenshot gate.
 
-See [the screenshot parity design](../../docs/architecture/screenshot-parity.md) (Japanese,
+See [the screenshot parity design](../../internal/architecture/screenshot-parity.md) (Japanese,
 internal) and [the gallery](../gallery/README.en.md) for the regression images.

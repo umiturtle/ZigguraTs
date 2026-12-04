@@ -40,9 +40,10 @@ git log -n 5 --oneline 2>/dev/null || true
 echo ""
 
 echo "--- [2] Active Task File(s) Modified on This Branch ---"
-BASE_REF="origin/main"
+BASE_REF="origin/develop"
+git rev-parse --verify "$BASE_REF" >/dev/null 2>&1 || BASE_REF="origin/main"
 git rev-parse --verify "$BASE_REF" >/dev/null 2>&1 || BASE_REF="main"
-TOUCHED_TASKS="$( (git diff --name-only "${BASE_REF}...HEAD" -- 'docs/tasks/*.md' 2>/dev/null; git status -s -- 'docs/tasks/*.md' 2>/dev/null | awk '{print $2}') | sort -u | grep -v 'TEMPLATE.md' || true )"
+TOUCHED_TASKS="$( (git diff --name-only "${BASE_REF}...HEAD" -- 'internal/tasks/*.md' 2>/dev/null; git status -s -- 'internal/tasks/*.md' 2>/dev/null | awk '{print $2}') | sort -u | grep -v 'TEMPLATE.md' || true )"
 if [[ -n "$TOUCHED_TASKS" ]]; then
   for tf in $TOUCHED_TASKS; do
     if [[ -f "$tf" ]]; then
@@ -55,11 +56,11 @@ else
 fi
 echo ""
 
-echo "--- [3] All Task Shards in Local Workspace (docs/tasks/) ---"
+echo "--- [3] All Task Shards in Local Workspace (internal/tasks/) ---"
 python3 - << 'EOF'
 import glob, os, re
 
-files = sorted(glob.glob("docs/tasks/*.md"))
+files = sorted(glob.glob("internal/tasks/*.md"))
 rows = []
 for f in files:
     base = os.path.basename(f)
@@ -81,8 +82,8 @@ else:
     for tid, st, br, sc in rows:
         print(f"  [{st:<12}] {tid:<28} branch={br}  scope={sc}")
 # `done` shards are archived so they never clutter the live table; one line keeps them discoverable.
-archived = len(glob.glob("docs/tasks/archive/*.md"))
-print(f"  (+ {archived} done shard(s) archived in docs/tasks/archive/)")
+archived = len(glob.glob("internal/tasks/archive/*.md"))
+print(f"  (+ {archived} done shard(s) archived in internal/tasks/archive/)")
 EOF
 echo ""
 
@@ -91,7 +92,7 @@ git fetch --prune --quiet origin 2>/dev/null || echo "  (offline: showing cached
 for ref in $(git for-each-ref --format='%(refname:short)' refs/remotes/origin/ | grep -vE '^origin$|origin/(HEAD|main|develop|ci-cache)' || true); do
   bname="${ref#origin/}"
   last_msg="$(git log -1 --format='%h %cr: %s' "$ref" 2>/dev/null || true)"
-  b_tasks="$(git diff --name-only "${BASE_REF}...${ref}" -- 'docs/tasks/*.md' 'src/' 2>/dev/null | tr '\n' ' ' || true)"
+  b_tasks="$(git diff --name-only "${BASE_REF}...${ref}" -- 'internal/tasks/*.md' 'src/' 2>/dev/null | tr '\n' ' ' || true)"
   marker=" "
   [[ "$bname" == "$CUR_BRANCH" ]] && marker="*"
   echo " ${marker} branch: ${bname} (${last_msg})"

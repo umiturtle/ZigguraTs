@@ -2,7 +2,7 @@
   "schema": 1,
   "verified": {
     "date": "2026-12-04",
-    "commit": "33f9b96",
+    "commit": "4062804",
     "zts_version": "0.2.0",
     "zig_version": "0.17.1",
     "checks": [
@@ -30,43 +30,43 @@
       "scripts/check-docs.py",
       "scripts/gen-framework-tutorials.py"
     ],
-    "implementation_sha256": "a1cd30b79bbe8360f5b8afb7f5bac47d2c2ddf81160ceedbaff1e88ada3b3dad"
+    "implementation_sha256": "a19590b08d89c8bda590c400ab590cc90e24c753cbf182cca0532b33a3893508"
   },
   "pages": [
     {
       "ja": "README.md",
       "en": "README.en.md",
       "last_rewritten": "2026-12-04",
-      "ja_sha256": "922fa843a3c916a74460db35e3ddeaf53e97827b3596bf3916fbbc7d90eacf2d",
-      "en_sha256": "7800fa1fe488618c84373d32a381f31902650afeb082c1be5fa872a6ddd05766"
+      "ja_sha256": "5bf2eae5b1ef5853041ed7cd3250a11a77fa5c9a8d9a10a6d50fcc5a5b5e0249",
+      "en_sha256": "12471362dfd28bca60f4209043f2398a847d64deb5d4d08e43fb833dc7578b03"
     },
     {
       "ja": "docs/INDEX.md",
       "en": "docs/INDEX.en.md",
       "last_rewritten": "2026-12-04",
-      "ja_sha256": "82088231b7f5590ca769172806d8e37bdf52154a15cc9e22590c8adae7cbb54c",
-      "en_sha256": "e3834416397fc7a0a6d4a27479691e6e18d33ee89287b652afd64288d6b0a027"
+      "ja_sha256": "ab9682a5c9831ced1bc750a614c79a9bf39d6f68ad0d471f8431ba99b690ae1e",
+      "en_sha256": "599d4eb95806c7de7352e29eab90d32b393054e5cd2208399d08444216300fe4"
     },
     {
       "ja": "docs/contributing/README.md",
       "en": "docs/contributing/README.en.md",
-      "last_rewritten": "2026-12-03",
-      "ja_sha256": "26281fffe22b73fa233fe818d2e69d0a518080eed7abb6e5022b4918718f1efd",
-      "en_sha256": "9f788efe6f349e4ca37d6b472c3ceba4f072e7f99c41daad80fe543452b1d9ee"
+      "last_rewritten": "2026-12-04",
+      "ja_sha256": "09b37a3d04c1dd9ea71a6efe341ec590a66181ae9e6175fa62db53a9cba56650",
+      "en_sha256": "8b358aa3c6b2a417344872b36485bf99670cd24ec70fe75dc1d74d021b83aeb3"
     },
     {
       "ja": "docs/contributing/doc-sync.md",
       "en": "docs/contributing/doc-sync.en.md",
       "last_rewritten": "2026-10-21",
-      "ja_sha256": "e7a6f2791ce0a2d4956447db26ec60bb5c407b4079d14f449a14d5482e289698",
-      "en_sha256": "7e05108dca52dba91695fb37522130c5390836bfc3d3589eae630c35b1045718"
+      "ja_sha256": "2afd99718d78667875db4d307f97343e50ced67c8b8fd52e332ea99b677b4b53",
+      "en_sha256": "e013e695b494c160b52c599dbc0964a726fb99e921af88c02d44f608aeb9e012"
     },
     {
       "ja": "docs/contributing/gitflow.md",
       "en": "docs/contributing/gitflow.en.md",
       "last_rewritten": "2026-12-04",
-      "ja_sha256": "e29c62a5c2fb33d26ba1e49667f137dc9d2b83cd20a9371d9a9eaf05a174dbd9",
-      "en_sha256": "4ab3f8bba169b35c80af8315b090feb94c5fcc617c42ee4d551a0e0b129eacfd"
+      "ja_sha256": "571f18cd48a98d9c562159163d6d2a0b59499ec4e4b7dbf8e9687409c88f02cb",
+      "en_sha256": "d8cef5bd2942b9062cbdce8fafca1e9b31fabd626928f1b7ab54f7cb28024f7f"
     },
     {
       "ja": "docs/contributing/jujutsu.md",
@@ -78,30 +78,30 @@
     {
       "ja": "docs/contributing/repository-map.md",
       "en": "docs/contributing/repository-map.en.md",
-      "last_rewritten": "2026-10-21",
-      "ja_sha256": "7b1fc90705c62538b28821fc8ce7eb31be7d2e53bac475428f73c86733295fea",
-      "en_sha256": "7ac8b57343e9d804d72b2dae17cb4e79dd0a3f46aea5ed0565212b1f6afbd7bd"
+      "last_rewritten": "2026-12-04",
+      "ja_sha256": "aeda88558b5b5490d509104fc24e11e809a25107f0d9622eeccdcdb58229633e",
+      "en_sha256": "61986abe6dc2a581b366d3d1dc410ccdc2dbc84c3d8b2a76bb377bfa0b59ec2f"
     },
     {
       "ja": "docs/contributing/troubleshooting.md",
       "en": "docs/contributing/troubleshooting.en.md",
-      "last_rewritten": "2026-12-03",
-      "ja_sha256": "564fbf836058139cc547df2bf6d221fa5149128b9a455f427d1d0dac55c10e12",
-      "en_sha256": "dfdbfe6e1e14017364ef564e6db79d151c09b91d9fe3010c95c8cf9f49b7e914"
+      "last_rewritten": "2026-12-04",
+      "ja_sha256": "0abed84d945c22602e2add7608691a28816058b04f7c2fe59ff00cf921bbc6be",
+      "en_sha256": "10997cede325a32daebedfae29c4c83d5484678ea579cb4b8dcadbc174b0618f"
     },
     {
       "ja": "docs/contributing/writing-docs.md",
       "en": "docs/contributing/writing-docs.en.md",
       "last_rewritten": "2026-12-04",
-      "ja_sha256": "d1fd3482e237989e737137e39586012964e92fb38231a57357722b363002ca29",
-      "en_sha256": "92f6c933b65b75396869452977891ce716fb5b5495eee5c3d39145f17edabdb8"
+      "ja_sha256": "76a6e4ddd110e0d60ffac135570ac8831f9636a7209dd994ea979644fc63c403",
+      "en_sha256": "31ca28d220d05237ee8bc0e3718ed760aae3fad8c7226c665043460bd674beee"
     },
     {
       "ja": "docs/glossary.md",
       "en": "docs/glossary.en.md",
-      "last_rewritten": "2026-10-21",
-      "ja_sha256": "a89fd06c504fe10344aa886cc34ac9c53e17f9367fb017345bb2e14ef14af54c",
-      "en_sha256": "c92e1f512ba21ed4af8e60655c42b46cae0909d1eb67479a45728d214dc31e46"
+      "last_rewritten": "2026-12-04",
+      "ja_sha256": "9d1cb84b7daf53dacb7ccd2b55dfa6403ce14a0c1226c825216e2cf660e4d633",
+      "en_sha256": "825771bed0362dc63e576d7aab445ac7ec9832389f205cb5c9e0452411279d5b"
     },
     {
       "ja": "docs/learn/ja/concepts/architecture.md",
@@ -141,9 +141,9 @@
     {
       "ja": "docs/learn/ja/guides/index.md",
       "en": "docs/learn/en/guides/index.md",
-      "last_rewritten": "2026-10-21",
-      "ja_sha256": "0539f72d63eb6e2875085a33b9d8e60566b20d431d00599915c368bfcbcce00c",
-      "en_sha256": "ff7cb2ed709cae049749e656f3132d36bc45ad9af8bae420558468dd2552c5a5"
+      "last_rewritten": "2026-12-04",
+      "ja_sha256": "02c6d3e6c51abe01438eb06fc46e0aa9c3006a00c38e19adfb9b6e4e4b360c1d",
+      "en_sha256": "2377abc5dcd4bcbd10836f39f78a680831f57415721ec8afe93111b323f1eabb"
     },
     {
       "ja": "docs/learn/ja/guides/install.md",
@@ -155,37 +155,37 @@
     {
       "ja": "docs/learn/ja/guides/migrate-from-tauri.md",
       "en": "docs/learn/en/guides/migrate-from-tauri.md",
-      "last_rewritten": "2026-10-21",
-      "ja_sha256": "758f5ec5e0e3e9f0a5800a2ba2d4a261141b5b2c750a897bf73f1df7e9475723",
-      "en_sha256": "83ef886e9ee378960823a37812f0315a60d3e41a59fe904c97f5744471e0f1e6"
+      "last_rewritten": "2026-12-04",
+      "ja_sha256": "c7eaf490a6e7ae5b41fb511b07ac9a139092b4a53ed2e8126c0aaa871986a8c6",
+      "en_sha256": "86598c8d7fd861871787744836e0c4a386ae8ae663c1889c05f0e242100cc8fb"
     },
     {
       "ja": "docs/learn/ja/guides/package.md",
       "en": "docs/learn/en/guides/package.md",
-      "last_rewritten": "2026-10-21",
-      "ja_sha256": "33a8b420865b48b0992295b5481d831ff755b2099b49f693590534833535b93d",
-      "en_sha256": "8cdb0b32e1d1a356ffb86f03b4925539b45f89aea4bcd04b46f67887489f97f7"
+      "last_rewritten": "2026-12-04",
+      "ja_sha256": "29fc358be842d7b70e9bd4e5b53dac2961800736d686e45625df32bc3a32f5ba",
+      "en_sha256": "df48012440417d05a403c2aa7f7527f838385375477c9b154ef2d8e0c71d61b0"
     },
     {
       "ja": "docs/learn/ja/guides/plugins.md",
       "en": "docs/learn/en/guides/plugins.md",
-      "last_rewritten": "2026-10-21",
-      "ja_sha256": "602b8e2060fe8671a3b9627e224afac5401ab657d9a4a81e20e34d12356ee1bf",
-      "en_sha256": "7b747d0df43049ba6d5f8365c89bb9da930af842416c561a374e22248f2e30f2"
+      "last_rewritten": "2026-12-04",
+      "ja_sha256": "b37b64bbfd7fd0057a93eeb7e44916d6fa8f0fd74be0cd59004592d95887bd93",
+      "en_sha256": "7910ff1b4a58520c4a89bed4d3999d365db0cd31d186f7caf7dcf64bd0341c87"
     },
     {
       "ja": "docs/learn/ja/guides/rpc.md",
       "en": "docs/learn/en/guides/rpc.md",
-      "last_rewritten": "2026-12-03",
-      "ja_sha256": "23b8608ba5b5a4b53c0a6d8deb7b4876e739ac466507ba627761ce3148fc4b35",
-      "en_sha256": "141c3122b961d68aa3233b0324706f5269bb6572c38914d937b794d6a5ea2e21"
+      "last_rewritten": "2026-12-04",
+      "ja_sha256": "4169dd72a4dfac19a0d695604d0798db6077796d14ca590de780140be74ca05b",
+      "en_sha256": "1a3ca318d5b7d0dfc4fc98bf650e0c7e2ec414587fccc3251e6ab3c24f215ed9"
     },
     {
       "ja": "docs/learn/ja/guides/static-site.md",
       "en": "docs/learn/en/guides/static-site.md",
-      "last_rewritten": "2026-10-21",
-      "ja_sha256": "67b69197a2bf04feb84bfa4692f5b11f3e35f97c4406ef6f5b3db6af2ab653ae",
-      "en_sha256": "72b4b5b9d86227033143c84109f7f85421b5bbe29092b8c56ee04290bacc10d0"
+      "last_rewritten": "2026-12-04",
+      "ja_sha256": "c718cafb703df49be61ed945ddafd34ed8ffacbfd09112a724424f967d7ba942",
+      "en_sha256": "45aca003b5522b0b13e3a41c16cb76418b0177281881ec86a329d199a465c0b9"
     },
     {
       "ja": "docs/learn/ja/guides/troubleshooting.md",
@@ -345,29 +345,22 @@
       "ja": "docs/reference/cli.md",
       "en": "docs/reference/cli.en.md",
       "last_rewritten": "2026-12-04",
-      "ja_sha256": "f49a5dd387a05629af65e5da1f198e162056e8a90d40da7f408c5e00103ed0f3",
-      "en_sha256": "a680375f4ade5384bd6a63589e334631655b28937b78734c6d163565512b7b01"
-    },
-    {
-      "ja": "docs/reference/tauri-internals.md",
-      "en": "docs/reference/tauri-internals.en.md",
-      "last_rewritten": "2026-10-21",
-      "ja_sha256": "f7bda1943a2bfc45b7368881b593686e37f0ad95ff33707060a3609d4edbe79a",
-      "en_sha256": "dfd072efd0886e208756f656e3bb4fbb568de086886c8174676ce10ddb959ca9"
+      "ja_sha256": "61fcad8ddf78348b07af302b50694b3763023cb2824fd550d5d9de826b4a0690",
+      "en_sha256": "1476f3ebc117b9824b2beeff6175a431f60541c6128306afa6e2f6d5c0c4dc40"
     },
     {
       "ja": "docs/reference/tauri-usage.md",
       "en": "docs/reference/tauri-usage.en.md",
-      "last_rewritten": "2026-10-21",
+      "last_rewritten": "2026-12-04",
       "ja_sha256": "a05d918b4665e4bd2ab8e5c1b006bd137b96a708cf8cc85284f12d6ed71cab10",
-      "en_sha256": "d79f99cf987949ae760da63da14331e563a34f33809153375889f14477301cd4"
+      "en_sha256": "fb59d7b61a32e6e246e46e9ae1ed83704ef7104da696c18479d8391986cf6d7a"
     },
     {
       "ja": "examples/c_embed/README.md",
       "en": "examples/c_embed/README.en.md",
-      "last_rewritten": "2026-10-21",
+      "last_rewritten": "2026-12-04",
       "ja_sha256": "a3b568f2bc7221ca9888829028f1c74e509de6c93e1afd2367f3bc3b1673785c",
-      "en_sha256": "e84ebfc1cc95a10ccb25f779e21a3ac34ecfa90d01cbb39096e263da1e18f563"
+      "en_sha256": "eca5ed71fec8cc0746664b226a7e702ab9e27a9fbfb75c76af07599488f8e36b"
     },
     {
       "ja": "examples/counter/README.md",
@@ -379,16 +372,16 @@
     {
       "ja": "examples/frameworks/README.md",
       "en": "examples/frameworks/README.en.md",
-      "last_rewritten": "2026-10-21",
-      "ja_sha256": "1795b09fbbbd1a680cc06c4921e103fbc0fb2cf1ec054bfeb468737d5130d7b0",
-      "en_sha256": "0498c04298bca65a1fa99b14fc6398b7b33cbcd5eedbf2bef7dda293e7410e4e"
+      "last_rewritten": "2026-12-04",
+      "ja_sha256": "527244e80a73caa9b60d6c2c329080c6f25be4b9a86cb7dba51a0093c5d49daa",
+      "en_sha256": "dc64ee6c6752ddc7df52a79ec9db827e7571cb01e150af29df61a62bb5669f3c"
     },
     {
       "ja": "examples/gallery/README.md",
       "en": "examples/gallery/README.en.md",
-      "last_rewritten": "2026-10-21",
-      "ja_sha256": "120a0d53a7bac13091fabd2e8275eff2e10114960fea75ba4da63f40e0ef4b95",
-      "en_sha256": "f9e0d141f929f0c2ed036108833d99a49d71b98b364871b23fbe69fe1b25ffc2"
+      "last_rewritten": "2026-12-04",
+      "ja_sha256": "e686cabb0e78b6bc8f7839fe50691cc72aeee15f7b73a1395902033ec2911752",
+      "en_sha256": "559bb37099f7366b24efb3a42603b01d9e60c6c4ebd8515972a2dfa56142d80e"
     }
   ]
 }

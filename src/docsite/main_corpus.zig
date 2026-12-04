@@ -30,7 +30,6 @@ pub const GroupKey = enum {
     samples,
     /// Operating the repository itself.
     dev,
-    internals,
     /// Published but not listed (the repository README, the docs map).
     hidden,
 
@@ -76,21 +75,13 @@ pub const GroupKey = enum {
                 .ja => "リポジトリ開発",
                 .en => "Repository",
             },
-            .internals => switch (lang) {
-                .ja => "内部資料",
-                .en => "Internals",
-            },
             .hidden => "",
         };
     }
 
     /// The reading order — **the same list in both languages and on every page**.
-    ///
-    /// The English sidebar used to stop after the guides, so switching language silently shortened
-    /// the left menu; it now shows every group. Pages with no translation keep their Japanese H1
-    /// (and a `ja` badge), but `englishNavTitle()` gives them an English navigation label.
     pub fn order() []const GroupKey {
-        return &.{ .learn, .start, .concepts, .tutorials, .patterns, .guides, .reference, .api, .samples, .dev, .internals };
+        return &.{ .learn, .start, .concepts, .tutorials, .patterns, .guides, .reference, .api, .samples, .dev };
     }
 };
 
@@ -109,23 +100,16 @@ pub const Rendered = struct {
     key: GroupKey,
     lang: i18n.Lang,
     /// Site-relative `.html` path of the same page in the other language, when the corpus has
-    /// one. `null` for the Japanese-only deep dives and the reference pages.
+    /// one. `null` for pages with no counterpart.
     alt_href: ?[]const u8,
     document: markdown.Document,
     toc: []const markdown.Heading,
     xrefs: []const markdown.Xref,
 };
 
-/// Design notes, ADRs, task sheets, the roadmap and the CI/environment notes. They are the
-/// project's memory, not the reader's manual: they stay published (other pages link to them) but
-/// they are collapsed into a single sidebar entry, served behind an "内部資料" banner, and kept out
-/// of the search index. The landing point is [`internals_href`].
-const internals_group = "内部資料";
-pub const internals_href = "docs/internals/index.html";
 /// Generated error index. Lives under `docs/reference/` because it is a reference page, not a
 /// chapter; the file is produced from `src/**` and has no Markdown source of its own.
 pub const errors_href = "docs/reference/errors.html";
-const glossary_href = "docs/glossary.html";
 
 pub fn groupFor(path: []const u8) GroupKey {
     // `docs/glossary.en.md` is the English mirror of `docs/glossary.md`; both belong to the same
@@ -143,21 +127,12 @@ pub fn groupFor(path: []const u8) GroupKey {
         if (std.mem.eql(u8, rest, "ja/start") or std.mem.eql(u8, rest, "en/start")) return .start;
         return .learn;
     }
-    // `tauri-internals.md` is an implementation autopsy — it belongs with the design notes even
-    // though it lives in `docs/reference/`.
-    if (std.mem.eql(u8, stem, "docs/reference/tauri-internals")) return .internals;
-    if (std.mem.eql(u8, stem, "AGENTS")) return .internals;
-    if (std.mem.startsWith(u8, stem, "docs/tasks/")) return .internals;
-    if (std.mem.startsWith(u8, stem, "docs/decisions/")) return .internals;
-    if (std.mem.startsWith(u8, stem, "docs/architecture/")) return .internals;
-    if (std.mem.startsWith(u8, stem, "docs/roadmap/")) return .internals;
-    if (std.mem.startsWith(u8, stem, "docs/environment/")) return .internals;
     if (std.mem.startsWith(u8, stem, "docs/reference/")) return .reference;
     if (std.mem.eql(u8, stem, "docs/glossary")) return .reference;
     if (std.mem.startsWith(u8, stem, "docs/contributing/")) return .dev;
     if (std.mem.startsWith(u8, stem, "examples/")) return .samples;
-    // `README.md` (the repository readme) and `docs/INDEX.md` (the map of the repository) are
-    // published and linked, but they are not part of the reader's path.
+    // `README.md` (the repository readme) and `docs/INDEX.md` (the site index) are
+    // published and linked, but they are not part of the reader's navigation groups.
     return .hidden;
 }
 
@@ -185,7 +160,7 @@ pub fn pageKind(path: []const u8) []const u8 {
     if (std.mem.eql(u8, stem, "docs/glossary")) return "reference";
     if (std.mem.startsWith(u8, stem, "docs/reference/")) return "reference";
     if (std.mem.startsWith(u8, stem, "examples/")) return "recipe";
-    if (std.mem.startsWith(u8, stem, "docs/")) return "internals";
+    if (std.mem.startsWith(u8, stem, "docs/contributing/")) return "deep";
     return "home";
 }
 
@@ -193,10 +168,6 @@ pub fn collectSources(arena: Allocator, io: Io) ![]const Source {
     var list: std.ArrayListUnmanaged(Source) = .empty;
     try list.append(arena, .{ .path = "README.md", .key = .hidden, .lang = .ja });
     try list.append(arena, .{ .path = "README.en.md", .key = .hidden, .lang = .en });
-    // `AGENTS.md` is agent-facing: it belongs to the 内部資料 bucket like the design notes, not to
-    // the reader's はじめに. Ask `groupFor` instead of hardcoding, so the sidebar and the search
-    // index cannot disagree about it.
-    try list.append(arena, .{ .path = "AGENTS.md", .key = groupFor("AGENTS.md"), .lang = .ja });
 
     const cwd = Io.Dir.cwd();
     const docs_dir = cwd.openDir(io, "docs", .{ .iterate = true }) catch |err| {
@@ -270,29 +241,18 @@ test "groupFor keeps the reader-facing sidebar reader-facing" {
     try std.testing.expectEqual(GroupKey.tutorials, groupFor("docs/learn/en/tutorials/counter.md"));
     try std.testing.expectEqual(GroupKey.patterns, groupFor("docs/learn/en/patterns/commands.md"));
     try std.testing.expectEqual(GroupKey.guides, groupFor("docs/learn/en/guides/install.md"));
-    // Lookups and samples.
+    // Lookups, samples and contributor docs.
     try std.testing.expectEqual(GroupKey.reference, groupFor("docs/reference/cli.md"));
     try std.testing.expectEqual(GroupKey.samples, groupFor("examples/counter/README.md"));
     try std.testing.expectEqual(GroupKey.dev, groupFor("docs/contributing/README.md"));
     // Published but not in the reading path.
     try std.testing.expectEqual(GroupKey.hidden, groupFor("README.md"));
-    // Everything about *why* the code looks the way it does is collapsed into one entry.
-    for ([_][]const u8{
-        "AGENTS.md",
-        "docs/architecture/documentation-site.md",
-        "docs/decisions/0019-api-reference.md",
-        "docs/roadmap/milestones.md",
-        "docs/tasks/M5-07-api-reference.md",
-        "docs/environment/arena-and-caching.md",
-        "docs/reference/tauri-internals.md",
-    }) |path| {
-        try std.testing.expectEqual(GroupKey.internals, groupFor(path));
-    }
+    try std.testing.expectEqual(GroupKey.hidden, groupFor("docs/INDEX.md"));
 
     // One order for every page and both languages: switching the language must not reshuffle or
     // shorten the menu.
     try std.testing.expectEqualSlices(GroupKey, &.{
-        .learn, .start, .concepts, .tutorials, .patterns, .guides, .reference, .api, .samples, .dev, .internals,
+        .learn, .start, .concepts, .tutorials, .patterns, .guides, .reference, .api, .samples, .dev,
     }, GroupKey.order());
 }
 
@@ -317,10 +277,9 @@ test "the language switcher resolves a mirror page that really exists" {
         "docs/glossary.html",
         (try altHref(arena, io, "docs/glossary.en.md", .en)).?,
     );
-    // A Japanese-only internal page has no mirror, so the switcher stays hidden instead of
-    // pointing at a 404.
+    // A page with no counterpart returns null so the switcher stays hidden instead of 404ing.
     try std.testing.expectEqual(
         @as(?[]const u8, null),
-        try altHref(arena, io, "docs/decisions/0001-zig-017-and-sharded-agent-workflow.md", .ja),
+        try altHref(arena, io, "docs/nonexistent-ja-only.md", .ja),
     );
 }

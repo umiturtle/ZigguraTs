@@ -17,7 +17,7 @@
 | ① 学ぶ | 手順と最小例 | アプリ作者 | [`../learn/`](../learn/ja/index.md)（日英 2 言語・同名ファイル） |
 | ② 引く | **Zig のソース**（`///`） | アプリ作者 | `../api/**`（`zig build docs` の生成物・非コミット）、[`../reference/`](../reference/cli.md)、[`../glossary.md`](../glossary.md) |
 | ③ 確かめる | 振る舞いの約束 | アプリ作者 | [`../reference/cli.md`](../reference/cli.md)、[`../reference/tauri-usage.md`](../reference/tauri-usage.md) |
-| ④ 中を読む | ADR・設計メモ・タスク | 開発者 | [`../architecture/`](../architecture/00-overview.md)、[`../decisions/`](../decisions/0001-zig-017-and-sharded-agent-workflow.md)、[`../roadmap/milestones.md`](../roadmap/milestones.md)、[`../tasks/`](../tasks/TEMPLATE.md)、[`../environment/`](../environment/arena-and-caching.md) |
+| ④ 中を読む | ADR・設計メモ・タスク | 開発者 | [`../architecture/`](../../internal/architecture/00-overview.md)、[`../decisions/`](../../internal/decisions/0001-zig-017-and-sharded-agent-workflow.md)、[`../roadmap/milestones.md`](../../internal/roadmap/milestones.md)、[`../tasks/`](../../internal/tasks/TEMPLATE.md)、[`../environment/`](../../internal/environment/arena-and-caching.md) |
 
 **①〜③ だけでライブラリは使えます。** ④ は実装の意図と経緯の記録です。公開サイトでは ④ を
 「内部資料」1 エントリに畳み、検索索引からも外しています。層を混ぜると、読者は引けない
@@ -42,24 +42,24 @@
 | `../learn/*/guides/` | 目的別（install / rpc / plugins / static-site / package / migrate / troubleshooting） | ガイド単位で独立 |
 | [`../reference/cli.md`](../reference/cli.md) | `zts` の全フラグ | フラグ追加時に必ず（規約 4 が実装と突き合わせる） |
 | [`../glossary.md`](../glossary.md) | 用語の定義（`## Term` が 1 項目） | 用語を足したときだけ |
-| [`../architecture/00-overview.md`](../architecture/00-overview.md) | 6 パッケージの依存 DAG・境界契約 | 中頻度（全体方針の変更時） |
-| [`../architecture/web-zig-boundary.md`](../architecture/web-zig-boundary.md) | HTML / CSS / TS ⇔ Zig の言語仕様ギャップの解決規約 | 境界仕様（全パッケージ必読） |
-| [`../architecture/ssg-and-wasm.md`](../architecture/ssg-and-wasm.md) | 双方向 SSG と `zts_wasm` の 4 モード | サブシステム単位 |
-| [`../architecture/zts-webview-backends.md`](../architecture/zts-webview-backends.md) | WebView 4 バックエンドの契約・C ABI・スクショ | サブシステム単位 |
-| [`../architecture/build-tools.md`](../architecture/build-tools.md) | `build.zig` ヘルパー（`embedFrontend` / `tsgen`） | サブシステム単位 |
-| [`../architecture/documentation-site.md`](../architecture/documentation-site.md) | このサイトの生成・検査・検索 | サイトを直すとき |
-| [`../architecture/screenshot-parity.md`](../architecture/screenshot-parity.md) | 3 OS の画素一致（フォント・指紋・許容差） | CI 回帰を触るとき |
-| [`../architecture/rpc-codec.md`](../architecture/rpc-codec.md) | RPC のワイヤ形式と `tsgen` | サブシステム単位 |
-| [`../architecture/tauri-*.md`](../architecture/tauri-fs-plugin.md) | プラグイン個別の設計（fs / dialog・clipboard / menu・tray / config・ACL） | プラグイン単位 |
-| [`../architecture/packaging-and-bench.md`](../architecture/packaging-and-bench.md) | パッケージャと対 Rust ベンチ | サブシステム単位 |
-| [`../architecture/docs-as-a-product.md`](../architecture/docs-as-a-product.md) | ドキュメントサイトの方針（12 サイトの調査・原則 P1〜） | 方針を変えるとき |
-| [`../decisions/`](../decisions/0001-zig-017-and-sharded-agent-workflow.md) | ADR（`NNNN-slug.md`） | **新規ファイル追加のみ**（既存は書き換えない） |
-| [`../roadmap/milestones.md`](../roadmap/milestones.md) | M0〜M5 のマイルストーンと並列 Wave | 低頻度（チェックボックスは編集しない） |
-| [`../roadmap/m1-foundation-packages.md`](../roadmap/m1-foundation-packages.md) / [`m2-m5-platform-and-ecosystem.md`](../roadmap/m2-m5-platform-and-ecosystem.md) | 各マイルストーンの詳細仕様 | 仕様リファレンス |
-| [`../tasks/TEMPLATE.md`](../tasks/TEMPLATE.md) | 1 タスク = 1 ファイルの雛形 | テンプレート |
-| `../tasks/<ID>-<slug>.md` | 個別タスクの進捗・設計メモ・次の 1 手 | **担当ブランチ専有（競合ゼロ）** |
-| [`../environment/arena-and-caching.md`](../environment/arena-and-caching.md) | キャッシュ揮発対策・高速ビルド規約 | 環境変更時のみ |
-| [`../environment/github-actions.md`](../environment/github-actions.md) | 3 OS マトリクス・キャッシュ・ベンチ運用 | CI 変更時のみ |
+| [`internal/architecture/00-overview.md`](../../internal/architecture/00-overview.md) | 6 パッケージの依存 DAG・境界契約 | 中頻度（全体方針の変更時） |
+| [`internal/architecture/web-zig-boundary.md`](../../internal/architecture/web-zig-boundary.md) | HTML / CSS / TS ⇔ Zig の言語仕様ギャップの解決規約 | 境界仕様（全パッケージ必読） |
+| [`internal/architecture/ssg-and-wasm.md`](../../internal/architecture/ssg-and-wasm.md) | 双方向 SSG と `zts_wasm` の 4 モード | サブシステム単位 |
+| [`internal/architecture/zts-webview-backends.md`](../../internal/architecture/zts-webview-backends.md) | WebView 4 バックエンドの契約・C ABI・スクショ | サブシステム単位 |
+| [`internal/architecture/build-tools.md`](../../internal/architecture/build-tools.md) | `build.zig` ヘルパー（`embedFrontend` / `tsgen`） | サブシステム単位 |
+| [`internal/architecture/documentation-site.md`](../../internal/architecture/documentation-site.md) | このサイトの生成・検査・検索 | サイトを直すとき |
+| [`internal/architecture/screenshot-parity.md`](../../internal/architecture/screenshot-parity.md) | 3 OS の画素一致（フォント・指紋・許容差） | CI 回帰を触るとき |
+| [`internal/architecture/rpc-codec.md`](../../internal/architecture/rpc-codec.md) | RPC のワイヤ形式と `tsgen` | サブシステム単位 |
+| [`internal/architecture/tauri-*.md`](../../internal/architecture/tauri-fs-plugin.md) | プラグイン個別の設計（fs / dialog・clipboard / menu・tray / config・ACL） | プラグイン単位 |
+| [`internal/architecture/packaging-and-bench.md`](../../internal/architecture/packaging-and-bench.md) | パッケージャと対 Rust ベンチ | サブシステム単位 |
+| [`internal/architecture/docs-as-a-product.md`](../../internal/architecture/docs-as-a-product.md) | ドキュメントサイトの方針（12 サイトの調査・原則 P1〜） | 方針を変えるとき |
+| [`internal/decisions/`](../../internal/decisions/0001-zig-017-and-sharded-agent-workflow.md) | ADR（`NNNN-slug.md`） | **新規ファイル追加のみ**（既存は書き換えない） |
+| [`internal/roadmap/milestones.md`](../../internal/roadmap/milestones.md) | マイルストーンと並列 Wave | 低頻度（チェックボックスは編集しない） |
+| [`internal/roadmap/m1-foundation-packages.md`](../../internal/roadmap/m1-foundation-packages.md) / [`m2-m5-platform-and-ecosystem.md`](../../internal/roadmap/m2-m5-platform-and-ecosystem.md) | 各マイルストーンの詳細仕様 | 仕様リファレンス |
+| [`internal/tasks/TEMPLATE.md`](../../internal/tasks/TEMPLATE.md) | 1 タスク = 1 ファイルの雛形 | テンプレート |
+| `internal/tasks/<ID>-<slug>.md` | 個別タスクの進捗・設計メモ・次の 1 手 | **担当ブランチ専有（競合ゼロ）** |
+| [`internal/environment/arena-and-caching.md`](../../internal/environment/arena-and-caching.md) | キャッシュ揮発対策・高速ビルド規約 | 環境変更時のみ |
+| [`internal/environment/github-actions.md`](../../internal/environment/github-actions.md) | 3 OS マトリクス・キャッシュ・ベンチ運用 | CI 変更時のみ |
 | `../api/**`（生成物・非コミット） | `///` から生成する API リファレンス | **手で編集しない** |
 
 ## 3. コードとサンプルの配置
@@ -90,7 +90,7 @@
 
 ## 4. 並列開発のための分割原則
 
-1. **1 タスク = 1 ファイル**。進捗は `docs/tasks/<ID>-<slug>.md` に書き、共有ファイル
+1. **1 タスク = 1 ファイル**。進捗は `internal/tasks/<ID>-<slug>.md` に書き、共有ファイル
    （`AGENTS.md`・`milestones.md`・`INDEX.md`）には書かない。
 2. **ADR は新規追加のみ**。既存の ADR を書き換えると、その番号を参照している全ブランチが衝突する。
 3. **`build.zig` は分散ロック**。触る前に [`../../AGENTS.md`](../../AGENTS.md) §2 の手順に従う。

@@ -194,7 +194,7 @@ var scope = try tauri.fs.Scope.init(allocator, &.{
 defer scope.deinit();
 ```
 
-The full design is in [`docs/architecture/tauri-fs-plugin.md`](../../../architecture/tauri-fs-plugin.md)
+The full design is in [`internal/architecture/tauri-fs-plugin.md`](../../../../internal/architecture/tauri-fs-plugin.md)
 (internal notes).
 
 ### dialog / clipboard — [`dialog`](../../../api/zts_tauri/dialog/mod.html) / [`clipboard`](../../../api/zts_tauri/clipboard/mod.html)
@@ -330,7 +330,7 @@ var bound = S.bind(.{ .store = &state, .log = &state, .os = &state });
 | `plugin-http` / `websocket` / `upload` / `updater` | needs a TLS stack; Pure Zig `std` has no TLS client |
 | `sql` / `stronghold` / mobile-only plugins | external DB/crypto engine, or outside the 3 desktop OS targets |
 | `global-shortcut` / OS notifications / `deep-link` / `autostart` | needs OS hooks, registry, plist or `.desktop` writes; breaks `link_libc = false` and 3-OS parity |
-| signing / notarytool / MSI / NSIS / AppImage | only external tool calls; no value in rewriting them in Zig ([`packaging-and-bench.md`](../../../architecture/packaging-and-bench.md) §5) |
+| signing / notarytool / MSI / NSIS / AppImage | only external tool calls; no value in rewriting them in Zig ([`packaging-and-bench.md`](../../../../internal/architecture/packaging-and-bench.md) §5) |
 
 ## Next
 
@@ -341,6 +341,6 @@ var bound = S.bind(.{ .store = &state, .log = &state, .os = &state });
 - Writing commands: [Commands](rpc.md)
 - Reading API pages (`@import` lines, what `L43` means): [API index](../../../api/index.html)
 - Migration: [Migrating from Tauri](migrate-from-tauri.md)
-- Internals: [`docs/architecture/tauri-menu-tray.md`](../../../architecture/tauri-menu-tray.md) /
-  [`docs/architecture/tauri-dialog-clipboard.md`](../../../architecture/tauri-dialog-clipboard.md) /
-  [`docs/decisions/0014-config-import-and-acl.md`](../../../decisions/0014-config-import-and-acl.md)
+- Internals: [`internal/architecture/tauri-menu-tray.md`](../../../../internal/architecture/tauri-menu-tray.md) /
+  [`internal/architecture/tauri-dialog-clipboard.md`](../../../../internal/architecture/tauri-dialog-clipboard.md) /
+  [`internal/decisions/0014-config-import-and-acl.md`](../../../../internal/decisions/0014-config-import-and-acl.md)

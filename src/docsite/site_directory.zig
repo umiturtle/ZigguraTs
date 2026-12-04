@@ -1,5 +1,5 @@
-//! Generated section landing pages (`docs/tasks/index.html`, …): a directory listing with one
-//! teaser per page, so a link to a directory still lands somewhere on the published site.
+//! Generated section landing pages (`docs/reference/index.html`, …): a directory listing with
+//! one teaser per page, so a link to a directory still lands somewhere on the published site.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -9,7 +9,7 @@ const escape = @import("escape.zig");
 const Error = Allocator.Error || error{WriteFailed};
 const writeEscaped = escape.writeText;
 
-/// One entry of a generated section index (`docs/tasks/index.html`, …).
+/// One entry of a generated section index (`docs/reference/index.html`, …).
 pub const DirectoryEntry = struct {
     /// Site-relative path of the listed page.
     href: []const u8,
@@ -50,18 +50,14 @@ pub fn renderDirectoryBody(arena: Allocator, dir: []const u8, entries: []const D
 
 fn displayDir(dir: []const u8) []const u8 {
     const names = [_]struct { dir: []const u8, label: []const u8 }{
-        .{ .dir = "docs/tasks", .label = "タスク" },
-        .{ .dir = "docs/decisions", .label = "設計判断（ADR）" },
-        .{ .dir = "docs/architecture", .label = "アーキテクチャ" },
-        .{ .dir = "docs/roadmap", .label = "ロードマップ" },
         .{ .dir = "docs/reference", .label = "リファレンス" },
+        .{ .dir = "docs/contributing", .label = "コントリビューション" },
         .{ .dir = "docs/learn/ja/guides", .label = "ガイド" },
         .{ .dir = "docs/learn/en/guides", .label = "Guides" },
         .{ .dir = "docs/learn/ja/concepts", .label = "概念" },
         .{ .dir = "docs/learn/en/concepts", .label = "Concepts" },
         .{ .dir = "docs/learn/ja/tutorials", .label = "チュートリアル" },
         .{ .dir = "docs/learn/en/tutorials", .label = "Tutorials" },
-        .{ .dir = "docs/environment", .label = "実行環境" },
         .{ .dir = "docs", .label = "ドキュメント" },
         .{ .dir = "examples/frameworks", .label = "フレームワーク" },
         .{ .dir = "examples/counter", .label = "カウンター" },
@@ -79,11 +75,11 @@ test "renderDirectoryBody lists file names relative to the directory and escapes
     const arena = arena_state.allocator();
 
     const entries = [_]DirectoryEntry{
-        .{ .href = "docs/tasks/a.html", .title = "A <first>", .summary = "x & y" },
-        .{ .href = "docs/tasks/b.html", .title = "B" },
+        .{ .href = "docs/reference/a.html", .title = "A <first>", .summary = "x & y" },
+        .{ .href = "docs/reference/b.html", .title = "B" },
     };
-    const html = try renderDirectoryBody(arena, "docs/tasks", &entries);
-    try std.testing.expect(std.mem.startsWith(u8, html, "<h1>タスク の一覧（2 件）</h1>"));
+    const html = try renderDirectoryBody(arena, "docs/reference", &entries);
+    try std.testing.expect(std.mem.startsWith(u8, html, "<h1>リファレンス の一覧（2 件）</h1>"));
     try std.testing.expect(std.mem.indexOf(u8, html, "<li><a href=\"a.html\">A &lt;first&gt;</a><span class=\"dir-summary\">x &amp; y</span></li>") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "<li><a href=\"b.html\">B</a></li>") != null);
 }

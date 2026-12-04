@@ -160,7 +160,7 @@ depending on time, randomness or filesystem order (`.deb` uses `mtime=0`; HTML l
 
 Mixing internal matters (design numbers, implementation jargon) into public API documentation.
 `scripts/check-docs.py` inspects `///` and fails the build. The mechanical guard keeps the split:
-reasoning in `docs/decisions/`, usage in `///`.
+reasoning in `internal/decisions/`, usage in `///`.
 
 ## doctest
 
