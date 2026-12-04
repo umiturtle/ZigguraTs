@@ -2,8 +2,8 @@
   "schema": 1,
   "verified": {
     "date": "2026-12-04",
-    "commit": "3e71baf",
-    "zts_version": "0.1.0",
+    "commit": "ac6a81c",
+    "zts_version": "0.2.0",
     "zig_version": "0.17.1",
     "checks": [
       "python3 scripts/check-docs.py",
@@ -30,15 +30,15 @@
       "scripts/check-docs.py",
       "scripts/gen-framework-tutorials.py"
     ],
-    "implementation_sha256": "3d1c53d259d494ba04a6d6167b740d6c29284d697f44a5e0a8d834a10e75ee8a"
+    "implementation_sha256": "a1cd30b79bbe8360f5b8afb7f5bac47d2c2ddf81160ceedbaff1e88ada3b3dad"
   },
   "pages": [
     {
       "ja": "README.md",
       "en": "README.en.md",
-      "last_rewritten": "2026-10-21",
-      "ja_sha256": "79d8b53f5c9bd89a2dcb99894f7367e6024c4e70fc3a74a812aab8edbc2c694d",
-      "en_sha256": "ade84b36c19841846f0fa844223a565fbb98ecbb1e1f85e45a5432ab0feb06e8"
+      "last_rewritten": "2026-12-04",
+      "ja_sha256": "922fa843a3c916a74460db35e3ddeaf53e97827b3596bf3916fbbc7d90eacf2d",
+      "en_sha256": "7800fa1fe488618c84373d32a381f31902650afeb082c1be5fa872a6ddd05766"
     },
     {
       "ja": "docs/INDEX.md",
@@ -58,8 +58,8 @@
       "ja": "docs/contributing/doc-sync.md",
       "en": "docs/contributing/doc-sync.en.md",
       "last_rewritten": "2026-10-21",
-      "ja_sha256": "0fe56198962a373d5c731eaba65a9c5083aee243cff6cf97b20ff99bc0445a57",
-      "en_sha256": "8745d7c5593a11e9116443e7ff18b3c7ce8397e16934ff9aab09c1a46c06152e"
+      "ja_sha256": "7ece35e37c94454521eeb1e9934b503071e1207e4330822315be96f7fcedad9f",
+      "en_sha256": "09ea026c887165aebaa275e0601c30070428e9b2026a3520eb238e1becfc0285"
     },
     {
       "ja": "docs/contributing/gitflow.md",
@@ -148,9 +148,9 @@
     {
       "ja": "docs/learn/ja/guides/install.md",
       "en": "docs/learn/en/guides/install.md",
-      "last_rewritten": "2026-10-21",
-      "ja_sha256": "3fa5e5abd9550892cd49ded1f72e2deddd115ed7804ba1f3439fcbe8d52ce185",
-      "en_sha256": "7996be75a48e28ac14965d7bccbe32e3fc47cd7f599571215c06af58428a8383"
+      "last_rewritten": "2026-12-04",
+      "ja_sha256": "88f4c309038285b249171ddc3d18d779c1840a26f50a8ea96ea157c6aaf80ccf",
+      "en_sha256": "8892e5b960303050cbf11ef332212046025d8ce173a3021c7b4a535f67891757"
     },
     {
       "ja": "docs/learn/ja/guides/migrate-from-tauri.md",
@@ -239,9 +239,9 @@
     {
       "ja": "docs/learn/ja/start.md",
       "en": "docs/learn/en/start.md",
-      "last_rewritten": "2026-10-21",
-      "ja_sha256": "9aeb65c1d21ff96b2a83d07b508469d87acc5960b3e05e54b206274a424b5758",
-      "en_sha256": "72262f7f2f8b2b13f31571be8b1596a30334d6cd42e5a765ff1bbc46a0b8462c"
+      "last_rewritten": "2026-12-04",
+      "ja_sha256": "3af34c69ed0b73195d4263fa544be1f6b1e7000dbaf6b5bdec8aa57771759f4c",
+      "en_sha256": "30b92275438869144aed296d309e4b7b902cf3d4c5707d121d1dd5e31de932be"
     },
     {
       "ja": "docs/learn/ja/tutorials/counter-angular.md",
@@ -309,9 +309,9 @@
     {
       "ja": "docs/learn/ja/tutorials/counter.md",
       "en": "docs/learn/en/tutorials/counter.md",
-      "last_rewritten": "2026-10-21",
-      "ja_sha256": "3e01ab10cbc23482c0a482eaf2146dffc132f0cbc6a268512a6ebf99bb23cf06",
-      "en_sha256": "274bc5d47de0b654d231ea0125b8b76b3a5458cc4c092c9addbda71d9f0f0183"
+      "last_rewritten": "2026-12-04",
+      "ja_sha256": "f3ebb3c7dfc3d927b2d2330443f2d3b71abe937f7acf7b69e013681e0d50e5a5",
+      "en_sha256": "79be7a646178622388c0a497fb01fdd0b3fa8a7136f8b82e0572973a0cab7573"
     },
     {
       "ja": "docs/learn/ja/tutorials/frameworks.md",
@@ -344,9 +344,9 @@
     {
       "ja": "docs/reference/cli.md",
       "en": "docs/reference/cli.en.md",
-      "last_rewritten": "2026-12-03",
-      "ja_sha256": "f21d247311fc6d3c0c21cd0ec1b49fd05e9caf20edfd4d4acd08319182e8a219",
-      "en_sha256": "925f9c6fe5d0df8a2b20019457b2ce4ae01fcc3b977666e553d7109583d4e151"
+      "last_rewritten": "2026-12-04",
+      "ja_sha256": "f49a5dd387a05629af65e5da1f198e162056e8a90d40da7f408c5e00103ed0f3",
+      "en_sha256": "a680375f4ade5384bd6a63589e334631655b28937b78734c6d163565512b7b01"
     },
     {
       "ja": "docs/reference/tauri-internals.md",

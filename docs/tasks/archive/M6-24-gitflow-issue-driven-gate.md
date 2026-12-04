@@ -1,6 +1,6 @@
 # Task M6-24: Enforce Issue-Driven PR gate (`--check-pr-issue`) and archive Wave 2 shards
 
-- **Status**: `review` <!-- todo | in_progress | review | done | blocked -->
+- **Status**: `done` <!-- todo | in_progress | review | done | blocked -->
 - **Issue**: #58
 - **Branch**: `feature/gitflow-issue-driven-gate`
 - **PR Head**: `feature/gitflow-issue-driven-gate`
@@ -8,7 +8,7 @@
 - **Reviewer**: Claude Code (ArenaAPI)
 - **Scope**: `scripts/gitflow.sh`, `.github/workflows/ci.yml`, `scripts/status.sh`, `.github/PULL_REQUEST_TEMPLATE.md`, `docs/tasks/TEMPLATE.md`, `docs/tasks/archive/`, `docs/decisions/0021-mobile-thin-shell-and-opt-in-plugins.md`, `AGENTS.md`, `docs/contributing/gitflow.md`, `docs/contributing/gitflow.en.md`
 - **Upstream Reference**: none (repository governance / parity with `umiturtle/Agora` & `umiturtle/Zelos`)
-- **Next Step**: Independent Reviewer validates the diff and 3-OS CI passes (including `gitflow PR base` issue check), then merge into `develop`.
+- **Next Step**: Archived (`docs/tasks/archive/M6-24-gitflow-issue-driven-gate.md`) after merge via PR #65.
 
 ---
 
@@ -19,7 +19,7 @@
 - [x] `scripts/status.sh` から `origin/develop` を並列エージェント一覧から除外
 - [x] `docs/tasks/TEMPLATE.md` / `.github/PULL_REQUEST_TEMPLATE.md` / `AGENTS.md` / `docs/contributing/gitflow.{md,en.md}` を更新
 - [x] マージ済み Wave 2 タスク（`M6-18`〜`M6-23`）を `Status: done` にして `docs/tasks/archive/` へ移動し、ADR 0021 のリンクを更新
-- [ ] 独立クロスレビューおよび全ローカル・3-OS CI ゲートの通過
+- [x] 独立クロスレビューおよび全ローカル・3-OS CI ゲートの通過
 
 ---
 
