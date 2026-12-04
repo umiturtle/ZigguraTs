@@ -17,6 +17,14 @@ const rpc = @import("zts_rpc");
 
 /// Signature, checksum and SemVer helpers.
 pub const verify = @import("verify.zig");
+/// Real PureZig transport: `std.http.Client` over `std.Io.net` (`link_libc = false`).
+pub const std_transport = @import("std_transport.zig");
+/// Live `Transport` implementation backed by `std.http.Client`.
+pub const StdUpdaterTransport = std_transport.StdUpdaterTransport;
+/// Atomic temp-file-then-rename installer for the verified artefact.
+pub const fs_installer = @import("fs_installer.zig");
+/// Live `Installer` that swaps the binary on disk without a half-written window.
+pub const AtomicFileInstaller = fs_installer.AtomicFileInstaller;
 
 /// Errors a `Transport` may return.
 pub const TransportError = error{
@@ -27,6 +35,10 @@ pub const TransportError = error{
     ConnectionFailed,
     /// The response exceeded the byte limit passed to `get`.
     TooLarge,
+    /// The endpoint answered with a non-`2xx` HTTP status.
+    HttpStatus,
+    /// DNS, TCP or TLS failed (no socket-level detail is exposed to the updater).
+    Network,
 };
 
 /// Every error `plugin:updater` commands return.
@@ -238,5 +250,8 @@ pub const UpdaterCommands = struct {
 
 test {
     _ = verify;
+    _ = std_transport;
+    _ = fs_installer;
     _ = @import("tests.zig");
+    _ = @import("std_live_test.zig");
 }

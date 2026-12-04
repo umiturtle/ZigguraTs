@@ -17,7 +17,7 @@
 
 - **確認バージョン**: `ziggurats 0.2.0` / Zig `0.17.1`
 - **確認日**: `2026-12-04`
-- **基準コミット**: `ac6a81c`（確認開始時点の HEAD。実装の同一性は下のハッシュで判定）
+- **基準コミット**: `8161c06`（確認開始時点の HEAD。実装の同一性は下のハッシュで判定）
 - **確認コマンド**: `python3 scripts/check-docs.py` · `python3 scripts/gen-framework-tutorials.py --check` · `./zigw docs-check` · `./zigw quick-test` · `./zigw test -Mroot=src/cli/mod.zig` · `./zigw fmt --check src/ build.zig build.zig.zon`
 - **実装ハッシュ**: `a1cd30b79bbe8360f5b8afb7f5bac47d2c2ddf81160ceedbaff1e88ada3b3dad`
 
