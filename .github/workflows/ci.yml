@@ -57,6 +57,7 @@ jobs:
             python3 scripts/check-os-boundary.py --self-test
             python3 scripts/check-os-boundary.py
             bash scripts/gitflow.sh --self-test
+            bash scripts/release.sh --self-test
             node --test tests/ci/publish-check-run-summary.test.cjs
             ./zigw doctest
             node scripts/check-font-coverage.mjs
@@ -1009,13 +1010,36 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    env:
+      PR_BASE_REF: ${{ github.base_ref }}
+      PR_HEAD_REF: ${{ github.head_ref }}
+      PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      PR_BODY: ${{ github.event.pull_request.body }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Validate the PR base against the branch model
-        run: bash scripts/gitflow.sh --check-pr-base "${{ github.base_ref }}" "${{ github.head_ref }}"
+        run: bash scripts/gitflow.sh --check-pr-base "$PR_BASE_REF" "$PR_HEAD_REF"
 
       - name: Validate the PR links a tracked issue
-        env:
-          PR_BODY: ${{ github.event.pull_request.body }}
-        run: bash scripts/gitflow.sh --check-pr-issue "${{ github.head_ref }}"
+        run: bash scripts/gitflow.sh --check-pr-issue "$PR_HEAD_REF"
+
+      - name: Validate release/hotfix PR version consistency
+        run: bash scripts/gitflow.sh --check-release-version "$PR_HEAD_REF"
+
+      - name: Verify release/hotfix PR into main contains latest origin/main
+        if: github.base_ref == 'main' && (startsWith(github.head_ref, 'release/') || startsWith(github.head_ref, 'hotfix/'))
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          if ! git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
+          fi
+          if ! git merge-base --is-ancestor origin/main "$PR_HEAD_SHA"; then
+            echo "::error::PR head $PR_HEAD_SHA ($PR_HEAD_REF) is behind origin/main; merge or rebase origin/main before targeting main."
+            exit 1
+          fi
+          echo "OK ancestry: origin/main is an ancestor of $PR_HEAD_SHA"

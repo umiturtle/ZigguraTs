@@ -12,18 +12,43 @@ name: Release
 on:
   push:
     tags:
-      - "v*"
-  workflow_dispatch:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  # ---------------------------------------------------------------------------------------------
+  # 0. Verify tag format, main ancestry & version consistency before building any release asset.
+  # ---------------------------------------------------------------------------------------------
+  verify:
+    name: Verify tag, main ancestry & version consistency
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate tag format and manifest/changelog consistency
+        run: bash scripts/gitflow.sh --check-tag "$GITHUB_REF_NAME"
+
+      - name: Verify tagged commit is reachable from origin/main
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::Tag $GITHUB_REF_NAME (HEAD=$(git rev-parse --short HEAD)) is not an ancestor of origin/main."
+            exit 1
+          fi
+          echo "OK tag $GITHUB_REF_NAME is an ancestor of origin/main"
+
   # ---------------------------------------------------------------------------------------------
   # 1. The archive users' projects depend on. Its hash has to exist before any binary is built.
   # ---------------------------------------------------------------------------------------------
   archive:
     name: Source archive + fetch hash
+    needs: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -99,6 +124,8 @@ jobs:
 
       - name: Name the artifact after the runner it came from
         shell: bash
+        env:
+          VERSION: ${{ needs.archive.outputs.version }}
         run: |
           set -eo pipefail
           exe=zig-out/bin/zts
@@ -109,7 +136,7 @@ jobs:
             mingw*|msys*|cygwin*) os=windows ;;
             darwin) os=macos ;;
           esac
-          out="zts-${{ needs.archive.outputs.version }}-$os-$arch"
+          out="zts-$VERSION-$os-$arch"
           # Keep `.exe` in the name: the artifact pattern below and the smoke step both rely on it.
           [ "$os" = windows ] && out="$out.exe"
           cp "$exe" "$out"
@@ -148,9 +175,13 @@ jobs:
   publish:
     name: Publish the release
     needs: [archive, binary]
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -174,11 +205,19 @@ jobs:
         shell: bash
         run: |
           set -eo pipefail
-          # A heredoc, not nested quotes: the notes contain backticks and double quotes, and both
-          # are punctuation in this text rather than shell syntax.
-          cat > notes.md <<EOF
-          ziggurats \`$VERSION\`.
-
+          python3 -c '
+          import os, re
+          ver = os.environ["VERSION"]
+          cl = open("CHANGELOG.md", encoding="utf-8").read() if os.path.isfile("CHANGELOG.md") else ""
+          pat = re.compile(rf"^## \[v?{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|^\[[^\]]+\]:\s*https?://|\Z)", re.M | re.S)
+          m = pat.search(cl)
+          body = m.group(1).strip() if m else ""
+          open("changelog_notes.md", "w", encoding="utf-8").write((body + "\n\n") if body else "")
+          '
+          {
+            printf 'ziggurats `%s`.\n\n' "$VERSION"
+            cat changelog_notes.md
+            cat <<EOF
           Install: download \`zts-<version>-<os>-<arch>\`, make it executable, put it on \`PATH\`.
           Zig 0.17 is the only other requirement (\`zts\` runs it; it does not bundle it).
 
@@ -188,9 +227,58 @@ jobs:
           .z_ts = .{ .url = "https://github.com/$REPO/releases/download/$TAG/z_ts-$VERSION.tar.gz", .hash = "$HASH" },
           \`\`\`
           EOF
+          } > notes.md
           cat notes.md
+          extra_args=()
+          if [[ "${VERSION%%+*}" == *-* ]]; then
+            extra_args+=(--prerelease)
+          fi
           gh release create "$TAG" dist/* \
             --repo "$REPO" \
             --title "ziggurats $VERSION" \
             --notes-file notes.md \
+            --generate-notes \
+            "${extra_args[@]}" \
             --verify-tag
+
+  # ---------------------------------------------------------------------------------------------
+  # 4. Back-merge `main` -> `develop` when `origin/main` is not yet an ancestor of `origin/develop`.
+  # ---------------------------------------------------------------------------------------------
+  back-merge:
+    name: Back-merge main -> develop
+    needs: publish
+    permissions:
+      contents: read
+      pull-requests: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Open main -> develop back-merge PR if needed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          git fetch --no-tags origin main develop
+          if git merge-base --is-ancestor origin/main origin/develop; then
+            echo "OK origin/main is already an ancestor of origin/develop; skipping back-merge PR."
+            exit 0
+          fi
+          if existing="$(gh pr list --repo "$REPO" --state open --base develop --head main --json url --jq '.[0].url' 2>/dev/null)" && [ -n "$existing" ]; then
+            echo "OK back-merge PR already open: $existing"
+            exit 0
+          fi
+          if out="$(gh pr create --repo "$REPO" --base develop --head main \
+              --title "chore(release): back-merge v${VERSION} (main -> develop)" \
+              --body "Automated back-merge from \`main\` to \`develop\` after release \`${TAG}\`." 2>&1)"; then
+            echo "OK opened back-merge PR: $out"
+          else
+            echo "::warning::Could not open automated main -> develop back-merge PR ($out). Run manually: bash scripts/release.sh --back-merge $VERSION"
+          fi

@@ -14,27 +14,28 @@ Closes #<issue>
 
 ## Branch model
 
-The branch names are validated by `bash scripts/gitflow.sh --check <name>` and CI runs its
-`--self-test`, `--check-pr-base`, and `--check-pr-issue` tables on every push and PR. Pick the base that matches the
-source branch:
+Because GitHub's default branch is `main`, feature PRs must explicitly pass `--base develop`.
+Branch names, bases, issue links, and release/hotfix versions are validated by `bash scripts/gitflow.sh --check <name>`, `--check-pr-base`, `--check-pr-issue`, `--check-release-version`, and `--self-test`. Pick the base that matches the source branch:
 
 | Source | PR base |
 |---|---|
-| `feature/<slug>` (including the one an agent branches from its `arena/<session>` ref) | `develop` |
-| `release/<x.y.z>` | `main` (then back-merge to `develop`) |
-| `hotfix/<x.y.z>` | `main` (then back-merge to `develop`) |
+| `feature/<slug>` (including the one an agent branches from its `arena/<session>` ref) | `develop` (always `--base develop`) |
+| `release/<x.y.z>` | `main` (merge commit only; then `main -> develop` back-merge PR) |
+| `hotfix/<x.y.z>` | `main` (merge commit only; then `main -> develop` back-merge PR) |
 | `arena/<agent>` | not a PR head — branch `feature/<slug>` from it first |
 
 - [ ] Source branch name is valid (`bash scripts/gitflow.sh --check <name>`)
-- [ ] PR base matches the table above (`bash scripts/gitflow.sh --check-pr-base <base> <head>`)
+- [ ] PR base matches the table above (`--base develop` for features; `bash scripts/gitflow.sh --check-pr-base <base> <head>`)
 - [ ] PR links a tracked issue via `Closes #<issue>` / `Fixes #<issue>` / `Resolves #<issue>` / `Refs #<issue>` (`--check-pr-issue`)
+- [ ] Release/hotfix version matches `build.zig.zon`, `src/root.zig`, `src/cli/args.zig`, and `CHANGELOG.md` (`bash scripts/gitflow.sh --check-release-version <head>`)
 - [ ] No `AGENTS.md` / `docs/roadmap/milestones.md` checkbox was edited
 
 ## Checks
 
 - [ ] `./zigw quick-test`
 - [ ] `python3 scripts/check-docs.py`
-- [ ] `python3 scripts/check-os-boundary.py`
-- [ ] `./zigw fmt --check src/ build.zig build.zig.zon`
-- [ ] `bash scripts/gitflow.sh --self-test`
+- [ ] `python3 scripts/check-file-sizes.py`
+- [ ] `python3 scripts/check-os-boundary.py --strict`
+- [ ] `./zigw fmt --check src/ tests/ examples/ build.zig build.zig.zon examples/counter/build.zig.zon`
+- [ ] `bash scripts/gitflow.sh --self-test && bash scripts/release.sh --self-test`
 - [ ] 3 OS CI green
