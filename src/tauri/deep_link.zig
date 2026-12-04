@@ -16,6 +16,9 @@ const core = @import("zts_core");
 const rpc = @import("zts_rpc");
 const event = @import("event.zig");
 
+/// OS registration builders and filesystem helpers for desktop deep links.
+pub const os = @import("deep_link_os.zig");
+
 /// Event name emitted for every accepted URL (matches `@tauri-apps/plugin-deep-link` `onOpenUrl`).
 pub const new_url_event = "deep-link://new-url";
 /// Longest deep-link URL accepted, in bytes.

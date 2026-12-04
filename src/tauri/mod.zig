@@ -22,6 +22,14 @@ pub const clipboard = @import("clipboard/mod.zig");
 pub const channel = @import("channel.zig");
 pub const config_import = @import("config_import.zig");
 pub const deep_link = @import("deep_link.zig");
+/// Desktop OS custom-scheme registration builders and writers.
+pub const deep_link_os = deep_link.os;
+/// Pure-Zig system URL and path opener.
+pub const opener_os = @import("opener_os.zig");
+/// Opt-in live host OS, locale, and process information helpers.
+pub const os_info = @import("os_info.zig");
+/// Real shell-handler opener type.
+pub const OsOpener = opener_os.OsOpener;
 pub const dialog = @import("dialog/mod.zig");
 pub const event = @import("event.zig");
 pub const fs = @import("fs/mod.zig");
@@ -244,6 +252,9 @@ pub const CorePluginStates = struct {
 };
 
 test {
+    _ = os_info;
+    _ = opener_os;
+    _ = deep_link_os;
     _ = acl;
     _ = asset_scope;
     _ = isolation;
