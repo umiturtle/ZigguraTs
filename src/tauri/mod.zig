@@ -70,6 +70,8 @@ pub const SqlCommands = sql.Commands;
 pub const SqlState = sql.SqlState;
 /// Pluggable SQL engine vtable behind `plugin:sql`.
 pub const SqlDriver = sql.SqlDriver;
+/// Persistent Pure Zig SQL engine for `plugin:sql` (`:memory:` or files under a base dir).
+pub const FileSqlDriver = sql.FileSqlDriver;
 /// Connection-URL allowlist for `plugin:sql`.
 pub const SqlScope = sql.SqlScope;
 pub const RoutedResponse = protocol.RoutedResponse;
