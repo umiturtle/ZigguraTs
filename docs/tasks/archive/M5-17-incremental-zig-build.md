@@ -3,9 +3,9 @@
 - **Status**: `done`
 - **Branch**: `arena/e32503eb-z-ts`（main `aa2a054` 起点）
 - **Scope**: `src/cli/{devserver,main,template,mod,incremental,check_server}.zig`, `scripts/bench-dev-loop.py`（新規）, `docs/reference/cli{,.en}.md`, `docs/learn/{ja,en}/{start,tutorials/counter,guides/troubleshooting}.md`, `docs/architecture/incremental-dev-build.md`（新規）, `docs/decisions/0020-incremental-dev-build.md`（新規）, `scripts/doc-sync.json`
-- **Upstream Reference**: [`../architecture/00-overview.md`](../architecture/00-overview.md) / `AGENTS.md` §2（キャッシュ揮発）
+- **Upstream Reference**: [`../../architecture/00-overview.md`](../../architecture/00-overview.md) / `AGENTS.md` §2（キャッシュ揮発）
 - **Next Step**: なし（完了）。次のボトルネックはポーリング（50 ms）＋まとめ（60 ms）。
-  [`../architecture/incremental-dev-build.md`](../architecture/incremental-dev-build.md) §5 を参照。
+  [`../../architecture/incremental-dev-build.md`](../../architecture/incremental-dev-build.md) §5 を参照。
 
 ---
 
@@ -117,7 +117,7 @@ python3 scripts/check-docs.py        → OK（--sync で台帳再同期）
 ./zigw docs-check                    → OK
 ```
 
-詳細は [`../architecture/incremental-dev-build.md`](../architecture/incremental-dev-build.md) §4。
+詳細は [`../../architecture/incremental-dev-build.md`](../../architecture/incremental-dev-build.md) §4。
 
 ## 4. 最終状態
 

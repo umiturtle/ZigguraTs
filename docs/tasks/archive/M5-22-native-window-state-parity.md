@@ -8,7 +8,7 @@
   `docs/architecture/*`, `docs/learn/{ja,en}/guides/plugins.md`,
   `docs/reference/tauri-usage{,.en}.md`, `scripts/check-docs.py`, `scripts/doc-sync.json`
 - **Upstream Reference**: [`M5-19-tauri-gap-implementation.md`](M5-19-tauri-gap-implementation.md)
-  （P1 #8 / #10 の到達点）、[`../architecture/zts-webview-backends.md`](../architecture/zts-webview-backends.md)
+  （P1 #8 / #10 の到達点）、[`../../architecture/zts-webview-backends.md`](../../architecture/zts-webview-backends.md)
 - **Next Step**: 完了。PR [#21](https://github.com/umiturtle/Z-Ts/pull/21) のマージ待ち。
 
 ---

@@ -559,7 +559,7 @@ Rust `learn`（3 つの学習スタイルを明示）。いずれも「最初に
 
 4 ページ目の「実用パターン」（`docs/learn/*/patterns/`）は、チュートリアルの直後と
 examples（完成形）の間に置きます。完成形のコードは「なぜそう書くか」を復元できないので、
-書きはじめた直後に**判断基準と練習**を渡すのが目的です（[`../tasks/M5-12-patterns-docs.md`](../tasks/M5-12-patterns-docs.md)）。
+書きはじめた直後に**判断基準と練習**を渡すのが目的です（[`../tasks/archive/M5-12-patterns-docs.md`](../tasks/archive/M5-12-patterns-docs.md)）。
 
 **判定基準**:
 

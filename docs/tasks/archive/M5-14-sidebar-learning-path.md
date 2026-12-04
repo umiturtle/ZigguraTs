@@ -3,7 +3,7 @@
 - **Status**: `done`
 - **Branch**: `arena/a52b9ce6-z-ts`（PR #16 に追加コミット。PR は増やさない）
 - **Scope**: `src/docsite/{main,learn_path,i18n,apidoc}.zig`, `scripts/check-docs.py`, `docs/INDEX.md`, `README.md`, `docs/learn/{ja,en}/{index,start,concepts/index,patterns/index,patterns/commands,tutorials/*}.md`, `docs/contributing/{README.md,repository-map.md,troubleshooting.md,writing-docs.md}`
-- **Upstream Reference**: [`../architecture/docs-as-a-product.md`](../architecture/docs-as-a-product.md) P23（道順は 1 本）／ [`../contributing/writing-docs.md`](../contributing/writing-docs.md) 規約 11・12
+- **Upstream Reference**: [`../../architecture/docs-as-a-product.md`](../../architecture/docs-as-a-product.md) P23（道順は 1 本）／ [`../../contributing/writing-docs.md`](../../contributing/writing-docs.md) 規約 11・12
 - **Next Step**: なし（完了）。次に章を 1 つ足すときは `learn_path.page_order` → `GroupKey.order()` →
   `docs/INDEX.md` → `README.md` の順に 1 行ずつ足す（規約 11 / 12 が忘れを落とす）。
 

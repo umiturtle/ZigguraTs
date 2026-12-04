@@ -2,7 +2,7 @@
 
 - **日付**: 2026-10-23
 - **ステータス**: 採択（Accepted）
-- **関連タスク**: [`M3-01`](../tasks/M3-01-macos-wkwebview.md)
+- **関連タスク**: [`M3-01`](../tasks/archive/M3-01-macos-wkwebview.md)
 
 ---
 

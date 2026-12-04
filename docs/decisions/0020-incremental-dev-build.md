@@ -3,7 +3,7 @@
 - **Status**: Accepted（2026-10-21 改訂: バックエンドの誤認を訂正し、常駐サーバを追加）
 - **Date**: 2026-10-21
 - **Related**: [`../architecture/incremental-dev-build.md`](../architecture/incremental-dev-build.md) /
-  [`../tasks/M5-17-incremental-zig-build.md`](../tasks/M5-17-incremental-zig-build.md) /
+  [`../tasks/archive/M5-17-incremental-zig-build.md`](../tasks/archive/M5-17-incremental-zig-build.md) /
   [`../architecture/documentation-site.md`](../architecture/documentation-site.md)
 
 ## 1. 背景

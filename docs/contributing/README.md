@@ -175,7 +175,7 @@ cd examples/counter
 `.github/workflows/ci.yml` は **Linux / macOS / Windows の 3 ジョブ + 3 OS の画素比較ジョブ +
 `ci-cli`（`zts` のスモーク）**を回します。`ci-cli` はチェックアウトの**外**にプロジェクトを
 作り、`zts init` → `doctor` → `build` → 実行 → `zts package --format tar.gz` まで通すので、
-「利用者がリポジトリを知らなくても使える」ことが常時検証されます（[`../tasks/M5-08-docs-audience-split.md`](../tasks/M5-08-docs-audience-split.md)）。
+「利用者がリポジトリを知らなくても使える」ことが常時検証されます（[`../tasks/archive/M5-08-docs-audience-split.md`](../tasks/archive/M5-08-docs-audience-split.md)）。
 Linux では加えて、**公開アーカイブを焼き込んだ release ビルド**が `.url` 依存のプロジェクトを
 生成し、空の Zig キャッシュから取得してビルドできることまで確認します。
 

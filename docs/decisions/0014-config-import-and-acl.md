@@ -2,7 +2,7 @@
 
 - **Status**: Accepted（`M4-04`・バンドラ / スコープ解釈は段階実装）
 - **Date**: 2026-10-29
-- **関連**: [`../tasks/M4-04-config-import-acl.md`](../tasks/M4-04-config-import-acl.md)、
+- **関連**: [`../tasks/archive/M4-04-config-import-acl.md`](../tasks/archive/M4-04-config-import-acl.md)、
   [`../architecture/tauri-config-import-acl.md`](../architecture/tauri-config-import-acl.md)、
   [`0011-scoped-fs-plugin.md`](0011-scoped-fs-plugin.md)
 

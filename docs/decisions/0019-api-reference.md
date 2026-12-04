@@ -4,7 +4,7 @@
 - **Date**: 2026-10-30
 - **Related**: [`0018-documentation-site.md`](0018-documentation-site.md) /
   [`../architecture/documentation-site.md`](../architecture/documentation-site.md) /
-  [`../tasks/M5-07-api-reference.md`](../tasks/M5-07-api-reference.md)
+  [`../tasks/archive/M5-07-api-reference.md`](../tasks/archive/M5-07-api-reference.md)
 
 ## 1. 背景
 

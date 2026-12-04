@@ -5,7 +5,7 @@
 > [`../reference/cli.md`](../reference/cli.md#zts-package) にあります。
 
 このページは「なぜこの形にしたか」と「どこまで作り、どこをまだ作っていないか」の記録です。
-タスクの進捗チェックリストは [`../tasks/M5-03-packager-and-bench.md`](../tasks/M5-03-packager-and-bench.md)
+タスクの進捗チェックリストは [`../tasks/archive/M5-03-packager-and-bench.md`](../tasks/archive/M5-03-packager-and-bench.md)
 が正本で、このページは設計判断だけを持ちます。
 
 ---

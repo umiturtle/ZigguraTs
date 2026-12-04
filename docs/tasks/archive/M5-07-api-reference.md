@@ -7,7 +7,7 @@
   `docs/api/`（生成物・非コミット）, `docs/architecture/documentation-site.md`,
   `docs/decisions/0019-api-reference.md`, 本ファイル
 - **Upstream Reference**: `zig doc`（`std` の autodoc: 宣言ごとのシグネチャ + ドキュメント
-  コメント + ソース位置）と [`docs/decisions/0018-documentation-site.md`](../decisions/0018-documentation-site.md)
+  コメント + ソース位置）と [`docs/decisions/0018-documentation-site.md`](../../decisions/0018-documentation-site.md)
 - **Next Step**: なし（完了）。`docs/roadmap/milestones.md` の行は**編集しない**決まりなので、
   完了は本ファイルの Status と PR 説明で示す。任意の将来改善: メンバ 20 件超の型の折り畳み
   （ただし `<details>` 内のアンカーは開かないと飛べないため、リンク検査と両立させる設計が要る）、

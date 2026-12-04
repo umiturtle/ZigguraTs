@@ -3,7 +3,7 @@
 - **Status**: `done`
 - **Branch**: `arena/2a8b6e65-z-ts`
 - **Scope**: `src/tauri/{mod,js_bootstrap,channel,resources,app,path,window,event,protocol}.zig`, `src/app_runtime.zig`, `src/rpc/{mod,types,codec,ctx,schema,tsgen}.zig`, `src/bridge/{server,js_init}.zig`, `src/root.zig`, `build.zig`, `zigw`, `scripts/prepare-tauri-e2e.mjs`, `tests/tauri/`, `.github/workflows/ci.yml`, `docs/decisions/0004-tauri-v2-wire-and-deterministic-tsgen.md`
-- **Upstream Reference**: [`docs/roadmap/m1-foundation-packages.md`](../roadmap/m1-foundation-packages.md), [`docs/architecture/00-overview.md`](../architecture/00-overview.md), [`docs/architecture/web-zig-boundary.md`](../architecture/web-zig-boundary.md), [`docs/decisions/0002-hybrid-architecture-proposal.md`](../decisions/0002-hybrid-architecture-proposal.md), [`docs/decisions/0004-tauri-v2-wire-and-deterministic-tsgen.md`](../decisions/0004-tauri-v2-wire-and-deterministic-tsgen.md)
+- **Upstream Reference**: [`docs/roadmap/m1-foundation-packages.md`](../../roadmap/m1-foundation-packages.md), [`docs/architecture/00-overview.md`](../../architecture/00-overview.md), [`docs/architecture/web-zig-boundary.md`](../../architecture/web-zig-boundary.md), [`docs/decisions/0002-hybrid-architecture-proposal.md`](../../decisions/0002-hybrid-architecture-proposal.md), [`docs/decisions/0004-tauri-v2-wire-and-deterministic-tsgen.md`](../../decisions/0004-tauri-v2-wire-and-deterministic-tsgen.md)
 - **Next Step**: フェーズ `M1` 全 7 タスク（`M1-01`〜`M1-07`）完了。次フェーズ `M2`（macOS `WKWebView` / Windows `WebView2` バックエンド・Capabilities ACL 統合等）へ着手可能。
 
 ---

@@ -2,7 +2,7 @@
 
 - **Status**: Accepted（`M4-02`）
 - **Date**: 2026-10-28
-- **関連**: [`../tasks/M4-02-scoped-fs.md`](../tasks/M4-02-scoped-fs.md)、
+- **関連**: [`../tasks/archive/M4-02-scoped-fs.md`](../tasks/archive/M4-02-scoped-fs.md)、
   [`../architecture/tauri-fs-plugin.md`](../architecture/tauri-fs-plugin.md)、
   [`0004-tauri-v2-wire-and-deterministic-tsgen.md`](0004-tauri-v2-wire-and-deterministic-tsgen.md)
 

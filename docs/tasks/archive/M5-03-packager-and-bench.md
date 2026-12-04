@@ -74,7 +74,7 @@
 
 ## 3. 設計判断・技術メモ・ハマりどころ
 
-詳細は [`../architecture/packaging-and-bench.md`](../architecture/packaging-and-bench.md)。要点だけ:
+詳細は [`../../architecture/packaging-and-bench.md`](../../architecture/packaging-and-bench.md)。要点だけ:
 
 - **Zig 0.17 に Win32 リソース埋め込み API は無い**（`addWin32ResourceFile` 不存在）。`.rc` →
   `zig rc` も無いため、PE の `.rsrc` を自前で追記する方式にした。歩留まりは `pe.zig` のテスト 4 本。

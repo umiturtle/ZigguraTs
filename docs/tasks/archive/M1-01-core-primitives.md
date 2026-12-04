@@ -25,7 +25,7 @@
 
 - **完了したこと**:
   - `src/core/` 配下 6 モジュール（`handle_pool.zig`, `owned_bytes.zig`, `queue.zig`, `geometry.zig`, `host.zig`, `mod.zig`）の実装・テスト完了。
-  - 実機コンパイルで判明した Zig `0.17.0` 実践仕様（`@TypeOf(.enum_literal)`、`Io.Group.concurrent` vs `async`、`Io.Mutex.lockUncancelable`）を [`ADR-0003`](../decisions/0003-zig-017-runtime-findings.md) に記録。
+  - 実機コンパイルで判明した Zig `0.17.0` 実践仕様（`@TypeOf(.enum_literal)`、`Io.Group.concurrent` vs `async`、`Io.Mutex.lockUncancelable`）を [`ADR-0003`](../../decisions/0003-zig-017-runtime-findings.md) に記録。
 
 ---
 

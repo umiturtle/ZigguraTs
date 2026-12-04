@@ -3,7 +3,7 @@
 - **Status**: `done`
 - **Branch**: `arena/16ce0c2f-z-ts`
 - **Scope**: `examples/counter/`, `docs/tasks/M2-02-counter-showcase.md`, `.github/workflows/ci.yml`, `docs/architecture/ssg-and-wasm.md`, `docs/roadmap/m2-m5-platform-and-ecosystem.md`, `docs/INDEX.md`
-- **Upstream Reference**: [`docs/architecture/ssg-and-wasm.md`](../architecture/ssg-and-wasm.md), [`docs/decisions/0005-isomorphic-ssg-and-wasm-pipeline.md`](../decisions/0005-isomorphic-ssg-and-wasm-pipeline.md), `src/app_runtime.zig`, `src/bridge/server.zig`
+- **Upstream Reference**: [`docs/architecture/ssg-and-wasm.md`](../../architecture/ssg-and-wasm.md), [`docs/decisions/0005-isomorphic-ssg-and-wasm-pipeline.md`](../../decisions/0005-isomorphic-ssg-and-wasm-pipeline.md), `src/app_runtime.zig`, `src/bridge/server.zig`
 - **Next Step**: 次フェーズ（`M3-01` macOS `WKWebView` / `M3-02` Windows `WebView2` / `M4-02` Scoped FS）へ進む。`examples/counter` はコード変更なしで 3 OS ネイティブ化できる受け皿として `M3-xx` の検証対象に使う。
 
 ---

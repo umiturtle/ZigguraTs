@@ -3,7 +3,7 @@
 - **Status**: `done`
 - **Branch**: `arena/a52b9ce6-z-ts`（PR #16 に追加コミット。PR は増やさない）
 - **Scope**: `scripts/{check-docs.py,doc-sync.json}`, `src/docsite/{main,i18n}.zig`, `docs/INDEX{,.en}.md`, `README{,.en}.md`, `docs/glossary{,.en}.md`, `docs/reference/*.en.md`, `docs/contributing/*.en.md`, `examples/*/README.en.md`, `docs/tasks/M5-15-*.md`
-- **Upstream Reference**: [`../contributing/writing-docs.md`](../contributing/writing-docs.md) 規約 11〜13 / [`../architecture/docs-as-a-product.md`](../architecture/docs-as-a-product.md)
+- **Upstream Reference**: [`../../contributing/writing-docs.md`](../../contributing/writing-docs.md) 規約 11〜13 / [`../../architecture/docs-as-a-product.md`](../../architecture/docs-as-a-product.md)
 - **Next Step**: なし（完了）。本文か `SYNC_IMPL` のファイルを変えたら
   `python3 scripts/check-docs.py --sync` → 差分を確認 → コミット。
 

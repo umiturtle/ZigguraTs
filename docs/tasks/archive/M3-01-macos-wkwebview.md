@@ -3,7 +3,7 @@
 - **Status**: `done`（Run `#39932834622` で 3/3 OS GREEN・`ci-macos` ネイティブ E2E 実走）
 - **Branch**: `arena/16ce0c2f-z-ts`
 - **Scope**: `src/webview/{macos.zig,macos_shim.m,coords.zig,mod.zig,types.zig}`, `build.zig`, `zigw`, `.github/workflows/ci.yml`, `docs/tasks/M3-01-macos-wkwebview.md`, `docs/architecture/`, `docs/decisions/0006-*.md`
-- **Upstream Reference**: `vendor/wry/src/webkitgtk/`（同型の `WKURLSchemeHandler` 相当）, `vendor/tao/src/platform_impl/macos/`, [`docs/architecture/ssg-and-wasm.md`](../architecture/ssg-and-wasm.md)
+- **Upstream Reference**: `vendor/wry/src/webkitgtk/`（同型の `WKURLSchemeHandler` 相当）, `vendor/tao/src/platform_impl/macos/`, [`docs/architecture/ssg-and-wasm.md`](../../architecture/ssg-and-wasm.md)
 - **Next Step**: 完了。後続は `M3-02`（Windows `WebView2`）または `M4-02`（Scoped FS）。
 
 ---

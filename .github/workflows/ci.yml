@@ -49,6 +49,10 @@ jobs:
           chmod +x ./zigw
           {
             python3 scripts/check-docs.py
+            # Anti-bloat gate (800 lines per file, shrink-only legacy baseline). Two lines, not
+            # `a && b`: errexit ignores a failing left-hand side of `&&` inside this group.
+            python3 scripts/check-file-sizes.py --self-test
+            python3 scripts/check-file-sizes.py
             python3 scripts/check-os-boundary.py --self-test
             python3 scripts/check-os-boundary.py
             bash scripts/gitflow.sh --self-test
