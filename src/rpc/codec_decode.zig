@@ -90,16 +90,12 @@ pub fn decodeValue(
             return if (T == void) {} else null;
         },
         .int => return parseJsonInt(T, try cursor.readNumberToken()),
-        .float => |float_info| {
+        .float => {
             const tok = try cursor.readNumberToken();
             const f = std.fmt.parseFloat(f64, tok.slice) catch return error.InvalidNumber;
             if (!std.math.isFinite(f)) return error.NonFiniteFloat;
-            if (float_info.bits == 32) {
-                const f32_val: f32 = @floatCast(f);
-                if (!std.math.isFinite(f32_val)) return error.NonFiniteFloat;
-                return if (f32_val == 0.0) 0.0 else f32_val;
-            }
             const cast_val: T = @floatCast(f);
+            if (!std.math.isFinite(cast_val)) return error.NonFiniteFloat;
             return if (cast_val == 0.0) 0.0 else cast_val;
         },
         .optional => |opt_info| {

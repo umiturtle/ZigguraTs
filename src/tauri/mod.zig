@@ -261,4 +261,6 @@ test {
     _ = window;
     _ = webview;
     _ = monitor;
+    _ = @import("acl_edge_test.zig");
+    _ = @import("acl_test.zig");
 }

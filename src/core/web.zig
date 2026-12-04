@@ -41,4 +41,5 @@ test {
     _ = csp;
     _ = http_range;
     _ = mime;
+    _ = @import("http_range_edge_test.zig");
 }
