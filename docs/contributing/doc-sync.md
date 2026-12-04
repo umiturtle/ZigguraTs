@@ -16,10 +16,10 @@
 ## 確認したバージョン
 
 - **確認バージョン**: `ziggurats 0.1.0` / Zig `0.17.1`
-- **確認日**: `2026-12-03`
-- **基準コミット**: `b9a2d11`（確認開始時点の HEAD。実装の同一性は下のハッシュで判定）
+- **確認日**: `2026-12-04`
+- **基準コミット**: `2cbbb55`（確認開始時点の HEAD。実装の同一性は下のハッシュで判定）
 - **確認コマンド**: `python3 scripts/check-docs.py` · `python3 scripts/gen-framework-tutorials.py --check` · `./zigw docs-check` · `./zigw quick-test` · `./zigw test -Mroot=src/cli/mod.zig` · `./zigw fmt --check src/ build.zig build.zig.zon`
-- **実装ハッシュ**: `3c6425a93797a80fc270f6d9d76f817834c382c2b5db374ccf35bfb60ec548ff`
+- **実装ハッシュ**: `9049254adf4cdf98ae08b303572fe4331c65c947faaf4e6f09a44f94d7f51a17`
 
 実装として突き合わせたファイル: `build.zig`, `build.zig.zon`, `src/cli/args.zig`, `src/cli/main.zig`, `src/cli/template.zig`, `src/docsite/main.zig`, `src/docsite/learn_path.zig`, `src/docsite/i18n.zig`, `src/docsite/site.zig`, `src/docsite/frameworks.zig`, `src/docsite/frameworks.json`, `src/docsite/assets/site.js`, `src/docsite/assets/site.css`, `scripts/check-docs.py`, `scripts/gen-framework-tutorials.py`
 
@@ -28,14 +28,14 @@
 | 日本語 | English | 最終書き換え | 確認バージョン |
 |---|---|---|---|
 | `README.md` | `README.en.md` | 2026-10-21 | 0.1.0 |
-| `docs/INDEX.md` | `docs/INDEX.en.md` | 2026-11-15 | 0.1.0 |
+| `docs/INDEX.md` | `docs/INDEX.en.md` | 2026-12-04 | 0.1.0 |
 | `docs/contributing/README.md` | `docs/contributing/README.en.md` | 2026-12-03 | 0.1.0 |
 | `docs/contributing/doc-sync.md` | `docs/contributing/doc-sync.en.md` | 2026-10-21 | 0.1.0 |
 | `docs/contributing/gitflow.md` | `docs/contributing/gitflow.en.md` | 2026-11-15 | 0.1.0 |
 | `docs/contributing/jujutsu.md` | `docs/contributing/jujutsu.en.md` | 2026-11-15 | 0.1.0 |
 | `docs/contributing/repository-map.md` | `docs/contributing/repository-map.en.md` | 2026-10-21 | 0.1.0 |
 | `docs/contributing/troubleshooting.md` | `docs/contributing/troubleshooting.en.md` | 2026-12-03 | 0.1.0 |
-| `docs/contributing/writing-docs.md` | `docs/contributing/writing-docs.en.md` | 2026-10-21 | 0.1.0 |
+| `docs/contributing/writing-docs.md` | `docs/contributing/writing-docs.en.md` | 2026-12-04 | 0.1.0 |
 | `docs/glossary.md` | `docs/glossary.en.md` | 2026-10-21 | 0.1.0 |
 | `docs/learn/ja/concepts/architecture.md` | `docs/learn/en/concepts/architecture.md` | 2026-10-21 | 0.1.0 |
 | `docs/learn/ja/concepts/commands.md` | `docs/learn/en/concepts/commands.md` | 2026-10-21 | 0.1.0 |

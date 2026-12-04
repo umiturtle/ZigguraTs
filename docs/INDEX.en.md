@@ -189,7 +189,7 @@ when you are looking for why the implementation looks the way it does.
 | A machine-readable table of contents | `llms.txt` at the site root (full text: `llms-full.txt`) |
 
 > **Maintaining this index**: the sidebar order lives in `GroupKey` in
-> [`src/docsite/main.zig`](../src/docsite/main.zig); the step numbers and minutes come from
+> [`src/docsite/main_corpus.zig`](../src/docsite/main_corpus.zig); the step numbers and minutes come from
 > [`src/docsite/learn_path.zig`](../src/docsite/learn_path.zig). Add a row here whenever you add a
 > page — **rule 11** fails if a reader page is not linked from its language's index, and
 > **rule 13** ([sync ledger](contributing/doc-sync.en.md)) fails if the Japanese and English halves drift apart.
