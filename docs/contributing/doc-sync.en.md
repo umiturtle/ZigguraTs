@@ -19,7 +19,7 @@ version was verified consistent with the implementation. The source of truth is
 
 - **Verified version**: `ziggurats 0.2.0` / Zig `0.17.1`
 - **Verified on**: `2026-12-04`
-- **Base commit**: `ac6a81c` (HEAD when verification began; the sha256 below identifies the implementation)
+- **Base commit**: `8161c06` (HEAD when verification began; the sha256 below identifies the implementation)
 - **Verified with**: `python3 scripts/check-docs.py` · `python3 scripts/gen-framework-tutorials.py --check` · `./zigw docs-check` · `./zigw quick-test` · `./zigw test -Mroot=src/cli/mod.zig` · `./zigw fmt --check src/ build.zig build.zig.zon`
 - **Implementation hash**: `a1cd30b79bbe8360f5b8afb7f5bac47d2c2ddf81160ceedbaff1e88ada3b3dad`
 

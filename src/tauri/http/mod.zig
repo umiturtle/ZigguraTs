@@ -19,6 +19,10 @@ const rpc = @import("zts_rpc");
 pub const scope = @import("scope.zig");
 /// URL allow/deny rules and limits (see `scope.HttpScope`).
 pub const HttpScope = scope.HttpScope;
+/// Real PureZig transport: `std.http.Client` over `std.Io.net` (HTTP/1.1 and HTTPS, `link_libc = false`).
+pub const std_transport = @import("std_transport.zig");
+/// Live `Transport` implementation backed by `std.http.Client`; never follows redirects itself.
+pub const StdHttpTransport = std_transport.StdHttpTransport;
 /// Redirect handling policy (see `scope.RedirectPolicy`).
 pub const RedirectPolicy = scope.RedirectPolicy;
 
@@ -448,5 +452,7 @@ fn copyHead(a: Allocator, resp: Response, url: []const u8) Allocator.Error!Fetch
 
 test {
     _ = scope;
+    _ = std_transport;
     _ = @import("tests.zig");
+    _ = @import("std_transport_test.zig");
 }

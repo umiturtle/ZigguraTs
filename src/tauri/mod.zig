@@ -87,10 +87,16 @@ pub const HttpCommands = http.HttpCommands;
 pub const HttpState = http.HttpState;
 /// URL allow/deny rules and SSRF / redirect policy for `plugin:http`.
 pub const HttpScope = http.HttpScope;
+/// Live PureZig `std.http.Client` transport for `plugin:http` (never follows redirects itself).
+pub const StdHttpTransport = http.StdHttpTransport;
 /// `plugin:updater|*` commands (opt-in).
 pub const UpdaterCommands = updater.UpdaterCommands;
 /// Runtime state for `plugin:updater` (manifest endpoints, public key, transport).
 pub const UpdaterState = updater.UpdaterState;
+/// Live PureZig `std.http.Client` download transport for `plugin:updater`.
+pub const StdUpdaterTransport = updater.StdUpdaterTransport;
+/// Atomic temp-file-then-rename on-disk installer for `plugin:updater`.
+pub const AtomicFileInstaller = updater.AtomicFileInstaller;
 /// `plugin:deep-link|*` commands (opt-in).
 pub const DeepLinkCommands = deep_link.DeepLinkCommands;
 /// Runtime state for `plugin:deep-link` (scheme allowlist, pending URLs).
