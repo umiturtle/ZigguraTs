@@ -2,7 +2,7 @@
 
 - **Status**: Accepted
 - **Date**: 2026-12-03
-- **Related**: [`../tasks/M6-21-opt-in-sql-and-mobile-adr.md`](../tasks/M6-21-opt-in-sql-and-mobile-adr.md) /
+- **Related**: [`../tasks/archive/M6-21-opt-in-sql-and-mobile-adr.md`](../tasks/archive/M6-21-opt-in-sql-and-mobile-adr.md) /
   [`0008-overlay-embedding-and-c-abi.md`](0008-overlay-embedding-and-c-abi.md) /
   [`../architecture/tauri-feature-gap.md`](../architecture/tauri-feature-gap.md)
 

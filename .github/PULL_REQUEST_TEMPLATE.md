@@ -15,7 +15,7 @@ Closes #<issue>
 ## Branch model
 
 The branch names are validated by `bash scripts/gitflow.sh --check <name>` and CI runs its
-`--self-test` and `--check-pr-base` tables on every push and PR. Pick the base that matches the
+`--self-test`, `--check-pr-base`, and `--check-pr-issue` tables on every push and PR. Pick the base that matches the
 source branch:
 
 | Source | PR base |
@@ -27,6 +27,7 @@ source branch:
 
 - [ ] Source branch name is valid (`bash scripts/gitflow.sh --check <name>`)
 - [ ] PR base matches the table above (`bash scripts/gitflow.sh --check-pr-base <base> <head>`)
+- [ ] PR links a tracked issue via `Closes #<issue>` / `Fixes #<issue>` / `Resolves #<issue>` / `Refs #<issue>` (`--check-pr-issue`)
 - [ ] No `AGENTS.md` / `docs/roadmap/milestones.md` checkbox was edited
 
 ## Checks

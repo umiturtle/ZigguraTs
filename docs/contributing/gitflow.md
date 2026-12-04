@@ -45,8 +45,8 @@ bash scripts/gitflow.sh --init
 ```bash
 bash scripts/gitflow.sh --check feature/window-state
 bash scripts/gitflow.sh --check release/0.1.1
-bash scripts/gitflow.sh                 # 現在のブランチと推奨 base を表示
-bash scripts/gitflow.sh --self-test     # CI が実行する命名テーブル
+bash scripts/gitflow.sh                              # 現在のブランチと推奨 base を表示
+bash scripts/gitflow.sh --self-test                  # CI が実行する命名・base・Issue 紐付けテーブル
 ```
 
 このスクリプトは**ブランチを作りません**。作るのは常にオーナーです。エージェントは
@@ -68,6 +68,17 @@ bash scripts/gitflow.sh --check-pr-base develop feature/window-state
 
 `main` へ直接 `feature/*` や `arena/*` を向ける PR は落ちます。次期リリースの変更は
 `develop` へ、公開版の修正は `release/*` / `hotfix/*` 経由で `main` へ入れます。
+
+## Issue 駆動開発と相互レビュー
+
+- すべての機能・修正 PR（`release/*` / `main` / `develop` のバックマージを除く）は追跡対象 Issue から着手し、PR 本文に `Closes #<issue>`、`Fixes #<issue>`、`Resolves #<issue>`、または `Refs #<issue>` を含めます。
+- `gitflow-pr-base` ジョブは `opened` / `synchronize` / `reopened` / `edited` の各イベントで `PR_BODY` を検証します:
+
+```bash
+PR_BODY="Closes #58" bash scripts/gitflow.sh --check-pr-issue feature/window-state
+```
+
+- [`docs/tasks/TEMPLATE.md`](../tasks/TEMPLATE.md) の `- **Issue**:`、`- **Author**:`、`- **Reviewer**:` を埋め、**作成者（Author）と別のエージェントまたは人間（Reviewer）** がレビュー・CI 確認を行います。作成者自身は自分の PR を承認・マージしません。
 
 ## リリース手順
 

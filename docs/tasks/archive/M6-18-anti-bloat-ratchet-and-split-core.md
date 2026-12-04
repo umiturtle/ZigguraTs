@@ -1,6 +1,6 @@
 # Task M6-18: Mechanical anti-bloat gate, task archive, and split of the RPC codec and window core
 
-- **Status**: `review`
+- **Status**: `done`
 - **Issue**: `#47`
 - **Branch**: `feature/anti-bloat-ratchet-and-split-core`
 - **PR Head**: `feature/anti-bloat-ratchet-and-split-core`

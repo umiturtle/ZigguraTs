@@ -1,6 +1,6 @@
 # Task M6-19: オプトインの PureZig プラグイン（`plugin:http` / `plugin:updater` / `plugin:deep-link`）
 
-- **Status**: `review` <!-- todo | in_progress | review | done | blocked -->
+- **Status**: `done` <!-- todo | in_progress | review | done | blocked -->
 - **Branch**: `feature/opt-in-http-updater-deeplink`
 - **PR Head**: `feature/opt-in-http-updater-deeplink`（base: `develop`）
 - **Issue**: #48

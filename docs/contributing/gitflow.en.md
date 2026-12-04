@@ -46,8 +46,8 @@ The keys are `gitflow.branch.master=main`, `gitflow.branch.develop=develop`,
 ```bash
 bash scripts/gitflow.sh --check feature/window-state
 bash scripts/gitflow.sh --check release/0.1.1
-bash scripts/gitflow.sh                 # current branch and its recommended base
-bash scripts/gitflow.sh --self-test     # the naming table CI runs
+bash scripts/gitflow.sh                              # current branch and its recommended base
+bash scripts/gitflow.sh --self-test                  # the naming, base and issue tables CI runs
 ```
 
 The script **never creates a branch** — that is always the owner's job. An agent can only point a
@@ -69,6 +69,17 @@ bash scripts/gitflow.sh --check-pr-base develop feature/window-state
 
 A PR that points `feature/*` or `arena/*` straight at `main` fails. Next-release work enters
 `develop`; fixes to a released version enter `main` through `release/*` or `hotfix/*`.
+
+## Issue-driven development and cross-review
+
+- Every feature or fix PR (excluding `release/*`, `main`, and `develop` back-merges) starts from a tracked GitHub issue and includes `Closes #<issue>`, `Fixes #<issue>`, `Resolves #<issue>`, or `Refs #<issue>` in the PR body.
+- `gitflow-pr-base` re-runs on `opened` / `synchronize` / `reopened` / `edited` events and checks `PR_BODY`:
+
+```bash
+PR_BODY="Closes #58" bash scripts/gitflow.sh --check-pr-issue feature/window-state
+```
+
+- Fill in `- **Issue**:`, `- **Author**:`, and `- **Reviewer**:` in [`docs/tasks/TEMPLATE.md`](../tasks/TEMPLATE.md) so a **different agent or human** reviews the diff and confirms CI before merge. The author never approves or merges their own PR.
 
 ## Cutting a release
 

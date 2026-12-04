@@ -2,7 +2,7 @@
   "schema": 1,
   "verified": {
     "date": "2026-12-04",
-    "commit": "9181fb2",
+    "commit": "3e71baf",
     "zts_version": "0.1.0",
     "zig_version": "0.17.1",
     "checks": [
@@ -58,15 +58,15 @@
       "ja": "docs/contributing/doc-sync.md",
       "en": "docs/contributing/doc-sync.en.md",
       "last_rewritten": "2026-10-21",
-      "ja_sha256": "27f0afae2cdb564780425c61b24748aad830d11afc349aba26279a33b14a9b0c",
-      "en_sha256": "001f7c303f38dc1a1962db865b9061bbcd6f9c20218d5da08a805f0a7bfff81e"
+      "ja_sha256": "0fe56198962a373d5c731eaba65a9c5083aee243cff6cf97b20ff99bc0445a57",
+      "en_sha256": "8745d7c5593a11e9116443e7ff18b3c7ce8397e16934ff9aab09c1a46c06152e"
     },
     {
       "ja": "docs/contributing/gitflow.md",
       "en": "docs/contributing/gitflow.en.md",
-      "last_rewritten": "2026-11-15",
-      "ja_sha256": "eaab5e38c13e96cb6be9c28335bb152abedfe050037c6b97bb7b5464924a561f",
-      "en_sha256": "7bb4f5b0c30865c4c660b777b9953a9ac93058ca01c685af63a28e4255ab7087"
+      "last_rewritten": "2026-12-04",
+      "ja_sha256": "7ecfabb95db4f02c94123fa0217b93ed5ab4729728e1866d997306e5254715bf",
+      "en_sha256": "4fbebba414c47861c979696fa9c5578bb3420e9ec33916a90a3c2118acfbd94f"
     },
     {
       "ja": "docs/contributing/jujutsu.md",

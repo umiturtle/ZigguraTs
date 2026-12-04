@@ -1,6 +1,6 @@
 # Task M6-22: Split the docsite god-files
 
-- **Status**: `review`
+- **Status**: `done`
 - **Issue**: #52
 - **Branch**: `feature/split-docsite-god-files`
 - **PR Head**: `feature/split-docsite-god-files` (base: `develop`)
