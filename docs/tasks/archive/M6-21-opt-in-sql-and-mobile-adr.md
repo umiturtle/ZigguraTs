@@ -1,6 +1,6 @@
 # Task M6-21: オプトイン `plugin:sql` とモバイル薄型シェル ADR
 
-- **Status**: `review` <!-- todo | in_progress | review | done | blocked -->
+- **Status**: `done` <!-- todo | in_progress | review | done | blocked -->
 - **Branch**: `feature/opt-in-sql-and-mobile-adr`
 - **PR Head**: `feature/opt-in-sql-and-mobile-adr`（base: `develop`）
 - **Issue**: #51

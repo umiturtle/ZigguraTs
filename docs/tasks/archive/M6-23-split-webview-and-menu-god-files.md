@@ -1,6 +1,6 @@
 # Task M6-23: Split the webview backends and the menu plugin into focused files
 
-- **Status**: `review`
+- **Status**: `done`
 - **Issue**: `#53`
 - **Branch**: `feature/split-webview-and-menu-god-files`
 - **PR Head**: `feature/split-webview-and-menu-god-files`

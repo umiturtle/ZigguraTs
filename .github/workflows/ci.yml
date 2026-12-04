@@ -12,6 +12,7 @@ on:
       # their `arena/*` ref coexists with the human-owned branch model above.
       - "arena/**"
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   workflow_dispatch:
 
 concurrency:
@@ -1012,3 +1013,8 @@ jobs:
 
       - name: Validate the PR base against the branch model
         run: bash scripts/gitflow.sh --check-pr-base "${{ github.base_ref }}" "${{ github.head_ref }}"
+
+      - name: Validate the PR links a tracked issue
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: bash scripts/gitflow.sh --check-pr-issue "${{ github.head_ref }}"

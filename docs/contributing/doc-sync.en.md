@@ -19,7 +19,7 @@ version was verified consistent with the implementation. The source of truth is
 
 - **Verified version**: `ziggurats 0.1.0` / Zig `0.17.1`
 - **Verified on**: `2026-12-04`
-- **Base commit**: `9181fb2` (HEAD when verification began; the sha256 below identifies the implementation)
+- **Base commit**: `3e71baf` (HEAD when verification began; the sha256 below identifies the implementation)
 - **Verified with**: `python3 scripts/check-docs.py` · `python3 scripts/gen-framework-tutorials.py --check` · `./zigw docs-check` · `./zigw quick-test` · `./zigw test -Mroot=src/cli/mod.zig` · `./zigw fmt --check src/ build.zig build.zig.zon`
 - **Implementation hash**: `3d1c53d259d494ba04a6d6167b740d6c29284d697f44a5e0a8d834a10e75ee8a`
 
@@ -33,7 +33,7 @@ Implementation files compared: `build.zig`, `build.zig.zon`, `src/cli/args.zig`,
 | `docs/INDEX.md` | `docs/INDEX.en.md` | 2026-12-04 | 0.1.0 |
 | `docs/contributing/README.md` | `docs/contributing/README.en.md` | 2026-12-03 | 0.1.0 |
 | `docs/contributing/doc-sync.md` | `docs/contributing/doc-sync.en.md` | 2026-10-21 | 0.1.0 |
-| `docs/contributing/gitflow.md` | `docs/contributing/gitflow.en.md` | 2026-11-15 | 0.1.0 |
+| `docs/contributing/gitflow.md` | `docs/contributing/gitflow.en.md` | 2026-12-04 | 0.1.0 |
 | `docs/contributing/jujutsu.md` | `docs/contributing/jujutsu.en.md` | 2026-11-15 | 0.1.0 |
 | `docs/contributing/repository-map.md` | `docs/contributing/repository-map.en.md` | 2026-10-21 | 0.1.0 |
 | `docs/contributing/troubleshooting.md` | `docs/contributing/troubleshooting.en.md` | 2026-12-03 | 0.1.0 |

@@ -88,7 +88,7 @@ echo ""
 
 echo "--- [4] Parallel Agents Radar (Remote Branches & Open PRs) ---"
 git fetch --prune --quiet origin 2>/dev/null || echo "  (offline: showing cached remote refs)"
-for ref in $(git for-each-ref --format='%(refname:short)' refs/remotes/origin/ | grep -vE 'origin/(HEAD|main|ci-cache)' || true); do
+for ref in $(git for-each-ref --format='%(refname:short)' refs/remotes/origin/ | grep -vE '^origin$|origin/(HEAD|main|develop|ci-cache)' || true); do
   bname="${ref#origin/}"
   last_msg="$(git log -1 --format='%h %cr: %s' "$ref" 2>/dev/null || true)"
   b_tasks="$(git diff --name-only "${BASE_REF}...${ref}" -- 'docs/tasks/*.md' 'src/' 2>/dev/null | tr '\n' ' ' || true)"

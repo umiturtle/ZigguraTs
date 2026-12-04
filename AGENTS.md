@@ -53,9 +53,10 @@ python3 scripts/check-file-sizes.py   # 1 ファイル 800 行上限（§2.3-5�
 4. **コード側の衝突最小化ルール**:
    - 各モジュールは `src/<module>/mod.zig` 以下に自己完結させ、単体テストもモジュール内から走らせるように書く。
    - 共有ファイル（`build.zig` / `src/root.zig`）への変更は最小限の 1 エントリ追加に留め、アルファベット順を維持する。
-5. **gitflow に沿った PR**:
+5. **gitflow + Issue 駆動に沿った PR**:
+   - すべての変更は GitHub Issue から着手し、`docs/tasks/<ID>-<slug>.md` に `- **Issue**: #<number>`、`- **Author**:`、および **別のエージェント/人による** `- **Reviewer**:` を記録する（作成者自身は承認・マージしない）。
    - セッションの `arena/<session>` ブランチはそのまま残し、PR を出すときに **`feature/<slug>` を 1 本だけ** 切って push する（`git switch -c feature/<slug>` はセッション branch からのみ）。
-   - PR の base は `develop`。`bash scripts/gitflow.sh --check-pr-base develop feature/<slug>` と CI の `gitflow-pr-base` が同じ表で検証する。詳細は [`docs/contributing/gitflow.md`](docs/contributing/gitflow.md)。
+   - PR の base は `develop`、PR 本文には `Closes #<issue>` / `Fixes #<issue>` / `Resolves #<issue>` / `Refs #<issue>` を必ず含める。`bash scripts/gitflow.sh --check-pr-base develop feature/<slug>` と `bash scripts/gitflow.sh --check-pr-issue feature/<slug>`、および CI の `gitflow-pr-base` が検証する。詳細は [`docs/contributing/gitflow.md`](docs/contributing/gitflow.md)。
 
 ---
 

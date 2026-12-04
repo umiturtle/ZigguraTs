@@ -1,6 +1,6 @@
 # Task M6-20: Deep Adversarial Bug Hunt, Dead-Code Cleanup, & Fuzz/Boundary Hardening
 
-- **Status**: `review`
+- **Status**: `done`
 - **Issue**: #49
 - **Branch**: `feature/deep-bug-hunt-and-fuzz-hardening`
 - **PR Head**: `feature/deep-bug-hunt-and-fuzz-hardening`
