@@ -38,7 +38,7 @@ The [chooser hub](frameworks.md) lists every real example and live demo.
 | OS | Linux (GTK3 + WebKit2GTK 4.1), macOS, Windows |
 
 ```bash
-zts version      # zts 0.1.0
+zts version      # zts 0.2.0
 zts doctor       # "all checks passed" means you are ready
 ```
 
@@ -201,7 +201,7 @@ zts build --frontend-only          # re-embed web/ only
 
 ```text
 $ zts doctor
-zts 0.1.0
+zts 0.2.0
   checkout     /home/you/Z-Ts
   z_ts         present
   zig          /tmp/zts-toolchains/zig/zig

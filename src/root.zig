@@ -14,7 +14,7 @@
 
 const std = @import("std");
 
-pub const version = std.SemanticVersion{ .major = 0, .minor = 1, .patch = 0 };
+pub const version = std.SemanticVersion{ .major = 0, .minor = 2, .patch = 0 };
 
 pub const foundation = @import("zts_foundation");
 pub const web = @import("zts_web");
@@ -35,7 +35,8 @@ pub const DesktopRuntime = app_runtime.DesktopRuntime;
 
 test "z_ts scaffold version & unified nominal Handle identity across standalone modules" {
     try std.testing.expectEqual(@as(usize, 0), version.major);
-    try std.testing.expectEqual(@as(usize, 1), version.minor);
+    try std.testing.expectEqual(@as(usize, 2), version.minor);
+    try std.testing.expectEqual(@as(usize, 0), version.patch);
     comptime {
         std.debug.assert(foundation.Handle(.window) == core.WindowId);
         std.debug.assert(foundation.Handle(.window) == rpc.Handle(.window));
