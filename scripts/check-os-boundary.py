@@ -387,16 +387,45 @@ def extra_fields() -> list[str]:
     return fields
 
 
-def apply_extras_body(path: str) -> str:
-    text = read_text(os.path.join(REPO_ROOT, path))
-    match = re.search(r"pub fn applyWindowExtras\s*\(", text)
+WEBVIEW_BACKENDS = ("src/webview/linux.zig", "src/webview/macos.zig", "src/webview/windows.zig")
+BACKEND_METHOD_ALIAS_RE = re.compile(
+    r"^[ \t]*pub const (?P<method>[A-Za-z_]\w*)\s*=\s*(?P<module>[A-Za-z_]\w*)\s*\.\s*(?P=method)\s*;",
+    re.M,
+)
+
+
+def backend_files(entry: str) -> set[str]:
+    """Follow imports to the backend's own siblings, not shared modules or other OSes."""
+    prefix = entry.removesuffix(IMPORT_SUFFIX) + "_"
+    files = {path for path in owned_files(entry) if path == entry or path.startswith(prefix)}
+    # This portable utility namespace is exported independently of the native Windows backend.
+    files.discard("src/webview/windows_util.zig")
+    return files
+
+
+def apply_extras_body(entry: str) -> str:
+    full = os.path.join(REPO_ROOT, entry)
+    if not os.path.isfile(full):
+        return ""
+    text = read_text(full)
+    code = sanitize(text)
+    # Split backends bind their public method to the implementation in a sibling. Follow that
+    # specific import rather than accepting any function of that name in the backend's files.
+    alias = next((m for m in BACKEND_METHOD_ALIAS_RE.finditer(code) if m["method"] == "applyWindowExtras"), None)
+    if alias:
+        imported = re.search(r'^[ \t]*const ' + re.escape(alias["module"]) + r'\s*=\s*@import\("([^"]+)"\);', text, re.M)
+        if not imported:
+            return ""
+        path = resolve_file_import(entry, imported[1])
+        if path is None or path not in backend_files(entry):
+            return ""
+        code = sanitize(read_text(os.path.join(REPO_ROOT, path)))
+
+    match = re.search(r"\bpub fn applyWindowExtras\s*\(", code)
     if not match:
         return ""
-    brace = text.find("{", match.end())
-    if brace < 0:
-        return ""
-    block = brace_block(text, brace)
-    return "" if block is None else text[block[0]:block[1]]
+    block = brace_block(code, match.end())
+    return "" if block is None else code[block[0]:block[1]]
 
 
 # Fields that are bookkeeping, not OS requests: `centered` / `devtools_open` record what the
@@ -407,21 +436,18 @@ NOOP_EXEMPT = {"centered", "devtools_open"}
 def noop_findings() -> list[tuple[str, str, str]]:
     fields = [f for f in extra_fields() if f not in NOOP_EXEMPT]
     findings: list[tuple[str, str, str]] = []
-    for backend in ("src/webview/linux.zig", "src/webview/macos.zig", "src/webview/windows.zig"):
+    for backend in WEBVIEW_BACKENDS:
         body = apply_extras_body(backend)
         if not body:
             findings.append(("silent-noop", backend, "no applyWindowExtras implementation"))
             continue
         for field in fields:
-            if not re.search(r"\b" + re.escape(field) + r"\b", body):
+            if not re.search(rf"\bextras\s*\.\s*{re.escape(field)}\b", body):
                 findings.append(("silent-noop", backend, f"field '{field}' is never read"))
     return findings
 
 
-PUB_FN_SCAN = (
-    "src/webview/linux.zig",
-    "src/webview/macos.zig",
-    "src/webview/windows.zig",
+PLUGIN_BACKEND_FILES = (
     "src/tauri/dialog/native_gtk.zig",
     "src/tauri/dialog/native_macos.zig",
     "src/tauri/dialog/native_windows.zig",
@@ -452,13 +478,20 @@ def all_sources() -> dict[str, str]:
 
 def dead_public_fn_findings(sources: dict[str, str]) -> list[tuple[str, str, str]]:
     findings: list[tuple[str, str, str]] = []
-    for rel in PUB_FN_SCAN:
+    scan = set(PLUGIN_BACKEND_FILES)
+    references = sources.copy()
+    for backend in WEBVIEW_BACKENDS:
+        scan.update(backend_files(backend))
+        if backend in references:
+            # A facade's alias preserves the public name but is not itself a consumer.
+            references[backend] = BACKEND_METHOD_ALIAS_RE.sub("", references[backend])
+    for rel in sorted(scan):
         if rel not in sources:
             continue
         for name in PUB_FN_RE.findall(sources[rel]):
             occurrences = 0
             pattern = re.compile(r"\b" + re.escape(name) + r"\b")
-            for text in sources.values():
+            for text in references.values():
                 occurrences += len(pattern.findall(text))
             if occurrences <= 1:
                 findings.append(("dead-public-fn", rel, f"pub fn {name}() is never referenced"))
@@ -536,6 +569,50 @@ SELF_TEST_FILES = {
     "mods/string.zig": "",
 }
 
+# An unbound implementation or a comment must not mask a missing native field read.
+SELF_TEST_SPLIT_FILES = {
+    "src/core/window_extras.zig": (
+        "pub const WindowExtrasSnapshot = struct {\n"
+        "    enabled: bool,\n"
+        "    theme: u8,\n"
+        "};\n"
+    ),
+    "src/webview/linux.zig": """
+        const window = @import("linux_window.zig");
+        const unused = @import("linux_unused.zig");
+        pub const applyWindowExtras = window.applyWindowExtras;
+    """,
+    "src/webview/linux_window.zig": """
+        pub fn applyWindowExtras(extras: WindowExtrasSnapshot) void {
+            _ = extras.theme;
+            // extras.enabled
+        }
+        pub fn unusedOperation() void {}
+    """,
+    "src/webview/linux_unused.zig": """
+        pub fn applyWindowExtras(extras: WindowExtrasSnapshot) void {
+            _ = extras.enabled;
+            _ = extras.theme;
+        }
+    """,
+    "src/webview/macos.zig": """
+        pub fn applyWindowExtras(extras: WindowExtrasSnapshot) void {
+            _ = extras.enabled;
+            _ = extras.theme;
+        }
+    """,
+    "src/webview/windows.zig": """
+        const window = @import("windows_window.zig");
+        pub const applyWindowExtras = window.applyWindowExtras;
+    """,
+    "src/webview/windows_window.zig": """
+        pub fn applyWindowExtras(extras: WindowExtrasSnapshot) void {
+            _ = extras.enabled;
+            _ = extras.theme;
+        }
+    """,
+}
+
 
 def self_test() -> int:
     # Lexer: comments and strings must not become edges.
@@ -548,7 +625,7 @@ def self_test() -> int:
     # Ownership: two roots reaching the same file is an error.
     tmp = tempfile.mkdtemp(prefix="zts-os-boundary-")
     try:
-        for rel, body in SELF_TEST_FILES.items():
+        for rel, body in (SELF_TEST_FILES | SELF_TEST_SPLIT_FILES).items():
             full = os.path.join(tmp, rel)
             os.makedirs(os.path.dirname(full), exist_ok=True)
             with open(full, "w", encoding="utf-8") as fh:
@@ -561,6 +638,8 @@ def self_test() -> int:
         REPO_ROOT = tmp
         try:
             findings = module_ownership_findings()
+            noops = noop_findings()
+            dead_fns = dead_public_fn_findings(all_sources())
         finally:
             REPO_ROOT = old_root
         keys = {key(*f) for f in findings}
@@ -570,10 +649,16 @@ def self_test() -> int:
         if any("commented.zig" in k or "string.zig" in k for k in keys):
             print(f"ERR self-test phantom import in comments/strings: {sorted(keys)!r}")
             return 1
+        if noops != [("silent-noop", "src/webview/linux.zig", "field 'enabled' is never read")]:
+            print(f"ERR self-test split backend field findings = {noops!r}")
+            return 1
+        if dead_fns != [("dead-public-fn", "src/webview/linux_window.zig", "pub fn unusedOperation() is never referenced")]:
+            print(f"ERR self-test split backend operation findings = {dead_fns!r}")
+            return 1
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
-    print("OK os-boundary self-test cases=2")
+    print("OK os-boundary self-test cases=4")
     return 0
 
 

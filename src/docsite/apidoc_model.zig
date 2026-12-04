@@ -65,7 +65,9 @@ pub const Audience = enum { user, internal };
 const internal_modules = [_][]const u8{
     // Hand-written FFI tables: every line is a `extern fn` or a `*const fn` signature.
     "gtk_bindings.zig",
+    "macos_bindings.zig",
     "win32.zig",
+    "win32_appearance.zig",
     "webview2_com.zig",
     "webview2_loader.zig",
     "windows_util.zig",
@@ -73,8 +75,17 @@ const internal_modules = [_][]const u8{
     // documented entry point is `mod.zig` (`Engine` + `BackendKind`); their fields are native handles
     // (`*GtkWidget`, `*ICoreWebView2`, …) that no reader sets by hand.
     "linux.zig",
+    "linux_scheme.zig",
+    "linux_window.zig",
+    "linux_window_state.zig",
     "macos.zig",
+    "macos_window.zig",
     "windows.zig",
+    "windows_capture.zig",
+    "windows_scheme.zig",
+    "windows_webview2.zig",
+    "windows_window.zig",
+    "windows_window_extras.zig",
 };
 
 /// Classifies a source path: contract tests and the files in `internal_modules` are `.internal`.

@@ -9,8 +9,8 @@
 //! Everything here is `extern "user32"` / `"kernel32"` / … so the linker resolves the DLL imports
 //! directly: **no import library, no `windows.lib` shim, no `libc`**.
 //!
-//! The file is compiled on every OS (the declarations are inert), but the `comptime` guard at the
-//! bottom keeps accidental non-Windows *use* of the helpers out of the build.
+//! The ABI declarations are inert on other OSes, so the UTF-16 and message helpers can be tested
+//! on any host. Appearance, icon and taskbar bindings live in `win32_appearance.zig`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -27,31 +27,55 @@ const builtin = @import("builtin");
 /// only consumer is the Windows backend (`windows.zig`), which is itself Windows-only at runtime.
 pub const CC: std.builtin.CallingConvention = if (builtin.os.tag == .windows) .winapi else .c;
 
+/// A Win32 Boolean (`0` = false, nonzero = true).
 pub const BOOL = i32;
+/// Canonical true value for `BOOL` parameters.
 pub const TRUE: BOOL = 1;
+/// False value for `BOOL` parameters.
 pub const FALSE: BOOL = 0;
 
+/// Unsigned 32-bit SDK integer.
 pub const UINT = u32;
+/// Unsigned 32-bit SDK word.
 pub const DWORD = u32;
+/// Unsigned 32-bit SDK long.
 pub const ULONG = u32;
+/// Signed 32-bit SDK long.
 pub const LONG = i32;
+/// 16-bit identifier from a registered class or atom table.
 pub const ATOM = u16;
+/// Unsigned pointer-width window-message argument.
 pub const WPARAM = usize;
+/// Signed pointer-width window-message argument.
 pub const LPARAM = isize;
+/// Pointer-width result of a window procedure.
 pub const LRESULT = isize;
+/// COM success or failure code.
 pub const HRESULT = i32;
+/// Registry operation status code.
 pub const LSTATUS = i32;
 
+/// Module instance handle.
 pub const HINSTANCE = *anyopaque;
+/// Loaded module handle.
 pub const HMODULE = *anyopaque;
+/// Native window handle.
 pub const HWND = *anyopaque;
+/// Icon handle.
 pub const HICON = *anyopaque;
+/// Cursor handle.
 pub const HCURSOR = *anyopaque;
+/// GDI brush handle.
 pub const HBRUSH = *anyopaque;
+/// Native menu handle.
 pub const HMENU = *anyopaque;
+/// Registry key handle.
 pub const HKEY = *anyopaque;
+/// Generic kernel object handle.
 pub const HANDLE = *anyopaque;
+/// Device context handle.
 pub const HDC = *anyopaque;
+/// Global memory object handle.
 pub const HGLOBAL = *anyopaque;
 
 /// `LPCWSTR`
@@ -59,224 +83,262 @@ pub const W = [*:0]const u16;
 /// `LPWSTR` (caller-owned UTF-16 buffer)
 pub const WStr = [*:0]u16;
 
+/// Registry success status.
 pub const ERROR_SUCCESS: LSTATUS = 0;
+/// Registry type for an ordinary string.
 pub const REG_SZ: DWORD = 1;
+/// Registry type for an environment-expandable string.
 pub const REG_EXPAND_SZ: DWORD = 2;
+/// Registry type for a 32-bit integer.
 pub const REG_DWORD: DWORD = 4;
+/// Access mask for reading registry values.
 pub const KEY_QUERY_VALUE: DWORD = 0x0001;
+/// Selects the 32-bit registry view.
 pub const KEY_WOW64_32KEY: DWORD = 0x0200;
+/// Selects the 64-bit registry view.
 pub const KEY_WOW64_64KEY: DWORD = 0x0100;
+/// Root of the current user's registry hive.
 pub const HKEY_CURRENT_USER: HKEY = @ptrFromInt(0x8000_0001);
+/// Root of the machine-wide registry hive.
 pub const HKEY_LOCAL_MACHINE: HKEY = @ptrFromInt(0x8000_0002);
+/// Failure result from `GetFileAttributesW`.
 pub const INVALID_FILE_ATTRIBUTES: DWORD = 0xFFFF_FFFF;
+/// All-ones handle sentinel used for failed handle lookups.
 pub const INVALID_HANDLE_VALUE: HANDLE = @ptrFromInt(@as(usize, @bitCast(@as(isize, -1))));
 
+/// Searches for dependencies relative to the loaded module's path.
 pub const LOAD_WITH_ALTERED_SEARCH_PATH: DWORD = 0x0000_0008;
+/// Looks up a module without incrementing its reference count.
 pub const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: DWORD = 0x0000_0002;
 
 // ---------------------------------------------------------------------------
 // Window messages, styles & flags (only what the backend touches)
 // ---------------------------------------------------------------------------
 
+/// Window creation notification.
 pub const WM_CREATE = 0x0001;
+/// Window destruction notification.
 pub const WM_DESTROY = 0x0002;
+/// Window move notification.
 pub const WM_MOVE = 0x0003;
+/// Window resize or show-state notification.
 pub const WM_SIZE = 0x0005;
+/// Window activation change.
 pub const WM_ACTIVATE = 0x0006;
+/// Keyboard focus entered the window.
 pub const WM_SETFOCUS = 0x0007;
+/// Keyboard focus left the window.
 pub const WM_KILLFOCUS = 0x0008;
+/// Request to close a window.
 pub const WM_CLOSE = 0x0010;
+/// Request to exit the thread's message loop.
 pub const WM_QUIT = 0x0012;
+/// Request to paint the client area.
 pub const WM_PAINT = 0x000F;
+/// Request to erase the client background.
 pub const WM_ERASEBKGND = 0x0014;
+/// Request to select the cursor over this window.
 pub const WM_SETCURSOR = 0x0020;
+/// Requests tracking-size limits from the window procedure.
 pub const WM_GETMINMAXINFO = 0x0024;
+/// The first creation callback, carrying `CREATESTRUCTW`.
 pub const WM_NCCREATE = 0x0081;
+/// Final destruction callback for the HWND.
 pub const WM_NCDESTROY = 0x0082;
+/// Requests client-area bounds for a window frame.
 pub const WM_NCCALCSIZE = 0x0083;
+/// Asks which part of the window contains the cursor.
 pub const WM_NCHITTEST = 0x0084;
+/// Left button pressed in the non-client area.
 pub const WM_NCLBUTTONDOWN = 0x00A1;
+/// Notifies a window of a new DPI and suggests bounds.
 pub const WM_DPICHANGED = 0x02E0;
+/// Enters the system's modal move or resize loop.
 pub const WM_ENTERSIZEMOVE = 0x0231;
+/// Leaves the system's modal move or resize loop.
 pub const WM_EXITSIZEMOVE = 0x0232;
+/// Requests the desired size before applying a new DPI.
 pub const WM_GETDPISCALEDSIZE = 0x02E4;
-pub const WM_SETICON = 0x0080;
 
-/// `WM_SETICON` slots: the small (title-bar / task-switcher) and big (Alt-Tab) icon.
-pub const ICON_SMALL: WPARAM = 0;
-pub const ICON_BIG: WPARAM = 1;
-
+/// Base style for an overlapped window.
 pub const WS_OVERLAPPED = 0x0000_0000;
+/// Popup window style.
 pub const WS_POPUP = 0x8000_0000;
+/// Host-owned child window style.
 pub const WS_CHILD = 0x4000_0000;
+/// Starts or marks a window as minimized.
 pub const WS_MINIMIZE = 0x2000_0000;
+/// Marks the window as visible.
 pub const WS_VISIBLE = 0x1000_0000;
+/// Disables input for the window.
 pub const WS_DISABLED = 0x0800_0000;
+/// Clips drawing to avoid overlapping sibling HWNDs.
 pub const WS_CLIPSIBLINGS = 0x0400_0000;
+/// Excludes child HWNDs from the parent's paint region.
 pub const WS_CLIPCHILDREN = 0x0200_0000;
+/// Starts or marks a window as maximized.
 pub const WS_MAXIMIZE = 0x0100_0000;
+/// Shows the title bar and its border.
 pub const WS_CAPTION = 0x00C0_0000;
+/// Gives the window a thin border.
 pub const WS_BORDER = 0x0080_0000;
+/// Provides a system menu on the title bar.
 pub const WS_SYSMENU = 0x0008_0000;
+/// Gives the window a resizable frame.
 pub const WS_THICKFRAME = 0x0004_0000;
+/// Adds a minimize button.
 pub const WS_MINIMIZEBOX = 0x0002_0000;
+/// Adds a maximize button.
 pub const WS_MAXIMIZEBOX = 0x0001_0000;
 
+/// Keeps the window above non-topmost windows.
 pub const WS_EX_TOPMOST = 0x0000_0008;
+/// Paints after sibling windows; used with a layered style for click-through.
 pub const WS_EX_TRANSPARENT = 0x0000_0020;
+/// Forces a visible toplevel into the taskbar.
 pub const WS_EX_APPWINDOW = 0x0004_0000;
+/// Enables layered-window compositing.
 pub const WS_EX_LAYERED = 0x0008_0000;
+/// Suppresses the compositor's redirection surface.
 pub const WS_EX_NOREDIRECTIONBITMAP = 0x0020_0000;
 
+/// Standard decorated and resizable toplevel style.
 pub const WS_OVERLAPPEDWINDOW = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+/// Popup style with a border and system menu.
 pub const WS_POPUPWINDOW = WS_POPUP | WS_BORDER | WS_SYSMENU;
 
+/// Hides the window.
 pub const SW_HIDE = 0;
+/// Shows and activates the window at its restored size.
 pub const SW_SHOWNORMAL = 1;
+/// Activates the window and shows it minimized.
 pub const SW_SHOWMINIMIZED = 2;
+/// Shows the window maximized.
 pub const SW_MAXIMIZE = 3;
+/// Shows the window in its current size and position.
 pub const SW_SHOW = 5;
+/// Minimizes the window and activates the next one.
 pub const SW_MINIMIZE = 6;
+/// Shows the restored window and activates it.
 pub const SW_RESTORE = 9;
 
+/// Index of the regular window style bits.
 pub const GWL_STYLE: i32 = -16;
+/// Index of the extended window style bits.
 pub const GWL_EXSTYLE: i32 = -20;
+/// Index of the caller-owned pointer-sized window data.
 pub const GWLP_USERDATA: i32 = -21;
+/// Index of the window procedure pointer.
 pub const GWLP_WNDPROC: i32 = -4;
 
 /// `HWND_TOP` is the null handle (`0`), which Zig's non-optional pointers cannot express.
 pub const HWND_TOP: ?HWND = null;
+/// Z-order marker for the topmost band.
 pub const HWND_TOPMOST: HWND = @ptrFromInt(@as(usize, @bitCast(@as(isize, -1))));
+/// Removes the window from the topmost band.
 pub const HWND_NOTOPMOST: HWND = @ptrFromInt(@as(usize, @bitCast(@as(isize, -2))));
 
-/// `SetWindowDisplayAffinity` values (Windows 7+ / Windows 10 2004+).
+/// Z-order marker for the bottom of the window stack.
 pub const HWND_BOTTOM: HWND = @ptrFromInt(1);
+/// Uses the tool-window presentation, omitting the taskbar button.
 pub const WS_EX_TOOLWINDOW: DWORD = 0x0000_0080;
+/// Removes window display-affinity restrictions.
 pub const WDA_NONE: DWORD = 0x0000_0000;
+/// Excludes the window from capture on supported Windows versions.
 pub const WDA_EXCLUDEFROMCAPTURE: DWORD = 0x0000_0011;
 
+/// Preserves the current window size.
 pub const SWP_NOSIZE = 0x0001;
+/// Preserves the current window position.
 pub const SWP_NOMOVE = 0x0002;
+/// Preserves the current z-order position.
 pub const SWP_NOZORDER = 0x0004;
+/// Does not focus the window when moving or resizing it.
 pub const SWP_NOACTIVATE = 0x0010;
+/// Recomputes the non-client frame even without a size change.
 pub const SWP_FRAMECHANGED = 0x0020;
+/// Shows the window as part of `SetWindowPos`.
 pub const SWP_SHOWWINDOW = 0x0040;
 
+/// Peeks at a message but leaves it in the queue.
 pub const PM_NOREMOVE = 0x0000;
+/// Consumes the peeked message.
 pub const PM_REMOVE = 0x0001;
+/// Wait mask covering all message-queue input categories.
 pub const QS_ALLINPUT = 0x04FF;
+/// Wakes for queued input even when previously observed.
 pub const MWMO_INPUTAVAILABLE = 0x0004;
+/// First signaled object in a wait result.
 pub const WAIT_OBJECT_0 = 0;
+/// The wait expired before any object was signaled.
 pub const WAIT_TIMEOUT = 258;
 
+/// Redraws the entire window after a height change.
 pub const CS_VREDRAW = 0x0001;
+/// Redraws the entire window after a width change.
 pub const CS_HREDRAW = 0x0002;
+/// Gives each window in the class its own device context.
 pub const CS_OWNDC = 0x0020;
-pub const IDC_ARROW: usize = 32512;
-/// Cursor identities for `LoadCursorW` (`winuser.h` `IDC_*`). `CROSS` is `IDC_CROSS` (32515),
-/// while `IDC_SIZENWSE`/`IDC_SIZENESW` cover the diagonal resize arrows tao maps.
-pub const IDC_IBEAM: usize = 32513;
-pub const IDC_WAIT: usize = 32514;
-pub const IDC_CROSS: usize = 32515;
-pub const IDC_SIZENWSE: usize = 32642;
-pub const IDC_SIZENESW: usize = 32643;
-pub const IDC_SIZEWE: usize = 32644;
-pub const IDC_SIZENS: usize = 32645;
-pub const IDC_SIZEALL: usize = 32646;
-pub const IDC_NO: usize = 32648;
-pub const IDC_HAND: usize = 32649;
-pub const IDC_APPSTARTING: usize = 32650;
-pub const IDC_HELP: usize = 32651;
-pub const COLOR_WINDOW = 5;
 
+/// Lets Win32 choose the initial position or size.
 pub const CW_USEDEFAULT: i32 = @bitCast(@as(u32, 0x8000_0000));
+/// Primary monitor width in pixels.
 pub const SM_CXSCREEN = 0;
+/// Primary monitor height in pixels.
 pub const SM_CYSCREEN = 1;
-pub const SM_CXSMICON = 49;
-pub const SM_CYSMICON = 50;
 
-/// `FlashWindowEx` flags (`winuser.h`).
-pub const FLASHW_STOP: u32 = 0x0000;
-pub const FLASHW_CAPTION: u32 = 0x0001;
-pub const FLASHW_TRAY: u32 = 0x0002;
-pub const FLASHW_ALL: u32 = FLASHW_CAPTION | FLASHW_TRAY;
-pub const FLASHW_TIMER: u32 = 0x0004;
-pub const FLASHW_TIMERNOFG: u32 = 0x000C;
-
-/// `ITaskbarList3` progress states (`shobjidl_core.h` `TBPFLAG`).
-pub const TBPF_NOPROGRESS: i32 = 0x0;
-pub const TBPF_INDETERMINATE: i32 = 0x1;
-pub const TBPF_NORMAL: i32 = 0x2;
-pub const TBPF_ERROR: i32 = 0x4;
-pub const TBPF_PAUSED: i32 = 0x8;
-
-/// `CLSCTX_SERVER` — in-process, local and remote servers (used by `CoCreateInstance`).
-pub const CLSCTX_SERVER: DWORD = 0x15;
-
+/// Hit-test result for the client area.
 pub const HTCLIENT = 1;
+/// Hit-test result for the title bar.
 pub const HTCAPTION = 2;
-
-pub const LWA_ALPHA = 0x0000_0002;
-
-pub const DWMWA_USE_IMMERSIVE_DARK_MODE_OLD = 19;
-pub const DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
-pub const DWMWA_WINDOW_CORNER_PREFERENCE = 33;
-/// `DWMWA_SYSTEMBACKDROP_TYPE` (Windows 11 22H2+). Older builds reject the attribute, which the
-/// backend treats exactly like the dark-mode attribute: silently ignored.
-pub const DWMWA_SYSTEMBACKDROP_TYPE = 38;
-pub const DWMWCP_ROUND = 2;
-
-/// `DWM_SYSTEMBACKDROP_TYPE` values.
-pub const DWMSBT_AUTO = 0;
-pub const DWMSBT_NONE = 1;
-pub const DWMSBT_MAINWINDOW = 2;
-pub const DWMSBT_TRANSIENTWINDOW = 3;
-pub const DWMSBT_TABBEDWINDOW = 4;
-
-/// `ACCENT_STATE` for the undocumented-but-stable `SetWindowCompositionAttribute` accent policy.
-pub const ACCENT_DISABLED: u32 = 0;
-pub const ACCENT_ENABLE_BLURBEHIND: u32 = 3;
-/// `WINDOWCOMPOSITIONATTRIB::WCA_ACCENT_POLICY`.
-pub const WCA_ACCENT_POLICY: u32 = 19;
 
 /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`
 pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
 /// `PROCESS_PER_MONITOR_DPI_AWARE`
 pub const PROCESS_PER_MONITOR_DPI_AWARE: u32 = 2;
 
+/// Initializes COM for a single-threaded apartment.
 pub const COINIT_APARTMENTTHREADED: u32 = 0x2;
+/// Disables legacy OLE 1.0 DDE in this apartment.
 pub const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+/// COM was already initialized with an incompatible apartment model.
 pub const RPC_E_CHANGED_MODE: HRESULT = @bitCast(@as(u32, 0x8001_0106));
 
 // ---------------------------------------------------------------------------
 // Structs
 // ---------------------------------------------------------------------------
 
+/// A native point in the coordinate space defined by the API.
 pub const POINT = extern struct {
     x: i32 = 0,
     y: i32 = 0,
 };
 
+/// A native rectangle described by its four edges.
 pub const RECT = extern struct {
     left: i32 = 0,
     top: i32 = 0,
     right: i32 = 0,
     bottom: i32 = 0,
 
+    /// Returns the horizontal span of the rectangle.
     pub inline fn width(self: RECT) i32 {
         return self.right - self.left;
     }
 
+    /// Returns the vertical span of the rectangle.
     pub inline fn height(self: RECT) i32 {
         return self.bottom - self.top;
     }
 };
 
+/// Native extent with width and height.
 pub const SIZE = extern struct {
     cx: i32 = 0,
     cy: i32 = 0,
 };
 
+/// A message retrieved from a Win32 thread queue.
 pub const MSG = extern struct {
     hwnd: ?HWND = null,
     message: UINT = 0,
@@ -307,6 +369,7 @@ pub const CREATESTRUCTW = extern struct {
     dwExStyle: DWORD = 0,
 };
 
+/// Size and tracking limits passed to `WM_GETMINMAXINFO`.
 pub const MINMAXINFO = extern struct {
     ptReserved: POINT = .{},
     ptMaxSize: POINT = .{},
@@ -315,6 +378,7 @@ pub const MINMAXINFO = extern struct {
     ptMaxTrackSize: POINT = .{},
 };
 
+/// Unicode window class description.
 pub const WNDCLASSEXW = extern struct {
     cbSize: UINT = @sizeOf(WNDCLASSEXW),
     style: UINT = 0,
@@ -330,6 +394,7 @@ pub const WNDCLASSEXW = extern struct {
     hIconSm: ?HICON = null,
 };
 
+/// Native architecture, page and processor information.
 pub const SYSTEM_INFO = extern struct {
     processor_architecture: u16,
     reserved: u16,
@@ -344,199 +409,15 @@ pub const SYSTEM_INFO = extern struct {
     processor_revision: u16,
 };
 
-/// `FLASHWINFO` — parameter block for `FlashWindowEx`.
-pub const FLASHWINFO = extern struct {
-    cbSize: u32 = @sizeOf(FLASHWINFO),
-    hwnd: ?HWND = null,
-    dwFlags: u32 = 0,
-    uCount: u32 = 0,
-    dwTimeout: u32 = 0,
-};
-
-/// `MARGINS` — parameter block for `DwmExtendFrameIntoClientArea`.
-pub const MARGINS = extern struct {
-    cxLeftWidth: i32 = 0,
-    cxRightWidth: i32 = 0,
-    cyTopHeight: i32 = 0,
-    cyBottomHeight: i32 = 0,
-};
-
-/// `ACCENT_POLICY` — payload of `WCA_ACCENT_POLICY`. The API is undocumented but its layout has
-/// been stable since Windows 10; `SetWindowCompositionAttribute` is resolved dynamically so a
-/// missing export simply means "no blur" on that build.
-pub const ACCENT_POLICY = extern struct {
-    AccentState: u32 = ACCENT_DISABLED,
-    AccentFlags: u32 = 0,
-    GradientColor: u32 = 0,
-    AnimationId: u32 = 0,
-};
-
-/// `WINDOWCOMPOSITIONATTRIBDATA`.
-pub const WINDOWCOMPOSITIONATTRIBDATA = extern struct {
-    Attrib: u32 = WCA_ACCENT_POLICY,
-    pvData: ?*anyopaque = null,
-    cbData: usize = 0,
-};
-
-pub const SetWindowCompositionAttributeFn =
-    *const fn (HWND, *WINDOWCOMPOSITIONATTRIBDATA) callconv(CC) BOOL;
-
-/// `GUID` / `CLSID` / `IID` (`guiddef.h`). Same 128-bit layout as `com.Guid`; the COM constants
-/// below are spelled out as literals so no SDK header or import library is required.
-pub const GUID = extern struct {
-    d1: u32,
-    d2: u16,
-    d3: u16,
-    d4: [8]u8,
-};
-
-pub const CLSID_TaskbarList = GUID{
-    .d1 = 0x56FDF344,
-    .d2 = 0xFD6D,
-    .d3 = 0x11D0,
-    .d4 = .{ 0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90 },
-};
-
-pub const IID_ITaskbarList3 = GUID{
-    .d1 = 0xEA1AFB91,
-    .d2 = 0x9E28,
-    .d3 = 0x4B86,
-    .d4 = .{ 0x90, 0xE9, 0x9E, 0x9F, 0x8A, 0x5E, 0xEF, 0xAF },
-};
-
-/// `ITaskbarList3` (`shobjidl_core.h`), 21 vtable slots. Only the progress / overlay methods are
-/// typed; the rest keep the slot offsets ABI-exact.
-pub const ITaskbarList3 = extern struct {
-    vtable: *const VTable,
-
-    pub const VTable = extern struct {
-        QueryInterface: *const fn (*ITaskbarList3, *const GUID, *?*anyopaque) callconv(CC) HResult,
-        AddRef: *const fn (*ITaskbarList3) callconv(CC) u32,
-        Release: *const fn (*ITaskbarList3) callconv(CC) u32,
-        HrInit: *const fn (*ITaskbarList3) callconv(CC) HResult,
-        AddTab: *const fn (*ITaskbarList3, HWND) callconv(CC) HResult,
-        DeleteTab: *const fn (*ITaskbarList3, HWND) callconv(CC) HResult,
-        ActivateTab: *const fn (*ITaskbarList3, HWND) callconv(CC) HResult,
-        SetActiveAlt: *const fn (*ITaskbarList3, HWND) callconv(CC) HResult,
-        MarkFullscreenWindow: *const fn (*ITaskbarList3, HWND, BOOL) callconv(CC) HResult,
-        SetProgressValue: *const fn (*ITaskbarList3, HWND, u64, u64) callconv(CC) HResult,
-        SetProgressState: *const fn (*ITaskbarList3, HWND, i32) callconv(CC) HResult,
-        RegisterTab: *const fn (*ITaskbarList3, HWND, HWND) callconv(CC) HResult,
-        UnregisterTab: *const fn (*ITaskbarList3, HWND) callconv(CC) HResult,
-        SetTabOrder: *const fn (*ITaskbarList3, HWND, HWND) callconv(CC) HResult,
-        SetTabActive: *const fn (*ITaskbarList3, HWND, HWND, DWORD) callconv(CC) HResult,
-        ThumbBarAddButtons: *const fn (*ITaskbarList3, HWND, UINT, ?*anyopaque) callconv(CC) HResult,
-        ThumbBarUpdateButtons: *const fn (*ITaskbarList3, HWND, UINT, ?*anyopaque) callconv(CC) HResult,
-        ThumbBarSetImageList: *const fn (*ITaskbarList3, HWND, ?*anyopaque) callconv(CC) HResult,
-        SetOverlayIcon: *const fn (*ITaskbarList3, HWND, ?HICON, ?W) callconv(CC) HResult,
-        SetThumbnailTooltip: *const fn (*ITaskbarList3, HWND, ?W) callconv(CC) HResult,
-        SetThumbnailClip: *const fn (*ITaskbarList3, HWND, ?*RECT) callconv(CC) HResult,
-    };
-};
-
-// GDI objects used to synthesise the numeric taskbar overlay icon.
-pub const HBITMAP = *anyopaque;
-pub const HFONT = *anyopaque;
-
-pub const RGBQUAD = extern struct {
-    rgbBlue: u8 = 0,
-    rgbGreen: u8 = 0,
-    rgbRed: u8 = 0,
-    rgbReserved: u8 = 0,
-};
-
-pub const BITMAPINFOHEADER = extern struct {
-    biSize: u32 = @sizeOf(BITMAPINFOHEADER),
-    biWidth: i32 = 0,
-    biHeight: i32 = 0,
-    biPlanes: u16 = 1,
-    biBitCount: u16 = 0,
-    biCompression: u32 = 0,
-    biSizeImage: u32 = 0,
-    biXPelsPerMeter: i32 = 0,
-    biYPelsPerMeter: i32 = 0,
-    biClrUsed: u32 = 0,
-    biClrImportant: u32 = 0,
-};
-
-pub const BITMAPINFO = extern struct {
-    bmiHeader: BITMAPINFOHEADER = .{},
-    bmiColors: [1]RGBQUAD = .{.{}},
-};
-
-pub const BI_RGB: u32 = 0;
-/// `biCompression` value that makes `CreateDIBSection` honour explicit channel masks —
-/// required so `CreateIconIndirect` keeps the 32-bpp alpha channel of an RGBA window icon.
-pub const BI_BITFIELDS: u32 = 3;
-pub const DIB_RGB_COLORS: UINT = 0;
-
-pub const CIEXYZ = extern struct {
-    ciexyzX: i32 = 0,
-    ciexyzY: i32 = 0,
-    ciexyzZ: i32 = 0,
-};
-
-pub const CIEXYZTRIPLE = extern struct {
-    ciexyzRed: CIEXYZ = .{},
-    ciexyzGreen: CIEXYZ = .{},
-    ciexyzBlue: CIEXYZ = .{},
-};
-
-/// `BITMAPV5HEADER` (wingdi.h). `BITMAPINFOHEADER` has no channel-mask fields, so a 32-bpp
-/// `BI_BITFIELDS` DIB (window icons) must describe itself with this longer header;
-/// `CreateDIBSection` dispatches on the leading `bV5Size` the same way `CreateBitmap` does.
-pub const BITMAPV5HEADER = extern struct {
-    bV5Size: u32 = @sizeOf(BITMAPV5HEADER),
-    bV5Width: i32 = 0,
-    bV5Height: i32 = 0,
-    bV5Planes: u16 = 1,
-    bV5BitCount: u16 = 0,
-    bV5Compression: u32 = 0,
-    bV5SizeImage: u32 = 0,
-    bV5XPelsPerMeter: i32 = 0,
-    bV5YPelsPerMeter: i32 = 0,
-    bV5ClrUsed: u32 = 0,
-    bV5ClrImportant: u32 = 0,
-    bV5RedMask: u32 = 0,
-    bV5GreenMask: u32 = 0,
-    bV5BlueMask: u32 = 0,
-    bV5AlphaMask: u32 = 0,
-    bV5CSType: u32 = 0,
-    bV5Endpoints: CIEXYZTRIPLE = .{},
-    bV5GammaRed: u32 = 0,
-    bV5GammaGreen: u32 = 0,
-    bV5GammaBlue: u32 = 0,
-    bV5Intent: u32 = 0,
-    bV5ProfileData: u32 = 0,
-    bV5ProfileSize: u32 = 0,
-    bV5Reserved: u32 = 0,
-};
-
-/// `LCS_sRGB` — `'sRGB'` little-endian; `BITMAPV5HEADER.bV5CSType` value for sRGB pixel data.
-pub const LCS_sRGB: u32 = 0x7352_4742;
-pub const FW_BOLD: i32 = 700;
-pub const DEFAULT_CHARSET: DWORD = 1;
-pub const CLEARTYPE_QUALITY: DWORD = 5;
-pub const DEFAULT_PITCH: DWORD = 0;
-pub const TRANSPARENT: i32 = 1;
-pub const DT_CENTER: UINT = 0x0000_0001;
-pub const DT_VCENTER: UINT = 0x0000_0004;
-pub const DT_SINGLELINE: UINT = 0x0000_0020;
-
-pub const ICONINFO = extern struct {
-    fIcon: BOOL = TRUE,
-    xHotspot: DWORD = 0,
-    yHotspot: DWORD = 0,
-    hbmMask: ?HBITMAP = null,
-    hbmColor: ?HBITMAP = null,
-};
-
 // ---------------------------------------------------------------------------
 // user32.dll
 // ---------------------------------------------------------------------------
 
+/// Registers a Unicode window class.
 pub extern "user32" fn RegisterClassExW(cls: *const WNDCLASSEXW) callconv(CC) ATOM;
+/// Releases a registered window class.
 pub extern "user32" fn UnregisterClassW(name: W, instance: ?HINSTANCE) callconv(CC) BOOL;
+/// Creates an HWND from a class, style, geometry, and optional parent.
 pub extern "user32" fn CreateWindowExW(
     ex_style: DWORD,
     class_name: W,
@@ -551,17 +432,29 @@ pub extern "user32" fn CreateWindowExW(
     instance: ?HINSTANCE,
     param: ?*anyopaque,
 ) callconv(CC) ?HWND;
+/// Destroys an HWND and sends its destruction messages.
 pub extern "user32" fn DestroyWindow(hwnd: HWND) callconv(CC) BOOL;
+/// Applies default handling for an unhandled window message.
 pub extern "user32" fn DefWindowProcW(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) callconv(CC) LRESULT;
+/// Changes an HWND's show state.
 pub extern "user32" fn ShowWindow(hwnd: HWND, cmd: i32) callconv(CC) BOOL;
+/// Paints the invalid region without waiting for the next queued message.
 pub extern "user32" fn UpdateWindow(hwnd: HWND) callconv(CC) BOOL;
+/// Reports whether the window and its ancestors are marked visible.
 pub extern "user32" fn IsWindowVisible(hwnd: HWND) callconv(CC) BOOL;
+/// Enables or disables keyboard and mouse input to the window.
 pub extern "user32" fn EnableWindow(hwnd: HWND, enable: BOOL) callconv(CC) BOOL;
+/// Controls how the window appears in screen captures.
 pub extern "user32" fn SetWindowDisplayAffinity(hwnd: HWND, affinity: DWORD) callconv(CC) BOOL;
+/// Changes a window's caption or control text.
 pub extern "user32" fn SetWindowTextW(hwnd: HWND, text: W) callconv(CC) BOOL;
+/// Copies the caption or control text into a caller buffer.
 pub extern "user32" fn GetWindowTextW(hwnd: HWND, buf: [*]u16, max: i32) callconv(CC) i32;
+/// Reads a style or pointer-width value attached to the HWND.
 pub extern "user32" fn GetWindowLongPtrW(hwnd: HWND, index: i32) callconv(CC) isize;
+/// Replaces a style or pointer-width value attached to the HWND.
 pub extern "user32" fn SetWindowLongPtrW(hwnd: HWND, index: i32, value: isize) callconv(CC) isize;
+/// Updates a window's size, position, or z-order.
 pub extern "user32" fn SetWindowPos(
     hwnd: HWND,
     insert_after: ?HWND,
@@ -571,26 +464,43 @@ pub extern "user32" fn SetWindowPos(
     cy: i32,
     flags: UINT,
 ) callconv(CC) BOOL;
+/// Writes the client rectangle in local coordinates.
 pub extern "user32" fn GetClientRect(hwnd: HWND, out: *RECT) callconv(CC) BOOL;
+/// Writes the outer window rectangle in screen coordinates.
 pub extern "user32" fn GetWindowRect(hwnd: HWND, out: *RECT) callconv(CC) BOOL;
+/// Adds non-client frame extents to a requested client rectangle.
 pub extern "user32" fn AdjustWindowRectEx(out: *RECT, style: DWORD, menu: BOOL, ex_style: DWORD) callconv(CC) BOOL;
+/// Returns the window's effective DPI.
 pub extern "user32" fn GetDpiForWindow(hwnd: HWND) callconv(CC) UINT;
+/// Sets the process-default DPI awareness mode.
 pub extern "user32" fn SetProcessDpiAwarenessContext(ctx: isize) callconv(CC) BOOL;
+/// Returns a system metric or setting by index.
 pub extern "user32" fn GetSystemMetrics(index: i32) callconv(CC) i32;
-pub extern "user32" fn LoadCursorW(instance: ?HINSTANCE, name: usize) callconv(CC) ?HCURSOR;
-pub extern "user32" fn SetCursor(cursor: ?HCURSOR) callconv(CC) ?HCURSOR;
+/// Gives keyboard focus to a window on the input queue.
 pub extern "user32" fn SetFocus(hwnd: HWND) callconv(CC) ?HWND;
+/// Brings the window to the foreground and activates it.
 pub extern "user32" fn SetForegroundWindow(hwnd: HWND) callconv(CC) BOOL;
+/// Returns the current foreground HWND, if any.
 pub extern "user32" fn GetForegroundWindow() callconv(CC) ?HWND;
+/// Releases the thread's mouse capture.
 pub extern "user32" fn ReleaseCapture() callconv(CC) BOOL;
+/// Directs mouse input to the specified HWND.
 pub extern "user32" fn SetCapture(hwnd: HWND) callconv(CC) ?HWND;
+/// Sends a synchronous message to a window procedure.
 pub extern "user32" fn SendMessageW(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) callconv(CC) LRESULT;
+/// Queues a message for a window without waiting for a reply.
 pub extern "user32" fn PostMessageW(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) callconv(CC) BOOL;
+/// Queues `WM_QUIT` with the supplied exit code.
 pub extern "user32" fn PostQuitMessage(exit_code: i32) callconv(CC) void;
+/// Checks the queue without blocking.
 pub extern "user32" fn PeekMessageW(msg: *MSG, hwnd: ?HWND, min: UINT, max: UINT, remove: UINT) callconv(CC) BOOL;
+/// Waits for and retrieves a message from the thread queue.
 pub extern "user32" fn GetMessageW(msg: *MSG, hwnd: ?HWND, min: UINT, max: UINT) callconv(CC) BOOL;
+/// Converts virtual-key messages into character messages.
 pub extern "user32" fn TranslateMessage(msg: *const MSG) callconv(CC) BOOL;
+/// Sends a retrieved message to its window procedure.
 pub extern "user32" fn DispatchMessageW(msg: *const MSG) callconv(CC) LRESULT;
+/// Waits for handles or message-queue input.
 pub extern "user32" fn MsgWaitForMultipleObjectsEx(
     count: DWORD,
     handles: *const HANDLE,
@@ -598,128 +508,64 @@ pub extern "user32" fn MsgWaitForMultipleObjectsEx(
     wake_mask: DWORD,
     flags: DWORD,
 ) callconv(CC) DWORD;
+/// Displays a modal message box.
 pub extern "user32" fn MessageBoxW(hwnd: ?HWND, text: W, caption: W, kind: UINT) callconv(CC) i32;
-pub extern "user32" fn GetDC(hwnd: ?HWND) callconv(CC) ?HDC;
-pub extern "user32" fn ReleaseDC(hwnd: ?HWND, dc: HDC) callconv(CC) i32;
+/// Marks an area of the client region for repaint.
 pub extern "user32" fn InvalidateRect(hwnd: HWND, rect: ?*const RECT, erase: BOOL) callconv(CC) BOOL;
-pub extern "user32" fn SetLayeredWindowAttributes(hwnd: HWND, key: u32, alpha: u8, flags: DWORD) callconv(CC) BOOL;
-pub extern "user32" fn ClientToScreen(hwnd: HWND, point: *POINT) callconv(CC) BOOL;
-pub extern "user32" fn SetCursorPos(x: i32, y: i32) callconv(CC) BOOL;
-pub extern "user32" fn ClipCursor(rect: ?*const RECT) callconv(CC) BOOL;
-pub extern "user32" fn ShowCursor(show: BOOL) callconv(CC) i32;
-pub extern "user32" fn GetActiveWindow() callconv(CC) ?HWND;
-pub extern "user32" fn IsIconic(hwnd: HWND) callconv(CC) BOOL;
-pub extern "user32" fn FlashWindowEx(info: *const FLASHWINFO) callconv(CC) BOOL;
-pub extern "user32" fn FillRect(dc: HDC, rect: *const RECT, brush: HBRUSH) callconv(CC) i32;
-pub extern "user32" fn DrawTextW(dc: HDC, text: [*]const u16, count: i32, rect: *RECT, format: UINT) callconv(CC) i32;
-pub extern "user32" fn CreateIconIndirect(info: *const ICONINFO) callconv(CC) ?HICON;
-pub extern "user32" fn DestroyIcon(icon: HICON) callconv(CC) BOOL;
 
 // ---------------------------------------------------------------------------
 // kernel32.dll
 // ---------------------------------------------------------------------------
 
+/// Finds a module already loaded in this process.
 pub extern "kernel32" fn GetModuleHandleW(name: ?W) callconv(CC) ?HMODULE;
+/// Finds a loaded module with explicit reference-count flags.
 pub extern "kernel32" fn GetModuleHandleExW(flags: DWORD, name: ?W, out: *?HMODULE) callconv(CC) BOOL;
+/// Returns the calling thread's last Win32 error code.
 pub extern "kernel32" fn GetLastError() callconv(CC) DWORD;
+/// Loads a module with the specified search flags.
 pub extern "kernel32" fn LoadLibraryExW(path: W, file: ?HANDLE, flags: DWORD) callconv(CC) ?HMODULE;
+/// Releases a loaded module reference.
 pub extern "kernel32" fn FreeLibrary(module: HMODULE) callconv(CC) BOOL;
+/// Looks up an exported entry point by name.
 pub extern "kernel32" fn GetProcAddress(module: HMODULE, name: [*:0]const u8) callconv(CC) ?*const anyopaque;
+/// Creates a manual- or auto-reset event object.
 pub extern "kernel32" fn CreateEventW(attrs: ?*anyopaque, manual_reset: BOOL, initial_state: BOOL, name: ?W) callconv(CC) ?HANDLE;
+/// Signals an event object.
 pub extern "kernel32" fn SetEvent(event: HANDLE) callconv(CC) BOOL;
+/// Clears an event object's signaled state.
 pub extern "kernel32" fn ResetEvent(event: HANDLE) callconv(CC) BOOL;
+/// Releases a kernel object handle.
 pub extern "kernel32" fn CloseHandle(handle: HANDLE) callconv(CC) BOOL;
+/// Copies a process environment variable into a UTF-16 buffer.
 pub extern "kernel32" fn GetEnvironmentVariableW(name: W, buf: [*]u16, size: DWORD) callconv(CC) DWORD;
+/// Returns filesystem attributes for a Unicode path.
 pub extern "kernel32" fn GetFileAttributesW(path: W) callconv(CC) DWORD;
+/// Returns the calling thread's numeric id.
 pub extern "kernel32" fn GetCurrentThreadId() callconv(CC) DWORD;
+/// Suspends the calling thread for an interval in milliseconds.
 pub extern "kernel32" fn Sleep(ms: DWORD) callconv(CC) void;
+/// Returns milliseconds elapsed since system startup.
 pub extern "kernel32" fn GetTickCount64() callconv(CC) u64;
+/// Writes basic processor and virtual-memory information.
 pub extern "kernel32" fn GetSystemInfo(out: *SYSTEM_INFO) callconv(CC) void;
 
-// ---------------------------------------------------------------------------
-// gdi32.dll (numeric taskbar overlay icon)
-// ---------------------------------------------------------------------------
-
-pub extern "gdi32" fn CreateCompatibleDC(dc: ?HDC) callconv(CC) ?HDC;
-/// `info` accepts a `BITMAPINFO` *or* a `BITMAPV5HEADER`: GDI inspects the leading `biSize` and
-/// treats the buffer as the matching header version.
-pub extern "gdi32" fn CreateDIBSection(
-    dc: ?HDC,
-    info: *const anyopaque,
-    usage: UINT,
-    bits: *?*anyopaque,
-    section: ?HANDLE,
-    offset: DWORD,
-) callconv(CC) ?HBITMAP;
-pub extern "gdi32" fn SelectObject(dc: HDC, obj: *anyopaque) callconv(CC) *anyopaque;
-pub extern "gdi32" fn DeleteObject(obj: *anyopaque) callconv(CC) BOOL;
-pub extern "gdi32" fn DeleteDC(dc: HDC) callconv(CC) BOOL;
-pub extern "gdi32" fn CreateBitmap(
-    width: i32,
-    height: i32,
-    planes: UINT,
-    bits_per_pixel: UINT,
-    bits: ?*const anyopaque,
-) callconv(CC) ?HBITMAP;
-pub extern "gdi32" fn CreateFontW(
-    height: i32,
-    width: i32,
-    escapement: i32,
-    orientation: i32,
-    weight: i32,
-    italic: DWORD,
-    underline: DWORD,
-    strike_out: DWORD,
-    charset: DWORD,
-    out_precision: DWORD,
-    clip_precision: DWORD,
-    quality: DWORD,
-    pitch_and_family: DWORD,
-    face_name: W,
-) callconv(CC) ?HFONT;
-pub extern "gdi32" fn SetBkMode(dc: HDC, mode: i32) callconv(CC) i32;
-pub extern "gdi32" fn SetTextColor(dc: HDC, color: u32) callconv(CC) u32;
-
-/// `RGB(r, g, b)` — the byte order `COLORREF` / GDI expects.
-pub inline fn rgb(r: u8, g: u8, b: u8) u32 {
-    return @as(u32, r) | (@as(u32, g) << 8) | (@as(u32, b) << 16);
-}
-
-// ---------------------------------------------------------------------------
-// ole32.dll / shlwapi.dll / dwmapi.dll
-// ---------------------------------------------------------------------------
-
-pub extern "ole32" fn CoCreateInstance(
-    clsid: *const GUID,
-    outer: ?*anyopaque,
-    cls_context: DWORD,
-    iid: *const GUID,
-    out: *?*anyopaque,
-) callconv(CC) HResult;
-
+/// Initializes COM on the calling thread.
 pub extern "ole32" fn CoInitializeEx(reserved: ?*anyopaque, co_init: u32) callconv(CC) HRESULT;
+/// Balances a successful COM initialization on the current thread.
 pub extern "ole32" fn CoUninitialize() callconv(CC) void;
+/// Releases a buffer allocated by the COM task allocator.
 pub extern "ole32" fn CoTaskMemFree(mem: ?*anyopaque) callconv(CC) void;
 
 /// `SHCreateMemStream` builds a COM `IStream` over a byte buffer — used for WebView2 response
 /// bodies so Zig never has to implement `IStream` by hand.
 pub extern "shlwapi" fn SHCreateMemStream(init: ?[*]const u8, cb_init: u32) callconv(CC) ?*anyopaque;
 
-pub extern "dwmapi" fn DwmSetWindowAttribute(
-    hwnd: HWND,
-    attribute: u32,
-    value: *const anyopaque,
-    size: u32,
-) callconv(CC) i32;
-
-/// `DwmExtendFrameIntoClientArea` — extending by one pixel is the standard way to give a
-/// borderless (`WS_POPUP`) window the DWM frame shadow; all-zero margins disable the extension.
-pub extern "dwmapi" fn DwmExtendFrameIntoClientArea(hwnd: HWND, margins: *const MARGINS) callconv(CC) i32;
-
 // ---------------------------------------------------------------------------
 // advapi32.dll (registry: WebView2 runtime discovery)
 // ---------------------------------------------------------------------------
 
+/// Opens a registry key with the requested access mask.
 pub extern "advapi32" fn RegOpenKeyExW(
     key: HKEY,
     sub_key: W,
@@ -727,6 +573,7 @@ pub extern "advapi32" fn RegOpenKeyExW(
     sam: DWORD,
     out: *?HKEY,
 ) callconv(CC) LSTATUS;
+/// Reads the type and bytes of a registry value.
 pub extern "advapi32" fn RegQueryValueExW(
     key: HKEY,
     value_name: W,
@@ -735,17 +582,21 @@ pub extern "advapi32" fn RegQueryValueExW(
     data: ?[*]u8,
     size: *DWORD,
 ) callconv(CC) LSTATUS;
+/// Releases an open registry key handle.
 pub extern "advapi32" fn RegCloseKey(key: HKEY) callconv(CC) LSTATUS;
 
 // ---------------------------------------------------------------------------
 // COM `IStream` (only `Read` + `Release` are ever called; the rest keep the ABI layout)
 // ---------------------------------------------------------------------------
 
+/// Signed COM status returned by the stream methods.
 pub const HResult = i32;
 
+/// COM stream layout used for WebView2 request and response bodies.
 pub const IStream = extern struct {
     vtable: *const VTable,
 
+    /// ABI-ordered `IStream` methods; only `Read` and `Release` are used here.
     pub const VTable = extern struct {
         QueryInterface: ?*const anyopaque,
         AddRef: ?*const anyopaque,
@@ -767,30 +618,23 @@ pub const IStream = extern struct {
 comptime {
     // IUnknown(3) + Read/Write/Seek/SetSize/CopyTo/Commit/Revert/LockRegion/UnlockRegion/Stat/Clone
     std.debug.assert(@sizeOf(IStream.VTable) == 14 * @sizeOf(*anyopaque));
-    // IUnknown(3) + ITaskbarList(5) + ITaskbarList2(1) + ITaskbarList3(12).
-    std.debug.assert(@sizeOf(ITaskbarList3.VTable) == 21 * @sizeOf(*anyopaque));
-    std.debug.assert(@sizeOf(GUID) == 16);
-    std.debug.assert(@sizeOf(FLASHWINFO) == 32);
-    std.debug.assert(@sizeOf(ACCENT_POLICY) == 16);
-    // BOOL + two DWORDs + two pointers, 8-byte aligned on x64/arm64.
-    std.debug.assert(@sizeOf(ICONINFO) == 32);
-    // 40-byte BITMAPINFOHEADER + masks/CSType/endpoints/gamma/intent/profile/reserved.
-    std.debug.assert(@sizeOf(BITMAPV5HEADER) == 124);
-    std.debug.assert(@sizeOf(CIEXYZTRIPLE) == 36);
 }
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Extracts the low 16 bits of a packed message argument.
 pub inline fn loword(value: LPARAM) u16 {
     return @truncate(@as(usize, @bitCast(value)));
 }
 
+/// Extracts bits 16–31 of a packed message argument.
 pub inline fn hiword(value: LPARAM) u16 {
     return @truncate(@as(usize, @bitCast(value)) >> 16);
 }
 
+/// Packs two 16-bit halves into an unsigned message value.
 pub inline fn makeIntAtom(lo: u16, hi: u16) WPARAM {
     return (@as(usize, hi) << 16) | lo;
 }
