@@ -11,7 +11,7 @@
 //!
 //! The file is Pure Zig: no SQLite is linked. The engine sits behind [`SqlDriver`]; a real
 //! application supplies one (for example a SQLite binding living in its own module), and
-//! tests use [`InMemorySqlDriver`]. Connection URLs are checked against [`SqlScope`] and the
+//! tests use [`InMemorySqlDriver`]. [`FileSqlDriver`] is a built-in persistent Pure Zig engine. Connection URLs are checked against [`SqlScope`] and the
 //! placeholder count is checked against `values` before the driver ever sees a query.
 
 const std = @import("std");
@@ -19,6 +19,9 @@ const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 const rpc = @import("zts_rpc");
+
+/// Persistent Pure Zig SQL engine (`:memory:` or `<base_dir>/<path>`); see `sql_engine.zig`.
+pub const FileSqlDriver = @import("sql_engine.zig").FileSqlDriver;
 
 /// Every failure `plugin:sql` can report.
 pub const SqlError = error{
@@ -491,6 +494,12 @@ pub const InMemorySqlDriver = struct {
         return rs;
     }
 };
+
+test {
+    _ = @import("sql_parser.zig");
+    _ = @import("sql_engine.zig");
+    _ = @import("sql_engine_test.zig");
+}
 
 test "SqlScope fails closed on traversal, absolute paths, schemes and unlisted URLs" {
     const open: SqlScope = .{};
