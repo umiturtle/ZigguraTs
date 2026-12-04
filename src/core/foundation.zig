@@ -9,13 +9,23 @@
 //! - `geometry`: Strongly typed `LogicalPx` / `PhysicalPx` / `ScaleFactor` / `Color` math.
 //! - `url` & `glob`: Path/URI canonicalization & linear-time `O(N)` glob pattern matcher.
 //! - `html_escape`: Single-pass HTML-safe JSON string escaper & `<head>` tag scanner.
+//!
+//! `geometry`, `handle_pool`, `owned_bytes` and `queue` are shared with sibling projects and are
+//! owned by `Agora` (`agora_core`, pinned in `build.zig.zon`); this module re-exports them so
+//! every `zts_foundation.*` path keeps resolving to the identical type.
 
-pub const geometry = @import("geometry.zig");
+const agora = @import("agora_core");
+
+/// Strongly typed logical/physical pixel, scale-factor and color math (from `agora_core`).
+pub const geometry = agora.geometry;
 pub const glob = @import("glob.zig");
-pub const handle_pool = @import("handle_pool.zig");
+/// 53-bit ABA-safe generational `Handle(Tag)` / `HandlePool(T, Tag)` (from `agora_core`).
+pub const handle_pool = agora.handle_pool;
 pub const html_escape = @import("html_escape.zig");
-pub const owned_bytes = @import("owned_bytes.zig");
-pub const queue = @import("queue.zig");
+/// Zero-copy static / heap / foreign-callback byte buffers (from `agora_core`).
+pub const owned_bytes = agora.owned_bytes;
+/// `std.Io`-synchronized MPSC ring buffer with wakeup coalescing (from `agora_core`).
+pub const queue = agora.queue;
 pub const response = @import("response.zig");
 pub const url = @import("url.zig");
 pub const window_extras = @import("window_extras.zig");
@@ -46,6 +56,11 @@ pub const ScaleFactor = geometry.ScaleFactor;
 
 pub const WindowExtrasSnapshot = window_extras.WindowExtrasSnapshot;
 pub const WindowCreationOptions = window_extras.WindowCreationOptions;
+pub const Theme = window_extras.Theme;
+pub const ProgressStatus = window_extras.ProgressStatus;
+pub const CursorIcon = window_extras.CursorIcon;
+pub const AttentionType = window_extras.AttentionType;
+pub const Effect = window_extras.Effect;
 
 pub const ParsedUrl = url.ParsedUrl;
 pub const UrlError = url.UrlError;

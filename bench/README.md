@@ -55,6 +55,4 @@ bench/
 ## 設計の正本
 
 [`../docs/architecture/packaging-and-bench.md`](../docs/architecture/packaging-and-bench.md) §4。
-タスク票は [`../docs/tasks/M5-03-packager-and-bench.md`](../docs/tasks/M5-03-packager-and-bench.md)。
-
-<!-- zts-doc-meta: source-version=0.1.1 verified=2026-10-21 last-rewritten=2026-11-14 -->
+タスク票は [`../docs/tasks/archive/M5-03-packager-and-bench.md`](../docs/tasks/archive/M5-03-packager-and-bench.md)。

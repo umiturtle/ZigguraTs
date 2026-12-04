@@ -27,11 +27,6 @@ pub const WASM: []const u8 = "application/wasm";
 /// Required for `<img src="logo.svg">`; served as `text/xml` the browser shows a broken image.
 pub const SVG: []const u8 = "image/svg+xml";
 
-const ExtensionEntry = struct {
-    ext: []const u8,
-    mime: []const u8,
-};
-
 const extension_table = std.StaticStringMap([]const u8).initComptime(.{
     // Web documents & scripts
     .{ "html", HTML_UTF8 },

@@ -18,6 +18,7 @@ bash scripts/status.sh
 
 # Step 3: コミット・Push 前の必須チェック（ドキュメント構造検査 + Zig フォーマット検査）
 python3 scripts/check-docs.py && ./zigw fmt --check src/ build.zig build.zig.zon
+python3 scripts/check-file-sizes.py   # 1 ファイル 800 行上限（§2.3-5）
 ```
 
 ---
@@ -45,13 +46,17 @@ python3 scripts/check-docs.py && ./zigw fmt --check src/ build.zig build.zig.zon
 ### 1.3 並列エージェントのタスク着手（分散ロック）フロー
 
 1. **`bash scripts/status.sh` を実行**し、`[4] Parallel Agents Radar` に表示される **リモート `arena/*` ブランチ** と **Open PR** を確認する。他エージェントが既に触っている `docs/tasks/<ID>-*.md` や `src/<module>/` には手を出さない。
-2. 自分が担当するタスクの `docs/tasks/<ID>-<slug>.md` を作成し、ヘッダを `- **Status**: in_progress` / `- **Branch**: <自分のブランチ名>` にして **最初に 1 コミット `git push` する**（これにより他エージェントの `status.sh` 上で即座にロックが可視化される）。
+2. 自分が担当するタスクの `docs/tasks/<ID>-<slug>.md` を作成し、ヘッダを `- **Status**: in_progress` / `- **Branch**: <セッションの arena ブランチ>` / `- **PR Head**: feature/<slug>` にして **最初に 1 コミット `git push` する**（これにより他エージェントの `status.sh` 上で即座にロックが可視化される）。
 3. **記憶飛び（コンテキストリセット）に備えるチェックポイント習慣**:
    - 調査完了時・設計確定時・サブテスト通過時・ハマり原因特定時の区切りごとに、担当 `docs/tasks/<ID>-<slug>.md` の **`Current State` / `Decisions & Notes` / `Next Step` を具体的に更新してこまめにコミット**する。
    - これにより、いつ記憶が飛んでも次のターンで `bash scripts/status.sh` を 1 回叩くだけで直前の思考と次の 1 手が 100% 復元される。
 4. **コード側の衝突最小化ルール**:
    - 各モジュールは `src/<module>/mod.zig` 以下に自己完結させ、単体テストもモジュール内から走らせるように書く。
    - 共有ファイル（`build.zig` / `src/root.zig`）への変更は最小限の 1 エントリ追加に留め、アルファベット順を維持する。
+5. **gitflow + Issue 駆動に沿った PR**:
+   - すべての変更は GitHub Issue から着手し、`docs/tasks/<ID>-<slug>.md` に `- **Issue**: #<number>`、`- **Author**:`、および **別のエージェント/人による** `- **Reviewer**:` を記録する（作成者自身は承認・マージしない）。
+   - セッションの `arena/<session>` ブランチはそのまま残し、PR を出すときに **`feature/<slug>` を 1 本だけ** 切って push する（`git switch -c feature/<slug>` はセッション branch からのみ）。
+   - PR の base は `develop`、PR 本文には `Closes #<issue>` / `Fixes #<issue>` / `Resolves #<issue>` / `Refs #<issue>` を必ず含める。`bash scripts/gitflow.sh --check-pr-base develop feature/<slug>` と `bash scripts/gitflow.sh --check-pr-issue feature/<slug>`、および CI の `gitflow-pr-base` が検証する。詳細は [`docs/contributing/gitflow.md`](docs/contributing/gitflow.md)。
 
 ---
 
@@ -61,14 +66,14 @@ Arena サンドボックスでは **新しいチャット（ブランチ）ご�
 
 ### 2.1 LLVM / コンパイラ仕様の事実確認（検証済み）
 
-- **PyPI 版 `ziglang==0.17.0` には `LLVM 22.1.8` / `Clang 22.1.8` / `LLD` / `llvm-ar` が完全同梱（静的リンク）されています。**
+- **PyPI 版 `ziglang==0.17.1` には `LLVM 22.1.8` / `Clang 22.1.8` / `LLD` / `llvm-ar` が完全同梱（静的リンク）されています。**
   - `-O ReleaseFast` / `-O ReleaseSmall` / `-fllvm`、C/C++ コンパイル（`./zigw cc` / `./zigw c++`）、クロスコンパイル（`x86_64-windows-gnu`, `aarch64-macos`, `wasm32`）すべて単体で動作します。
 
 ### 2.2 必要なプロファイルだけをオンデマンド導入する（毎回フル導入しない！）
 
 | 作業内容 | 実行コマンド | 実測所要時間（コールド時） | 導入・実行されるもの |
 |---|---|---|---|
-| **通常の Zig 実装・全単体テスト（全体の 8 割）** | `./zigw quick-test` | **初回 約 8.5 秒**（Zig 導入 3.5s + テスト 5.0s）<br>**2回目以降 `0.02 秒`（19ms）** | Zig `0.17.0` 自動導入 + `src/root.zig` テストスイート直接実行（94秒かかる `std.Build` ランナーのビルドをバイパス！） |
+| **通常の Zig 実装・全単体テスト（全体の 8 割）** | `./zigw quick-test` | **初回 約 8.5 秒**（Zig 導入 3.5s + テスト 5.0s）<br>**2回目以降 `0.02 秒`（19ms）** | Zig `0.17.1` 自動導入 + `src/root.zig` テストスイート直接実行（94秒かかる `std.Build` ランナーのビルドをバイパス！） |
 | **上流 `vendor/` コード参照** | `bash scripts/setup-toolchains.sh --submodules` | 約 3 秒（未展開時のみ） | `vendor/{tauri,wry,tao}` 浅い展開 |
 | **Linux GTK3 / WebKit2GTK ネイティブリンク** | `bash scripts/setup-toolchains.sh --sysroot` | 約 8 秒（ビルド実行は **+4.8 秒**） | Debian 12 `gtk+-3.0` (`3.24`), `webkit2gtk-4.1` (`2.50`), `pkg-config` |
 | **Rust リファレンスビルド / FFI 差分テスト** | `bash scripts/setup-toolchains.sh --rust` | 約 8 秒 | Rust `1.99.0` (`rustc`, `cargo`, `rustfmt`, `clippy`, `wasm32` std) |
@@ -81,12 +86,15 @@ Arena サンドボックスでは **新しいチャット（ブランチ）ご�
    - 一方、`./zigw quick-test`（`zig test src/root.zig`）や `./zigw build-exe` はキャッシュ完全ゼロの状態からでも **4.8〜5.0 秒、2回目以降は 0.02 秒** で完了します（`src/root.zig` から全サブモジュールのテストが辿れるよう `test { _ = @import("..."); }` を維持すること）。
    - `build.zig` 自体のビルド検証は、永続 `actions/cache@v4` が効く GitHub Actions（macOS 19秒〜）が Push ごとに自動検証します。
 2. **`@cImport` は廃止済み & 巨大ヘッダの `addTranslateC` も原則禁止**
-   - Zig `0.17.0` では `@cImport` は文法廃止済みです。
+   - Zig `0.17.1` では `@cImport` は文法廃止済みです。
    - さらに `gtk/gtk.h` や `webkit2/webkit2.h` を `b.addTranslateC` で毎回パースさせると、キャッシュ揮発環境では **毎回 +50 秒** のペナルティが発生します。
    - **鉄則**: コア層は **`link_libc = false`（Pure Zig）** を厳守し、OS ネイティブ C ライブラリ（GTK3 / WebKit2GTK 等）の境界は **必要な C 関数・構造体のみを `extern fn ... callconv(.c)` で明示した Pure Zig バインディングファイル** として `src/` にコミットすること（コールドリンクが **2 秒** で完了します）。
 3. **明示的 `Allocator` ＆ メモリリークゼロ**
    - すべてのテストで `std.testing.allocator` を使用し、1 バイトのリークも残さない。
 4. **Rust `staticlib` リンク時は `mod.linkSystemLibrary("gcc_s", .{})` を付与する**。
+5. **1 ファイル 800 行まで（機械ゲート）**
+   - `src/` と `scripts/` 配下の `.zig` / `.m` / `.py` / `.sh`、およびルート `build.zig` は **800 行以下** に保つ。超えそうなら同ディレクトリの責務別ファイルに分割し、公開 API は元のファイルから re-export する（テストは `test { _ = @import("..."); }` で配線。例: `src/rpc/codec.zig`, `src/tauri/window.zig`）。
+   - `python3 scripts/check-file-sizes.py` が CI（`ci-static`）で検査する。800 行超の既存ファイルは [`scripts/file-size-baseline.json`](scripts/file-size-baseline.json) に記録され、**記録値より増やすと失敗**（縮小のみ許可）。縮めたら `--ratchet` で記録値を下げ、800 行以下になったエントリは削除する。新規ファイルをベースラインに追加して逃がしてはいけない。
 
 ---
 
@@ -121,8 +129,10 @@ Arena サンドボックスでは **新しいチャット（ブランチ）ご�
 - 📖 **Tauri v2 使い方リファレンス**: [`docs/reference/tauri-usage.md`](docs/reference/tauri-usage.md)
 - 🔬 **Tauri v2 内部実装完全解剖**: [`docs/reference/tauri-internals.md`](docs/reference/tauri-internals.md)
 - 🏗️ **全体アーキテクチャ & 上流 `vendor/` 対応表**: [`docs/architecture/00-overview.md`](docs/architecture/00-overview.md)
-- 🌐 **公開ドキュメントサイト**: <https://umiturtle.github.io/ZigguraTs/>（`./zigw build docs` で生成。仕組みは [`docs/architecture/documentation-site.md`](docs/architecture/documentation-site.md)）
+- 🌐 **公開ドキュメントサイト**: <https://umiturtle.github.io/Z-Ts/>（`./zigw build docs` で生成。仕組みは [`docs/architecture/documentation-site.md`](docs/architecture/documentation-site.md)）
 - 🗺️ **マイルストーン定義**: [`docs/roadmap/milestones.md`](docs/roadmap/milestones.md)
+- 🌿 **ブランチ運用（gitflow）**: [`docs/contributing/gitflow.md`](docs/contributing/gitflow.md)（`main` / `develop` / `feature` / `release` / `hotfix` と PR base）
+- 🧪 **Jujutsu（jj）任意運用**: [`docs/contributing/jujutsu.md`](docs/contributing/jujutsu.md)（git が正本。エージェントと CI は git 手順のまま）
 - 📝 **タスク・記憶チェックポイント雛形**: [`docs/tasks/TEMPLATE.md`](docs/tasks/TEMPLATE.md)
 - ⚡ **Arena 実行環境・キャッシュ最適化詳細**: [`docs/environment/arena-and-caching.md`](docs/environment/arena-and-caching.md)
 - 🔄 **GitHub Actions 運用・オフロード詳細**: [`docs/environment/github-actions.md`](docs/environment/github-actions.md)
@@ -136,6 +146,4 @@ Arena サンドボックスでは **新しいチャット（ブランチ）ご�
    - 設計上の矛盾、上流仕様の落とし穴、テスト不足、パフォーマンス悪化を見つけた場合は曖昧にせず明確に指摘・提案する。
 4. **コミット規約**:
    - 1 コミット = 1 つの明確でテスト通過済みの変更とし、Conventional Commits（`feat`, `fix`, `docs`, `test`, `perf`, `refactor`, `chore`, `ci`）に従う。
-   - **セッションの現在ブランチ（`arena/...`）以外に checkout / push しないこと。**
-
-<!-- zts-doc-meta: source-version=0.1.1 verified=2026-10-21 last-rewritten=2026-11-14 -->
+   - **セッションの `arena/...` ブランチと、そこから切った `feature/<slug>` 以外に checkout / push しないこと。**（PR は `feature/<slug>` → `develop`）

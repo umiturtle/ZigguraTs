@@ -5,7 +5,6 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const testing = std.testing;
 
 const root = @import("mod.zig");
 const types = @import("types.zig");
@@ -369,7 +368,8 @@ pub export fn zts_webview_complete_request(
         const duped = h.allocator.dupe(u8, raw_slice) catch return ZTS_WEBVIEW_ERR_OUT_OF_MEMORY;
         break :blk types.OwnedBytes.fromOwnedSlice(h.allocator, duped);
     };
-    errdefer owned_body.deinit();
+    var body_transferred = false;
+    defer if (!body_transferred) owned_body.deinit();
 
     var hdr_buf: std.ArrayList(types.HeaderPair) = .empty;
     defer hdr_buf.deinit(h.allocator);
@@ -390,6 +390,7 @@ pub export fn zts_webview_complete_request(
         .extra_headers = hdr_buf.items,
         .body = owned_body,
     }) catch |err| return statusFromError(err);
+    body_transferred = true;
     return ZTS_WEBVIEW_OK;
 }
 
@@ -679,59 +680,6 @@ pub export fn zts_webview_capture_free(h_opt: ?*CEngineHandle, capture: ?*CCaptu
     c.* = .{};
 }
 
-test "C ABI (`zts_webview_*`) executes full engine, window, scheme & zero-copy destructor callback roundtrip" {
-    var eng: ?*CEngineHandle = null;
-    try testing.expectEqual(ZTS_WEBVIEW_OK, zts_webview_engine_create(1, &eng));
-    defer zts_webview_engine_destroy(eng);
-
-    const CState = struct {
-        eng: *CEngineHandle,
-        released_bytes: usize = 0,
-
-        fn onRelease(ctx_ptr: ?*anyopaque, _: [*]const u8, len: usize) callconv(.c) void {
-            const st: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
-            st.released_bytes += len;
-        }
-
-        fn onScheme(ud: ?*anyopaque, view: *const CSchemeRequestView) callconv(.c) void {
-            const st: *@This() = @ptrCast(@alignCast(ud.?));
-            const reply = "C-ABI-PONG";
-            _ = zts_webview_complete_request(
-                st.eng,
-                view.request_id,
-                200,
-                "text/plain",
-                null,
-                0,
-                reply.ptr,
-                reply.len,
-                onRelease,
-                st,
-            );
-        }
-    };
-
-    var st: CState = .{ .eng = eng.? };
-    try testing.expectEqual(ZTS_WEBVIEW_OK, zts_webview_register_scheme(eng, "asset", CState.onScheme, &st));
-
-    var win_id: u64 = 0;
-    const desc: CWindowDesc = .{ .title = "C Host Window", .width = 1024, .height = 768 };
-    try testing.expectEqual(ZTS_WEBVIEW_OK, zts_webview_window_create(eng, &desc, &win_id));
-    try testing.expect(win_id != 0);
-
-    try testing.expectEqual(ZTS_WEBVIEW_OK, zts_webview_window_set_title(eng, win_id, "Renamed C Window"));
-    try testing.expectEqual(ZTS_WEBVIEW_OK, zts_webview_eval_js(eng, win_id, "window.ok = 1;"));
-
-    _ = try eng.?.engine.headless_mock.simulateSchemeRequest(
-        try types.WindowId.fromU53(@intCast(win_id)),
-        "GET",
-        "asset://localhost/logo.bin",
-        &.{},
-        "",
-    );
-    try testing.expect(zts_webview_step(eng, 1));
-    try testing.expectEqual(@as(usize, 10), st.released_bytes);
-
-    zts_webview_request_quit(eng);
-    try testing.expect(!zts_webview_step(eng, 0));
+test {
+    _ = @import("c_api_test.zig");
 }

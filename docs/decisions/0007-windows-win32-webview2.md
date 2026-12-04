@@ -2,7 +2,7 @@
 
 - **日付**: 2026-10-23
 - **ステータス**: 採択（Accepted）
-- **関連タスク**: [`M3-02`](../tasks/M3-02-windows-webview2.md)
+- **関連タスク**: [`M3-02`](../tasks/archive/M3-02-windows-webview2.md)
 
 ---
 
@@ -191,5 +191,3 @@ WebResourceRequested (STA)
 - E2E は standalone exe（`zig build test` の `run` ステップ）。Zig のテストランナーに
   COM/ブラウザコールバックを同居させるとクラッシュが「1 crash」に丸められて原因が消えるため、
   意図的にテストブロックへ戻さない。
-
-<!-- zts-doc-meta: source-version=0.1.1 verified=2026-10-21 last-rewritten=2026-11-14 -->

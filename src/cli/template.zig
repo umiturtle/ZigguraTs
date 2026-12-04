@@ -28,11 +28,11 @@ pub const Options = struct {
     name: []const u8,
     /// Path to the ziggurats checkout that `build.zig.zon` depends on. Ignored when [`zts_url`] is set.
     zts_path: []const u8 = "../Z-Ts",
-    /// Published ziggurats archive (`https://…/z_ts-0.1.1.tar.gz`). When both this and [`zts_hash`]
+    /// Published ziggurats archive (`https://…/z_ts-0.2.0.tar.gz`). When both this and [`zts_hash`]
     /// are set, the generated project depends on the *release* and needs no checkout on disk —
     /// which is what a `zts` installed from a release archive emits.
     zts_url: ?[]const u8 = null,
-    /// `zig fetch` hash of [`zts_url`] (`z_ts-0.1.1-…`).
+    /// `zig fetch` hash of [`zts_url`] (`z_ts-0.2.0-…`).
     zts_hash: ?[]const u8 = null,
     /// Value written for `.fingerprint`; `0` means "patch it after the first build".
     fingerprint: u64 = 0,
@@ -225,7 +225,7 @@ const gitignore =
 const readme =
     \\# {{NAME}}
     \\
-    \\A [ziggurats](https://github.com/umiturtle/ZigguraTs) desktop app.
+    \\A [ziggurats](https://github.com/umiturtle/Z-Ts) desktop app.
     \\
     \\```bash
     \\zts dev            # serve web/ with rebuild-on-change
@@ -246,7 +246,9 @@ const build_zig =
     \\pub fn build(b: *std.Build) void {
     \\    const target = b.standardTargetOptions(.{});
     \\    const optimize = b.standardOptimizeOption(.{});
-    \\    const dep = b.dependency("z_ts", .{ .target = target, .optimize = optimize });
+    \\    const strip: ?bool = if (optimize == .small or optimize == .fast) true else null;
+    \\    const headless_mock = b.option(bool, "headless-mock", "Override the z_ts headless mock default");
+    \\    const dep = b.dependency("z_ts", .{ .target = target, .optimize = optimize, .@"headless-mock" = headless_mock });
     \\
     \\    // `M5-01`: the front end embedder is shared, so drive it through its source file
     \\    // (a build script cannot `@import` a module that lives in another build root).
@@ -267,15 +269,19 @@ const build_zig =
     \\        .root_source_file = assets_dir.path(b, "assets_manifest.zig"),
     \\        .target = target,
     \\        .optimize = optimize,
+    \\        .strip = strip,
     \\        .imports = &.{.{ .name = "zts_web", .module = dep.module("zts_web") }},
     \\    });
+    \\    if (optimize == .small and target.result.os.tag != .windows) frontend.unwind_tables = .none;
     \\
     \\    const app = b.createModule(.{
     \\        .root_source_file = b.path("src/main.zig"),
     \\        .target = target,
     \\        .optimize = optimize,
+    \\        .strip = strip,
     \\        .imports = &.{.{ .name = "embedded_frontend", .module = frontend }},
     \\    });
+    \\    if (optimize == .small and target.result.os.tag != .windows) app.unwind_tables = .none;
     \\    const exe = b.addExecutable(.{ .name = "{{NAME}}", .root_module = app });
     \\    b.installArtifact(exe);
     \\
@@ -303,7 +309,7 @@ const build_zon =
     \\    .name = .{{NAME}},
     \\    .version = "0.1.0",
     \\    .fingerprint = {{FINGERPRINT}},
-    \\    .minimum_zig_version = "0.17.0",
+    \\    .minimum_zig_version = "0.17.1",
     \\    .dependencies = .{
     \\        .z_ts = {{Z_TS_DEP}},
     \\    },
@@ -436,6 +442,9 @@ test "scaffold is deterministic and every placeholder is substituted" {
     try testing.expect(std.mem.indexOf(u8, build_zig_source, "embed_main.zig") != null);
     try testing.expect(std.mem.indexOf(u8, build_zig_source, "embedded_frontend") != null);
     try testing.expect(std.mem.indexOf(u8, build_zig_source, ".name = \"demo_app_embed\"") != null);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, build_zig_source, ".strip = strip"));
+    try testing.expect(std.mem.indexOf(u8, build_zig_source, "if (optimize == .small and target.result.os.tag != .windows) frontend.unwind_tables = .none;") != null);
+    try testing.expect(std.mem.indexOf(u8, build_zig_source, "if (optimize == .small and target.result.os.tag != .windows) app.unwind_tables = .none;") != null);
     // `zts dev` looks for this step via `zig build --list-steps`; without it, the dev loop would
     // silently fall back to a full build (slower, but still correct).
     try testing.expect(std.mem.indexOf(u8, build_zig_source, "b.step(\"check\"") != null);
@@ -449,8 +458,8 @@ test "a release dependency replaces the checkout path" {
     // never seen the ziggurats checkout.
     const files = try scaffold(testing.allocator, .{
         .name = "demo_app",
-        .zts_url = "https://github.com/umiturtle/ZigguraTs/releases/download/v0.1.1/z_ts-0.1.1.tar.gz",
-        .zts_hash = "z_ts-0.1.1-AAAA",
+        .zts_url = "https://github.com/umiturtle/ZigguraTs/releases/download/v0.2.0/z_ts-0.2.0.tar.gz",
+        .zts_hash = "z_ts-0.2.0-AAAA",
     });
     // One defer, contents before the array: two separate defers would free the array first and
     // then read its (freed) elements.
@@ -460,7 +469,7 @@ test "a release dependency replaces the checkout path" {
     }
 
     const zon = files[3].contents;
-    try testing.expect(std.mem.indexOf(u8, zon, ".z_ts = .{ .url = \"https://github.com/umiturtle/ZigguraTs/releases/download/v0.1.1/z_ts-0.1.1.tar.gz\", .hash = \"z_ts-0.1.1-AAAA\" }") != null);
+    try testing.expect(std.mem.indexOf(u8, zon, ".z_ts = .{ .url = \"https://github.com/umiturtle/ZigguraTs/releases/download/v0.2.0/z_ts-0.2.0.tar.gz\", .hash = \"z_ts-0.2.0-AAAA\" }") != null);
     try testing.expect(std.mem.indexOf(u8, zon, ".path =") == null);
 
     // A half-specified release (url without hash) falls back to the path form rather than emitting

@@ -3,7 +3,7 @@
 - **Status**: Accepted（2026-10-21 改訂: バックエンドの誤認を訂正し、常駐サーバを追加）
 - **Date**: 2026-10-21
 - **Related**: [`../architecture/incremental-dev-build.md`](../architecture/incremental-dev-build.md) /
-  [`../tasks/M5-17-incremental-zig-build.md`](../tasks/M5-17-incremental-zig-build.md) /
+  [`../tasks/archive/M5-17-incremental-zig-build.md`](../tasks/archive/M5-17-incremental-zig-build.md) /
   [`../architecture/documentation-site.md`](../architecture/documentation-site.md)
 
 ## 1. 背景
@@ -112,5 +112,3 @@ zig build vs zig build check  747.0 ms → 396.0 ms  = 1.89x
   維持したので 3 OS 同一挙動は保たれている。
 * グラフの根を `src/main.zig` に固定した。別エントリのプロジェクトは完全ビルドに落ちる
   （正しいが遅い）。必要なら `--verbose` で得た引数から根を推定する。
-
-<!-- zts-doc-meta: source-version=0.1.1 verified=2026-10-21 last-rewritten=2026-11-14 -->

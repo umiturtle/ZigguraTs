@@ -7,7 +7,7 @@
   `docs/environment/github-actions.md`, `docs/environment/github-actions.en.md`（存在する場合）,
   `scripts/doc-sync.json`, 本ファイル
 - **Upstream Reference**: [`../environment/github-actions.md`](../environment/github-actions.md)
-  （Check Run Summary にログをミラーする運用）、[`M5-22-native-window-state-parity.md`](M5-22-native-window-state-parity.md)
+  （Check Run Summary にログをミラーする運用）、[`archive/M5-22-native-window-state-parity.md`](archive/M5-22-native-window-state-parity.md)
   （最終 3 OS CI 7/7 green の到達点）
 - **Next Step**: 実装を push して PR を 1 本作り、3 OS CI が 7/7 緑になることを確認して
   `gh pr merge` で `main` へマージする（マージ後の新しい `main` run も緑になる）。
@@ -70,5 +70,3 @@
   コード・テストの失敗ではない。新しいランで上書きする。
 - **次の 1 手**: 実装を push → PR を 1 本作成 → 3 OS CI 7/7 を確認 → `gh pr merge` →
   `main` の新しい CI / Pages run が緑になったらタスク票を `done` にする。
-
-<!-- zts-doc-meta: source-version=0.1.1 verified=2026-10-21 last-rewritten=2026-11-14 -->

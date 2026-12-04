@@ -9,14 +9,14 @@
 
 | What | Version / location |
 |---|---|
-| Zig | `0.17.0` (see `build.zig.zon`) |
+| Zig | `0.17.1` (see `build.zig.zon`) |
 | Rust | only for the upstream differential tests and benchmarks |
 | Node | for the framework demos and screenshot comparison |
 | GTK3 + WebKit2GTK 4.1 | Linux native windows (`Xvfb` in CI) |
 
 ### 1.1 What `./zigw` is
 
-`zigw` is a bootstrap for **this checkout only**. It downloads Zig 0.17.0 into a temporary directory
+`zigw` is a bootstrap for **this checkout only**. It downloads Zig 0.17.1 into a temporary directory
 when needed and then runs `zig` for you. It is **not shipped in Releases** and app authors should
 never be told to run it — that is rule 10 of `check-docs.py`. On a cold container it avoids
 installing anything globally, and `./zigw quick-test` runs the whole unit suite in about five
@@ -125,5 +125,3 @@ differences, screenshot parity and Pages deployment.
 | Design decisions | [`../decisions/`](../decisions/0001-zig-017-and-sharded-agent-workflow.md) (Japanese, internal) |
 | Doc conventions | [Writing the docs](writing-docs.en.md) |
 | Verification record | [Documentation sync ledger](doc-sync.en.md) |
-
-<!-- zts-doc-meta: source-version=0.1.1 verified=2026-10-21 last-rewritten=2026-10-21 -->

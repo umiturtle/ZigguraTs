@@ -25,7 +25,7 @@ python3 scripts/check-docs.py   # ドキュメント構造・リンク
 
 ### `error: FileNotFound` で Zig が見つからない
 
-`./zigw` は PyPI の wheel から Zig 0.17.0 を `/tmp/zts-toolchains/` に導入します。
+`./zigw` は PyPI の wheel から Zig 0.17.1 を `/tmp/umiturtle-zig/` に導入します。
 プロキシ環境で失敗する場合:
 
 ```bash
@@ -35,6 +35,12 @@ export HTTPS_PROXY=http://…   # 必要なら
 
 `/tmp` はコンテナごとに消えます。**チャットをまたぐと毎回 4 秒の再導入が走る**のは仕様です
 （内部資料 [`../environment/arena-and-caching.md`](../environment/arena-and-caching.md)）。
+
+### `quick-test` / `doctest` が `agora_core` を見つけられない
+
+`zts_foundation` は Agora v0.2.0（`build.zig.zon` で固定）を再エクスポートしています。`./zigw quick-test`
+と `scripts/doc-tests.py` は `$AGORA_ROOT` → 隣接チェックアウト `../Agora` → Zig パッケージキャッシュ
+（無ければ `zig fetch`）の順で探します。オフライン環境では `AGORA_ROOT` に Agora v0.2.0 のチェックアウトを指定してください。
 
 ### `zig build` が異様に遅い（コールドで 90 秒以上）
 
@@ -237,5 +243,3 @@ Winsock が「そのソケットには無効な操作」と判断した、とい
 - アプリ作者向けのトラブル: [`../learn/ja/guides/troubleshooting.md`](../learn/ja/guides/troubleshooting.md)
 - 使い方の全体像: [チュートリアル（3 本）](../learn/ja/tutorials/index.md)
 - ログの取得: [`../../scripts/ci-logs.sh`](../../scripts/ci-logs.sh) / [`../../AGENTS.md`](../../AGENTS.md)
-
-<!-- zts-doc-meta: source-version=0.1.1 verified=2026-10-21 last-rewritten=2026-10-21 -->

@@ -208,7 +208,6 @@ pub fn canonicalizeAlloc(
             current = next;
             hops += 1;
             if (hops >= max_symlink_hops) {
-                allocator.free(current);
                 return error.SymLinkLoop;
             }
         } else {
@@ -494,4 +493,37 @@ test "Scope.resolveAlloc: symlink that stays inside the root is allowed and cano
     const expected = try path.joinWithStyle(testing.allocator, path.PathStyle.current(), &.{ root_path, "real", "data.txt" });
     defer testing.allocator.free(expected);
     try testing.expectEqualStrings(expected, resolved);
+}
+
+test "canonicalizeAlloc & Scope.resolveAlloc: symlink loop returns SymLinkLoop with zero leaks and no double-free" {
+    if (path.PathStyle.current() != .posix) return error.SkipZigTest;
+
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root_path = root_buf[0..root_len];
+
+    try tmp.dir.symLink(io, "b", "a", .{});
+    try tmp.dir.symLink(io, "a", "b", .{});
+
+    const loop_abs = try path.joinWithStyle(testing.allocator, .posix, &.{ root_path, "a" });
+    defer testing.allocator.free(loop_abs);
+
+    try testing.expectError(
+        error.SymLinkLoop,
+        canonicalizeAlloc(io, testing.allocator, .posix, loop_abs),
+    );
+
+    var scope = try Scope.initCanonical(testing.allocator, io, .posix, &.{
+        .{ .path = root_path },
+    });
+    defer scope.deinit();
+
+    try testing.expectError(
+        error.SymLinkLoop,
+        scope.resolveAlloc(io, testing.allocator, "a", root_path),
+    );
 }

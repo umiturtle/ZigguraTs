@@ -17,6 +17,15 @@ fn typeIdOf(comptime T: type) usize {
     return @intFromPtr(@typeName(T).ptr);
 }
 
+/// Borrowed, read-only view of one raw transport request header (`name: value`).
+/// Slices are owned by the transport and only valid for the duration of the call.
+pub const HeaderView = struct {
+    /// Header name as received (compare case-insensitively).
+    name: []const u8,
+    /// Header value (opaque bytes, never NUL terminated).
+    value: []const u8,
+};
+
 /// Per-invocation execution context passed to RPC command functions requesting `*Ctx`.
 pub const Ctx = struct {
     /// Zig 0.17 asynchronous / filesystem / synchronization I/O token.
@@ -26,8 +35,12 @@ pub const Ctx = struct {
     scratch: Allocator,
     /// Optional caller origin / peer identifier (e.g. `"tauri://localhost"`, `"ws://127.0.0.1"`).
     origin: []const u8 = "",
-    /// Raw unparsed request payload bytes.
-    raw_body: []const u8 = "",
+    /// Raw unparsed request payload bytes exactly as received by the transport (read-only).
+    /// `null` until a transport attaches it via `withRawRequest` or `Handler.dispatch` fills it in.
+    raw_body: ?[]const u8 = null,
+    /// Raw incoming request headers (read-only, borrowed from the transport for this call).
+    /// Look them up with `header(name)`, which matches names case-insensitively.
+    raw_headers: []const HeaderView = &.{},
     /// JSON array of the ACL scope objects that granted this call. This is opaque bytes to
     /// `zts_rpc`; the owning plugin (`zts_tauri/acl.zig`) interprets it, keeping the RPC package
     /// independent of the desktop security model. `""` means "no scope restriction".
@@ -43,6 +56,23 @@ pub const Ctx = struct {
             .io = io,
             .scratch = scratch,
         };
+    }
+
+    /// Returns a copy of this `Ctx` carrying the transport's raw request `body` and `headers`
+    /// (zero allocations; both slices are borrowed for the duration of the call).
+    pub fn withRawRequest(self: Ctx, body: []const u8, headers: []const HeaderView) Ctx {
+        var copy = self;
+        copy.raw_body = body;
+        copy.raw_headers = headers;
+        return copy;
+    }
+
+    /// Case-insensitive lookup of the first raw request header named `name`, or `null`.
+    pub fn header(self: *const Ctx, name: []const u8) ?[]const u8 {
+        for (self.raw_headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
+        }
+        return null;
     }
 
     /// Attaches a strongly typed pointer `*T` to this `Ctx` with zero allocations.
@@ -164,7 +194,7 @@ pub const Handler = struct {
         command: []const u8,
         payload: []const u8,
     ) core.OutgoingResponse {
-        ctx.raw_body = payload;
+        if (ctx.raw_body == null) ctx.raw_body = payload;
         return self.dispatchFn(self.userdata, resp_allocator, ctx, command, payload);
     }
 
@@ -184,3 +214,42 @@ pub const Handler = struct {
         return self.dispatch(allocator, &ctx, command, payload);
     }
 };
+
+test "Ctx.withRawRequest exposes raw body and case-insensitive headers" {
+    var ctx = Ctx.init(std.testing.io, std.testing.allocator);
+    try std.testing.expect(ctx.raw_body == null);
+    try std.testing.expect(ctx.header("content-type") == null);
+
+    const hdrs = [_]HeaderView{
+        .{ .name = "Content-Type", .value = "application/octet-stream" },
+        .{ .name = "X-Trace-Id", .value = "abc123" },
+        .{ .name = "x-trace-id", .value = "shadowed" },
+    };
+    ctx = ctx.withRawRequest("\x00\x01raw", &hdrs);
+    try std.testing.expectEqualStrings("\x00\x01raw", ctx.raw_body.?);
+    try std.testing.expectEqualStrings("application/octet-stream", ctx.header("content-type").?);
+    try std.testing.expectEqualStrings("abc123", ctx.header("X-TRACE-ID").?);
+    try std.testing.expect(ctx.header("missing") == null);
+}
+
+test "Handler.dispatch fills raw_body only when the transport did not attach one" {
+    const Echo = struct {
+        fn dispatchFn(_: ?*anyopaque, _: Allocator, ctx: *Ctx, _: []const u8, _: []const u8) core.OutgoingResponse {
+            return .{
+                .status = .ok,
+                .http_code = 200,
+                .content_type = "application/octet-stream",
+                .body = core.OwnedBytes.static(ctx.raw_body.?),
+            };
+        }
+    };
+    const h: Handler = .{ .dispatchFn = Echo.dispatchFn };
+
+    var plain = Ctx.init(std.testing.io, std.testing.allocator);
+    const r1 = h.dispatch(std.testing.allocator, &plain, "x", "payload");
+    try std.testing.expectEqualStrings("payload", r1.body.slice());
+
+    var wrapped = Ctx.init(std.testing.io, std.testing.allocator).withRawRequest("envelope", &.{});
+    const r2 = h.dispatch(std.testing.allocator, &wrapped, "x", "decrypted");
+    try std.testing.expectEqualStrings("envelope", r2.body.slice());
+}

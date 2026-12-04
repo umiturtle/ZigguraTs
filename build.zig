@@ -46,9 +46,36 @@ pub fn embedFrontendDir(
     return .{ .run = embedded.run, .module = embedded.module };
 }
 
+// Private variants reuse the public module's settings and read-only link inputs (including the
+// macOS shim), but have their own import table. Each artifact uses only one variant of a source.
+fn withImport(b: *std.Build, base: *const std.Build.Module, name: []const u8, replacement: *std.Build.Module) *std.Build.Module {
+    const variant = b.createModule(.{});
+    variant.init(b, .{ .existing = base });
+    variant.cached_graph = .{ .modules = &.{}, .names = &.{} };
+    variant.import_table = .empty;
+    for (base.import_table.keys(), base.import_table.values()) |key, mod| {
+        variant.addImport(key, if (std.mem.eql(u8, key, name)) replacement else mod);
+    }
+    return variant;
+}
+
+const NativeBackends = struct {
+    gtk: bool,
+    macos: bool,
+    windows: bool,
+
+    fn addOptions(self: NativeBackends, opts: *std.Build.Step.Options) void {
+        opts.addOption(bool, "enable_gtk", self.gtk);
+        opts.addOption(bool, "enable_macos", self.macos);
+        opts.addOption(bool, "enable_windows", self.windows);
+    }
+};
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const is_release_strip = (optimize == .small or optimize == .fast);
+    const strip: ?bool = if (is_release_strip) true else null;
 
     const is_linux = target.result.os.tag == .linux;
     const enable_gtk = b.option(
@@ -69,23 +96,33 @@ pub fn build(b: *std.Build) void {
     // Windows native backend (`Win32` + Direct `WebView2`, `M3-02`). Auto-enabled for Windows
     // targets; the Win32/COM declarations are never analyzed on other OSes.
     const is_windows = target.result.os.tag == .windows;
+    const unwind_tables: ?std.builtin.UnwindTables = if (optimize == .small and !is_windows) .none else null;
     const enable_windows = b.option(
         bool,
         "windows",
         "Enable native Windows Win32 + Direct WebView2 backend (default: auto-detected from the target OS)",
     ) orelse is_windows;
 
-    const webview_opts = b.addOptions();
-    webview_opts.addOption(bool, "enable_gtk", is_linux and enable_gtk);
-    webview_opts.addOption(bool, "enable_macos", is_macos and enable_macos);
-    webview_opts.addOption(bool, "enable_windows", is_windows and enable_windows);
+    const backends: NativeBackends = .{
+        .gtk = is_linux and enable_gtk,
+        .macos = is_macos and enable_macos,
+        .windows = is_windows and enable_windows,
+    };
+    const has_native_webview = backends.gtk or backends.macos or backends.windows;
+    const enable_headless_mock = b.option(
+        bool,
+        "headless-mock",
+        "Include the HeadlessMock WebView (default: off for native ReleaseSmall/ReleaseFast)",
+    ) orelse (!is_release_strip or !has_native_webview);
 
-    // `M4-01`: native dialog & clipboard backends reuse the same per-OS switches. Keeping them in
-    // a separate option module means `zts_tauri` never sees the flag and stays GUI-free.
+    // Tauri's native plugins only need the OS flags. WebView variants add their own flags so
+    // the test and C ABI artifacts can keep the mock without changing the public module.
     const native_opts = b.addOptions();
-    native_opts.addOption(bool, "enable_gtk", is_linux and enable_gtk);
-    native_opts.addOption(bool, "enable_macos", is_macos and enable_macos);
-    native_opts.addOption(bool, "enable_windows", is_windows and enable_windows);
+    backends.addOptions(native_opts);
+    const webview_opts = b.addOptions();
+    backends.addOptions(webview_opts);
+    webview_opts.addOption(bool, "enable_headless_mock", enable_headless_mock);
+    webview_opts.addOption(bool, "export_c_api", false);
 
     // -------------------------------------------------------------------------
     // 1. Standalone Public Modules (independently importable via `b.dependency`)
@@ -94,11 +131,23 @@ pub fn build(b: *std.Build) void {
 
     // Level 0: `zts_foundation` — Zero-dependency runtime primitives (`OwnedBytes`,
     // `HandlePool`, `RingQueue`, `geometry`, `url`, `glob`, `html_escape`, `OutgoingResponse`).
+    // `geometry`, `handle_pool`, `owned_bytes` and `queue` live in Agora's `agora_core` (pinned in
+    // `build.zig.zon`) and are re-exported unchanged through `zts_foundation`.
+    const agora_dep = b.dependency("agora", .{ .target = target, .optimize = optimize });
+    const agora_core_mod = agora_dep.module("agora_core");
+    // Zig 0.17.1 crashes with SIGSEGV when a submodule explicitly passes `-fno-strip`
+    // (`strip = false`) inside a `wasm32-freestanding` `-Osmall` compilation.
+    if (agora_core_mod.strip == false) agora_core_mod.strip = null;
     const foundation_mod = b.addModule("zts_foundation", .{
         .root_source_file = b.path("src/core/foundation.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
         .link_libc = false,
+        .imports = &.{
+            .{ .name = "agora_core", .module = agora_core_mod },
+        },
     });
 
     // Level 1a: `zts_web` — Standalone embedded asset server, RFC 9110 `206` HTTP Range
@@ -107,6 +156,8 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/core/web.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
         .link_libc = false,
         .imports = &.{
             .{ .name = "zts_foundation", .module = foundation_mod },
@@ -119,6 +170,8 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/rpc/mod.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
         .link_libc = false,
         .imports = &.{
             .{ .name = "zts_foundation", .module = foundation_mod },
@@ -131,6 +184,8 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/bridge/mod.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
         .link_libc = false,
         .imports = &.{
             .{ .name = "zts_foundation", .module = foundation_mod },
@@ -141,73 +196,60 @@ pub fn build(b: *std.Build) void {
 
     // Level 1d: `zts_webview` — Standalone minimal native WebView (`GTK3 + WebKit2GTK 4.1`),
     // `HeadlessMock`, and flat C ABI (`include/zts_webview.h`). Zero JSON / RPC / Tauri coupling!
-    const native_linux_gtk = is_linux and enable_gtk;
-    const native_macos = is_macos and enable_macos;
-    const native_windows = is_windows and enable_windows;
     const webview_mod = b.addModule("zts_webview", .{
         .root_source_file = b.path("src/webview/mod.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = (is_linux and enable_gtk) or native_macos or native_windows,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
+        .link_libc = has_native_webview,
         .imports = &.{
             .{ .name = "zts_foundation", .module = foundation_mod },
             .{ .name = "webview_options", .module = webview_opts.createModule() },
         },
     });
-    if (is_linux and enable_gtk) {
-        webview_mod.linkSystemLibrary("gtk+-3.0", .{});
-        webview_mod.linkSystemLibrary("webkit2gtk-4.1", .{});
-        webview_mod.linkSystemLibrary("libsoup-3.0", .{});
-        webview_mod.linkSystemLibrary("javascriptcoregtk-4.1", .{});
-    }
-    if (native_macos) {
+
+    // The Linux/macOS/Windows link-library list lives here, ONCE. `zts_webview` itself uses it, and
+    // because a static archive does not propagate the OS libraries its objects need, every *consumer*
+    // of `libzts_webview` (the strict C99 ABI check and `examples/c_embed`) applies it as well.
+    // Windows: the same import libraries Microsoft's `WebView2Loader.lib` declares, resolved from the
+    // Zig 0.17 toolchain's bundled `x86_64-windows-gnu` import libs (no SDK / MSVC needed).
+    // `use_pkg_config = .no` is mandatory: the GitHub-hosted Windows runners have no `pkg-config`
+    // executable, and Zig's default (`.yes`) turns every `kernel32` lookup into a hard configure
+    // error before the linker ever runs.
+    const linkWebviewNativeDeps = struct {
+        fn apply(mod: *std.Build.Module, native: NativeBackends) void {
+            if (native.gtk) {
+                for ([_][]const u8{ "gtk+-3.0", "webkit2gtk-4.1", "libsoup-3.0", "javascriptcoregtk-4.1" }) |lib|
+                    mod.linkSystemLibrary(lib, .{});
+            }
+            if (native.macos) {
+                mod.linkFramework("Cocoa", .{});
+                mod.linkFramework("WebKit", .{});
+                mod.linkFramework("Foundation", .{});
+            }
+            if (native.windows) {
+                for ([_][]const u8{ "user32", "kernel32", "ole32", "oleaut32", "shlwapi", "dwmapi", "advapi32", "gdi32", "shell32", "comdlg32" }) |lib|
+                    mod.linkSystemLibrary(lib, .{ .use_pkg_config = .no });
+            }
+        }
+    }.apply;
+    linkWebviewNativeDeps(webview_mod, backends);
+    if (backends.macos) {
         // Pure C ABI Objective-C shim: no `@cImport`, no `addTranslateC`, ~2s cold link.
         webview_mod.addCSourceFile(.{
             .file = b.path("src/webview/macos_shim.m"),
             .flags = &.{ "-fobjc-arc", "-fno-objc-arc-exceptions", "-Wall", "-Wextra" },
         });
-        webview_mod.linkFramework("Cocoa", .{});
-        webview_mod.linkFramework("WebKit", .{});
-        webview_mod.linkFramework("Foundation", .{});
     }
-    if (native_windows) {
-        // Same import libraries Microsoft's `WebView2Loader.lib` declares — resolved from the
-        // Zig 0.17 toolchain's bundled `x86_64-windows-gnu` import libs (no SDK / MSVC needed).
-        // `use_pkg_config = .no` is mandatory: the GitHub-hosted Windows runners have no
-        // `pkg-config` executable, and Zig's default (`.yes`) turns every `kernel32` lookup into a
-        // hard configure error before the linker ever runs.
-        for ([_][]const u8{
-            "user32", "kernel32", "ole32", "oleaut32", "shlwapi",
-            "dwmapi", "advapi32", "gdi32", "shell32",  "comdlg32",
-        }) |lib| webview_mod.linkSystemLibrary(lib, .{ .use_pkg_config = .no });
-    }
-
-    // A static archive does not propagate the OS libraries its objects need, so every *consumer* of
-    // `libzts_webview` (the strict C99 ABI check and `examples/c_embed`) declares them itself.
-    const linkWebviewNativeDeps = struct {
-        fn apply(mod: *std.Build.Module, b_inner: *std.Build, linux: bool, macos: bool, windows: bool) void {
-            if (linux) {
-                for ([_][]const u8{ "gtk+-3.0", "webkit2gtk-4.1", "libsoup-3.0", "javascriptcoregtk-4.1" }) |lib|
-                    mod.linkSystemLibrary(lib, .{});
-            }
-            if (macos) {
-                mod.linkFramework("Cocoa", .{});
-                mod.linkFramework("WebKit", .{});
-                mod.linkFramework("Foundation", .{});
-            }
-            if (windows) {
-                for ([_][]const u8{ "user32", "kernel32", "ole32", "oleaut32", "shlwapi", "dwmapi", "advapi32", "gdi32", "shell32", "comdlg32" }) |lib|
-                    mod.linkSystemLibrary(lib, .{ .use_pkg_config = .no });
-            }
-            _ = b_inner;
-        }
-    }.apply;
 
     // Level 1e: `zts_core` — Desktop framework core (`zts_foundation` + `zts_web` + Window `Host` VTable).
     const core_mod = b.addModule("zts_core", .{
         .root_source_file = b.path("src/core/mod.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
         .link_libc = false,
         .imports = &.{
             .{ .name = "zts_foundation", .module = foundation_mod },
@@ -221,6 +263,8 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/tauri/mod.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
         .link_libc = false,
         .imports = &.{
             .{ .name = "zts_foundation", .module = foundation_mod },
@@ -237,22 +281,23 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/tauri/native.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = (is_linux and enable_gtk) or native_macos or native_windows,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
+        .link_libc = has_native_webview,
         .imports = &.{
-            .{ .name = "zts_foundation", .module = foundation_mod },
-            .{ .name = "zts_web", .module = web_mod },
-            .{ .name = "zts_core", .module = core_mod },
-            .{ .name = "zts_rpc", .module = rpc_mod },
+            // The backends consume the plugin vtables and snapshot types from the public
+            // `zts_tauri` module; importing them by name (not by file path) keeps every file
+            // owned by exactly one module, which is what lets an app import both modules.
             .{ .name = "zts_tauri", .module = tauri_mod },
             .{ .name = "native_options", .module = native_opts.createModule() },
         },
     });
-    if (is_linux and enable_gtk) {
+    if (backends.gtk) {
         tauri_native_mod.linkSystemLibrary("gtk+-3.0", .{});
         tauri_native_mod.linkSystemLibrary("gdk-3.0", .{});
         tauri_native_mod.linkSystemLibrary("glib-2.0", .{});
     }
-    if (native_macos) {
+    if (backends.macos) {
         tauri_native_mod.addCSourceFile(.{
             .file = b.path("src/tauri/native_macos_shim.m"),
             .flags = &.{ "-fobjc-arc", "-fno-objc-arc-exceptions", "-Wall", "-Wextra" },
@@ -272,7 +317,7 @@ pub fn build(b: *std.Build) void {
         // LaunchServices APIs.
         tauri_native_mod.linkFramework("UniformTypeIdentifiers", .{});
     }
-    if (native_windows) {
+    if (backends.windows) {
         for ([_][]const u8{
             // `comctl32` provides `SetWindowSubclass`, which is how `plugin:menu` learns about
             // `WM_COMMAND` without the webview having to know about menus.
@@ -286,10 +331,11 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/wasm/mod.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
         .link_libc = false,
         .imports = &.{
             .{ .name = "zts_foundation", .module = foundation_mod },
-            .{ .name = "zts_web", .module = web_mod },
             .{ .name = "zts_core", .module = core_mod },
             .{ .name = "zts_rpc", .module = rpc_mod },
             .{ .name = "zts_tauri", .module = tauri_mod },
@@ -302,6 +348,8 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/ssg/mod.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
         .link_libc = false,
         .imports = &.{
             .{ .name = "zts_foundation", .module = foundation_mod },
@@ -315,6 +363,8 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
         .imports = &.{
             .{ .name = "zts_foundation", .module = foundation_mod },
             .{ .name = "zts_web", .module = web_mod },
@@ -328,9 +378,41 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    // Level 2b: `zts_runtime_native` — the OPTIONAL bridge between `z_ts.DesktopRuntime` and
+    // `zts_tauri_native`. Kept out of `z_ts` so a headless / HTTP / WASM consumer never links
+    // GTK, Cocoa or Win32. Applications that want native menus, trays, dialogs and clipboard
+    // depend on this module and call `NativeRuntime.init(rt)`.
+    const runtime_native_mod = b.addModule("zts_runtime_native", .{
+        .root_source_file = b.path("src/runtime_native/mod.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
+        .link_libc = has_native_webview,
+        .imports = &.{
+            .{ .name = "z_ts", .module = root_mod },
+            .{ .name = "zts_core", .module = core_mod },
+            .{ .name = "zts_rpc", .module = rpc_mod },
+            .{ .name = "zts_tauri", .module = tauri_mod },
+            .{ .name = "zts_tauri_native", .module = tauri_native_mod },
+        },
+    });
+
     // -------------------------------------------------------------------------
     // 2. Test Targets (strictly enforces standalone extractability & C ABI in CI!)
     // -------------------------------------------------------------------------
+
+    // Reuse the public graph when it already includes the mock. Otherwise substitute the
+    // same mock-enabled webview everywhere in the test graph, even with -Dheadless-mock=false.
+    const test_webview_mod = if (enable_headless_mock) webview_mod else blk: {
+        const test_webview_opts = b.addOptions();
+        backends.addOptions(test_webview_opts);
+        test_webview_opts.addOption(bool, "enable_headless_mock", true);
+        test_webview_opts.addOption(bool, "export_c_api", false);
+        break :blk withImport(b, webview_mod, "webview_options", test_webview_opts.createModule());
+    };
+    const test_root_mod = if (enable_headless_mock) root_mod else withImport(b, root_mod, "zts_webview", test_webview_mod);
+    const test_runtime_native_mod = if (enable_headless_mock) runtime_native_mod else withImport(b, runtime_native_mod, "z_ts", test_root_mod);
 
     // Standalone external-consumer simulation: links ONLY standalone foundation modules
     // WITHOUT `zts_core` or `z_ts`!
@@ -338,13 +420,15 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/standalone_modules.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
         .link_libc = false,
         .imports = &.{
             .{ .name = "zts_foundation", .module = foundation_mod },
             .{ .name = "zts_web", .module = web_mod },
             .{ .name = "zts_rpc", .module = rpc_mod },
             .{ .name = "zts_bridge", .module = bridge_mod },
-            .{ .name = "zts_webview", .module = webview_mod },
+            .{ .name = "zts_webview", .module = test_webview_mod },
         },
     });
 
@@ -370,6 +454,8 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/ssg/wasm_app.zig"),
         .target = wasm_target,
         .optimize = wasm_optimize,
+        .strip = if (wasm_optimize == .small or wasm_optimize == .fast) true else null,
+        .unwind_tables = if (wasm_optimize == .small) .none else null,
         .link_libc = false,
         .imports = &.{
             .{ .name = "zts_core", .module = core_mod },
@@ -391,6 +477,8 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/ssg/wasm_app.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
         .link_libc = false,
         .imports = &.{
             .{ .name = "zts_core", .module = core_mod },
@@ -410,6 +498,8 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/ssg/embedded_consumer.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
         .link_libc = false,
         .imports = &.{
             .{ .name = "zts_web", .module = web_mod },
@@ -423,6 +513,8 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/ssg/export_demo.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
         .link_libc = false,
         .imports = &.{
             .{ .name = "zts_web", .module = web_mod },
@@ -446,6 +538,8 @@ pub fn build(b: *std.Build) void {
     const c_abi_mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
         .link_libc = true,
     });
     c_abi_mod.addIncludePath(b.path("include"));
@@ -453,13 +547,18 @@ pub fn build(b: *std.Build) void {
         .file = b.path("tests/webview/verify_c_abi.c"),
         .flags = &.{ "-std=c99", "-Wall", "-Wextra", "-Werror" },
     });
+    // The static archive is the only production artifact that forces the flat C entry points.
+    const c_api_webview_opts = b.addOptions();
+    backends.addOptions(c_api_webview_opts);
+    c_api_webview_opts.addOption(bool, "enable_headless_mock", true);
+    c_api_webview_opts.addOption(bool, "export_c_api", true);
     const c_abi_lib = b.addLibrary(.{
         .name = "zts_webview_static",
         .linkage = .static,
-        .root_module = webview_mod,
+        .root_module = withImport(b, webview_mod, "webview_options", c_api_webview_opts.createModule()),
     });
     c_abi_mod.linkLibrary(c_abi_lib);
-    linkWebviewNativeDeps(c_abi_mod, b, native_linux_gtk, native_macos, native_windows);
+    linkWebviewNativeDeps(c_abi_mod, backends);
     const c_abi_exe = b.addExecutable(.{
         .name = "verify_webview_c_abi",
         .root_module = c_abi_mod,
@@ -468,10 +567,12 @@ pub fn build(b: *std.Build) void {
     // `M3-03`: a **pure C99** host that owns its own window + event loop and mounts `zts_webview`
     // as an overlay child. Only built where a native backend exists (it opens a real window).
     var c_embed_run: ?*std.Build.Step.Run = null;
-    if (native_linux_gtk or native_macos or native_windows) {
+    if (has_native_webview) {
         const c_embed_mod = b.createModule(.{
             .target = target,
             .optimize = optimize,
+            .strip = strip,
+            .unwind_tables = unwind_tables,
             .link_libc = true,
         });
         c_embed_mod.addIncludePath(b.path("include"));
@@ -480,7 +581,7 @@ pub fn build(b: *std.Build) void {
             .flags = &.{ "-std=c99", "-Wall", "-Wextra", "-Werror" },
         });
         c_embed_mod.linkLibrary(c_abi_lib);
-        linkWebviewNativeDeps(c_embed_mod, b, native_linux_gtk, native_macos, native_windows);
+        linkWebviewNativeDeps(c_embed_mod, backends);
         const c_embed_exe = b.addExecutable(.{
             .name = "zts_c_embed",
             .root_module = c_embed_mod,
@@ -495,11 +596,13 @@ pub fn build(b: *std.Build) void {
     // `M3-02` deployment proof: a **single** self-contained `.exe` (no `WebView2Loader.dll`).
     // Built for every Windows target — including Linux -> `-Dtarget=x86_64-windows-gnu` — and
     // installed so `ci-windows` can execute the exact shipped binary.
-    if (native_windows) {
+    if (backends.windows) {
         const smoke_mod = b.createModule(.{
             .root_source_file = b.path("tests/webview/windows_smoke.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
+            .unwind_tables = unwind_tables,
             .link_libc = true,
             .imports = &.{
                 .{ .name = "zts_webview", .module = webview_mod },
@@ -518,6 +621,8 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tests/webview/windows_e2e.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
+            .unwind_tables = unwind_tables,
             .link_libc = true,
             .imports = &.{
                 .{ .name = "zts_webview", .module = webview_mod },
@@ -535,14 +640,34 @@ pub fn build(b: *std.Build) void {
     const web_tests = b.addTest(.{ .root_module = web_mod });
     const rpc_tests = b.addTest(.{ .root_module = rpc_mod });
     const bridge_tests = b.addTest(.{ .root_module = bridge_mod });
-    const webview_tests = b.addTest(.{ .root_module = webview_mod });
+    const webview_tests = b.addTest(.{ .root_module = test_webview_mod });
     const core_tests = b.addTest(.{ .root_module = core_mod });
     const tauri_tests = b.addTest(.{ .root_module = tauri_mod });
     const tauri_native_tests = b.addTest(.{ .root_module = tauri_native_mod });
+    const runtime_native_tests = b.addTest(.{ .root_module = test_runtime_native_mod });
+    const native_integration_mod = b.createModule(.{
+        .root_source_file = b.path("tests/native/integration.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
+        // The test reads one environment escape hatch (`ZTS_SKIP_NATIVE_WEBKIT`) via `std.c.getenv`,
+        // so it always links libc even on a `-Dgtk=false` build.
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "z_ts", .module = test_root_mod },
+            .{ .name = "zts_core", .module = core_mod },
+            .{ .name = "zts_tauri", .module = tauri_mod },
+            .{ .name = "zts_webview", .module = test_webview_mod },
+            .{ .name = "zts_tauri_native", .module = tauri_native_mod },
+            .{ .name = "zts_runtime_native", .module = test_runtime_native_mod },
+        },
+    });
+    const native_integration_tests = b.addTest(.{ .root_module = native_integration_mod });
     const wasm_tests = b.addTest(.{ .root_module = wasm_mod });
     const ssg_tests = b.addTest(.{ .root_module = ssg_mod });
     const standalone_tests = b.addTest(.{ .root_module = standalone_consumer_mod });
-    const umbrella_tests = b.addTest(.{ .root_module = root_mod });
+    const umbrella_tests = b.addTest(.{ .root_module = test_root_mod });
 
     // Bundle unmodified upstream `@tauri-apps/api` v2 (`tsc --noEmit --strict` + `esbuild`) and
     // run full live E2E tests against BOTH `BridgeServer`+Node22 (all 3 OSes) AND `WebKit2GTK 4.1`!
@@ -557,8 +682,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/tauri/e2e_live.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
         .imports = &.{
-            .{ .name = "z_ts", .module = root_mod },
+            .{ .name = "z_ts", .module = test_root_mod },
             .{ .name = "e2e_bundle", .module = b.createModule(.{ .root_source_file = bundled_tauri_js }) },
         },
     });
@@ -609,6 +736,8 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/build_tools/assets.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
+            .unwind_tables = unwind_tables,
             .link_libc = false,
         }),
     });
@@ -619,6 +748,8 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/docsite/mod.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
         .link_libc = false,
     });
     const docsite_tests = b.addTest(.{ .root_module = docsite_mod });
@@ -672,6 +803,8 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/bundler/mod.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
         .link_libc = false,
     });
 
@@ -679,6 +812,8 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/cli/mod.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
         .link_libc = false,
     });
     const cli_tests = b.addTest(.{ .root_module = cli_mod });
@@ -690,6 +825,8 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/cli/main.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
+            .unwind_tables = unwind_tables,
             .link_libc = false,
             .imports = &.{
                 .{ .name = "zts_cli_options", .module = cli_options.createModule() },
@@ -716,6 +853,12 @@ pub fn build(b: *std.Build) void {
     const run_tauri_native_tests = b.addRunArtifact(tauri_native_tests);
     run_tauri_native_tests.has_side_effects = true;
     test_step.dependOn(&run_tauri_native_tests.step);
+    const run_runtime_native_tests = b.addRunArtifact(runtime_native_tests);
+    run_runtime_native_tests.has_side_effects = true;
+    test_step.dependOn(&run_runtime_native_tests.step);
+    const run_native_integration_tests = b.addRunArtifact(native_integration_tests);
+    run_native_integration_tests.has_side_effects = true;
+    test_step.dependOn(&run_native_integration_tests.step);
     test_step.dependOn(&b.addRunArtifact(wasm_tests).step);
     test_step.dependOn(&b.addRunArtifact(ssg_tests).step);
     test_step.dependOn(&b.addRunArtifact(build_tools_tests).step);
@@ -733,5 +876,13 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_wasm_e2e.step);
     // Native Windows E2E (`M3-02`): real HWND + WebView2 round trip, `OK windows-wv2 …` marker.
     if (windows_e2e_run) |run_e2e| test_step.dependOn(&run_e2e.step);
+
+    // Targeted local/CI command for the cross-package OS boundary tests. The default `test`
+    // step runs them too; this step keeps the feedback loop short while iterating on natives.
+    const native_integration_step = b.step(
+        "test-native-integration",
+        "Run the OS boundary integration tests (needs a display for the native cases)",
+    );
+    native_integration_step.dependOn(&b.addRunArtifact(native_integration_tests).step);
     if (c_embed_run) |run_embed| test_step.dependOn(&run_embed.step);
 }

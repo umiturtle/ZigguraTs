@@ -23,8 +23,13 @@ container behaves differently.
 ## Build / toolchain
 
 **`error: FileNotFound` — Zig is missing.** `zigw` downloads Zig into a temporary directory; if that
-is blocked, put Zig 0.17.0 on `PATH` or set `ZTS_ZIG`. A cold container has no `~/.cache/zig`, so the
+is blocked, put Zig 0.17.1 on `PATH` or set `ZTS_ZIG`. A cold container has no `~/.cache/zig`, so the
 first build is always the slow one.
+
+**`quick-test` / `doctest` cannot find `agora_core`.** `zts_foundation` re-exports Agora v0.2.0
+(`build.zig.zon`). `./zigw quick-test` and `scripts/doc-tests.py` look for it in `$AGORA_ROOT`, a sibling
+`../Agora` checkout, then the Zig package cache (running `zig fetch` if needed). Offline, point
+`AGORA_ROOT` at an Agora v0.2.0 checkout.
 
 **`zig build` takes more than 90 seconds cold.** That is the `std.Build` runner compiling itself, not
 your code. Use `./zigw quick-test` locally and let persistent CI caches handle `zig build test`.
@@ -94,5 +99,3 @@ memory; use `embedFrontend` and check the CSP hashes of inline scripts.
 - App-author troubleshooting: [`../learn/en/guides/troubleshooting.md`](../learn/en/guides/troubleshooting.md)
 - Tutorials: [`../learn/en/tutorials/index.md`](../learn/en/tutorials/index.md)
 - [`../../AGENTS.md`](../../AGENTS.md) and [`../../scripts/ci-logs.sh`](../../scripts/ci-logs.sh)
-
-<!-- zts-doc-meta: source-version=0.1.1 verified=2026-10-21 last-rewritten=2026-10-21 -->

@@ -65,7 +65,7 @@
 
 
 > **進捗（M5-19 / 2026-10-21）**: P0 / P1 / P2 の**採用範囲すべて実装済み**。
-> [タスク票](../tasks/M5-19-tauri-gap-implementation.md) と
+> [タスク票](../tasks/archive/M5-19-tauri-gap-implementation.md) と
 > [標準プラグインの手引き](../learn/ja/guides/plugins.md)（§6 / §7）を参照してください。
 > TLS・OS フック・外部ツールが必要な機能は §4 のとおり理由付きで除外しています。
 
@@ -136,5 +136,3 @@ P0-4 は「生成しているのに使っていない」死にデータの解消
 
 > **数値を手で書かない**: 対応率や「何コマンド実装済み」は `zig build docs` の
 > `api_decls` / `api_members` を正とすること。このページは**定性リスト**に徹します。
-
-<!-- zts-doc-meta: source-version=0.1.1 verified=2026-10-21 last-rewritten=2026-11-14 -->

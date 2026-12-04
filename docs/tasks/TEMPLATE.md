@@ -1,7 +1,10 @@
 # Task <ID>: <タイトル>
 
 - **Status**: `in_progress` <!-- todo | in_progress | review | done | blocked -->
+- **Issue**: #<number>
 - **Branch**: `<arena/...>`
+- **Author**: `<agent or human name>`
+- **Reviewer**: `<distinct agent or human name>`
 - **Scope**: `<変更対象のディレクトリ一覧 例: src/ipc/, docs/architecture/ipc.md>`
 - **Upstream Reference**: `<参照した本家コード 例: vendor/tauri/crates/tauri/src/ipc/>`
 - **Next Step**: `<コンテキストが今この瞬間に飛んでも次のターンで迷わず実行できる具体的な 1 アクション>`
@@ -30,5 +33,3 @@
 ## 3. 設計判断・技術メモ・ハマりどころ
 
 - ...
-
-<!-- zts-doc-meta: source-version=0.1.1 verified=2026-10-21 last-rewritten=2026-11-14 -->

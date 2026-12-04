@@ -6,7 +6,7 @@
 //! - `zts_web`: Standalone embedded asset delivery, HTTP `206` Range seeking, MIME, URL & CSP.
 //! - `zts_rpc`: Standalone `comptime` JSON/Binary RPC router, codec & strict TypeScript generator (`tsgen`).
 //! - `zts_bridge`: Standalone pure-Zig HTTP/1.1 + `206` Range + triple-CSRF RPC + SSE live server.
-//! - `zts_webview`: Standalone minimal native WebView (`GTK3 + WebKit2GTK 4.1`) + `HeadlessMock` + C ABI.
+//! - `zts_webview`: Standalone minimal native WebView (Linux `GTK3 + WebKit2GTK 4.1`, macOS `WKWebView`, Windows `WebView2`) + `HeadlessMock` + C ABI.
 //! - `zts_tauri`: Tauri v2 wire protocol, `Channel(T)` streaming & standard plugin command modules.
 //! - `zts_wasm`: Isomorphic `wasm32-freestanding` runtime (`WasmHost`, `Instance`, C ABI exports).
 //! - `zts_ssg`: Bidirectional static site generation (`embedFrontendDir` + serverless `dist/` exporter).
@@ -14,7 +14,7 @@
 
 const std = @import("std");
 
-pub const version = std.SemanticVersion{ .major = 0, .minor = 1, .patch = 0 };
+pub const version = std.SemanticVersion{ .major = 0, .minor = 2, .patch = 0 };
 
 pub const foundation = @import("zts_foundation");
 pub const web = @import("zts_web");
@@ -33,15 +33,10 @@ pub const WebviewHost = webview_host.WebviewHost;
 pub const DesktopConfig = app_runtime.DesktopConfig;
 pub const DesktopRuntime = app_runtime.DesktopRuntime;
 
-test {
-    _ = bridge_host;
-    _ = webview_host;
-    _ = app_runtime;
-}
-
 test "z_ts scaffold version & unified nominal Handle identity across standalone modules" {
     try std.testing.expectEqual(@as(usize, 0), version.major);
-    try std.testing.expectEqual(@as(usize, 1), version.minor);
+    try std.testing.expectEqual(@as(usize, 2), version.minor);
+    try std.testing.expectEqual(@as(usize, 0), version.patch);
     comptime {
         std.debug.assert(foundation.Handle(.window) == core.WindowId);
         std.debug.assert(foundation.Handle(.window) == rpc.Handle(.window));
@@ -96,4 +91,5 @@ test {
     _ = ssg;
     _ = bridge_host;
     _ = webview_host;
+    _ = app_runtime;
 }

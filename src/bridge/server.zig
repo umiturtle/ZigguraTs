@@ -71,6 +71,8 @@ const ExtractedHeaders = struct {
     range: ?[]const u8 = null,
     /// `Accept-Encoding` for pre-compressed asset twins (P0-4).
     accept_encoding: ?[]const u8 = null,
+    /// Every request header (scratch-owned copies) for `rpc.Ctx.raw_headers`.
+    all: []const rpc.HeaderView = &.{},
 };
 
 /// The Live Preview server: static assets + `206` range + `ipc://` RPC + SSE, all in pure Zig with no
@@ -101,6 +103,9 @@ pub const BridgeServer = struct {
     net_server: Io.net.Server,
     /// The port actually bound (`config.port` may have been 0).
     bound_port: u16,
+    /// Whether the listener is an IPv6 socket (`::1`, `::`); picks the wake-up address and the
+    /// `baseUrl()` spelling.
+    bound_ip6: bool = false,
     /// Set by `stop()`; connection threads poll it.
     stopping: std.atomic.Value(bool) = .init(false),
     /// Whether the accept thread and every worker have finished.
@@ -137,6 +142,7 @@ pub const BridgeServer = struct {
             .sse_hub = sse.SseHub.init(allocator),
             .net_server = net_srv,
             .bound_port = actual_port,
+            .bound_ip6 = net_srv.socket.address == .ip6,
         };
 
         self.accept_thread = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, acceptLoop, .{self});
@@ -165,7 +171,8 @@ pub const BridgeServer = struct {
             // 2. Wake blocking `accept()` reliably across Linux, macOS, AND Windows Winsock2
             //    via a fast loopback poke and join `accept_thread` BEFORE closing the listener
             //    handle (preventing Windows AFD `NTSTATUS=0xc0000008 INVALID_HANDLE` noise).
-            const wake_addr: Io.net.IpAddress = .{ .ip4 = .loopback(self.bound_port) };
+            //    The poke uses the listener's own family: an IPv6-only socket never sees `127.0.0.1`.
+            const wake_addr = wakeAddress(self.bound_ip6, self.bound_port);
             if (wake_addr.connect(io, .{ .mode = .stream })) |wake_stream| {
                 wake_stream.close(io);
                 self.accept_thread.join();
@@ -198,9 +205,40 @@ pub const BridgeServer = struct {
         self.config = self.config.withEnv(ptr);
     }
 
-    /// `http://127.0.0.1:<port>` formatted into `buf`.
+    /// `http://127.0.0.1:<port>` (IPv4 listener) or `http://[::1]:<port>` (IPv6 listener)
+    /// formatted into `buf`.
     pub fn baseUrl(self: *const BridgeServer, buf: *[64]u8) []const u8 {
-        return std.fmt.bufPrint(buf, "http://127.0.0.1:{d}", .{self.bound_port}) catch unreachable;
+        return formatBaseUrl(buf, self.bound_ip6, self.bound_port);
+    }
+
+    /// The loopback base URL for a listener of the given family; IPv6 literals are bracketed.
+    pub fn formatBaseUrl(buf: *[64]u8, ip6: bool, bound_port: u16) []const u8 {
+        if (ip6) return std.fmt.bufPrint(buf, "http://[::1]:{d}", .{bound_port}) catch unreachable;
+        return std.fmt.bufPrint(buf, "http://127.0.0.1:{d}", .{bound_port}) catch unreachable;
+    }
+
+    /// The loopback address that reaches a listener of the given family (used to wake `accept()`).
+    pub fn wakeAddress(ip6: bool, bound_port: u16) Io.net.IpAddress {
+        return if (ip6) .{ .ip6 = .loopback(bound_port) } else .{ .ip4 = .loopback(bound_port) };
+    }
+
+    /// What the accept loop does after a failed `accept()`.
+    pub const AcceptAction = enum {
+        /// A single connection failed (peer reset, firewall, protocol hiccup): accept the next.
+        retry,
+        /// Resource exhaustion (fd quota, buffers): back off briefly, then accept again.
+        backoff,
+        /// The listener itself is gone or the thread was cancelled: stop the loop.
+        stop,
+    };
+
+    /// Classifies an `accept()` error so a transient failure never kills the accept loop.
+    pub fn acceptAction(err: Io.net.Server.AcceptError) AcceptAction {
+        return switch (err) {
+            error.ConnectionAborted, error.ProtocolFailure, error.BlockedByFirewall, error.WouldBlock => .retry,
+            error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => .backoff,
+            error.SocketNotListening, error.NetworkDown, error.Unexpected, error.Canceled => .stop,
+        };
     }
 
     /// The token the browser session cookie must carry.
@@ -243,9 +281,13 @@ pub const BridgeServer = struct {
         }
 
         while (!self.stopping.load(.acquire)) {
-            const stream = self.net_server.accept(self.io) catch |err| switch (err) {
-                error.ConnectionAborted => continue,
-                else => break,
+            const stream = self.net_server.accept(self.io) catch |err| switch (acceptAction(err)) {
+                .retry => continue,
+                .backoff => {
+                    self.io.sleep(.fromMilliseconds(50), .awake) catch break;
+                    continue;
+                },
+                .stop => break,
             };
 
             if (self.stopping.load(.acquire)) {
@@ -281,12 +323,18 @@ pub const BridgeServer = struct {
         conn_id: foundation.Handle(.bridge_conn),
     ) void {
         defer {
+            {
+                self.conn_mu.lockUncancelable(self.io);
+                defer self.conn_mu.unlock(self.io);
+                _ = self.active_conns.release(conn_id) catch {};
+            }
             stream.close(self.io);
-            self.conn_mu.lockUncancelable(self.io);
-            _ = self.active_conns.release(conn_id) catch {};
-            self.active_workers -= 1;
-            if (self.active_workers == 0) self.conn_done.broadcast(self.io);
-            self.conn_mu.unlock(self.io);
+            {
+                self.conn_mu.lockUncancelable(self.io);
+                defer self.conn_mu.unlock(self.io);
+                self.active_workers -= 1;
+                if (self.active_workers == 0) self.conn_done.broadcast(self.io);
+            }
         }
 
         var read_buf: [8192]u8 = undefined;
@@ -310,18 +358,24 @@ pub const BridgeServer = struct {
             // Copy request metadata BEFORE reading body (`readerExpectContinue` invalidates `req.head` strings!).
             const method = req.head.method;
             const content_length = req.head.content_length;
+            const req_keep_alive = req.head.keep_alive;
             const target = scratch.dupe(u8, req.head.target) catch return;
             const hdrs = extractHeaders(scratch, &req) catch return;
 
             const keep_alive = self.routeRequest(stream, &req, scratch, method, content_length, target, hdrs) catch return;
-            if (!keep_alive) return;
+            if (!keep_alive or !req_keep_alive) return;
         }
     }
 
     fn extractHeaders(scratch: Allocator, req: *http.Server.Request) Allocator.Error!ExtractedHeaders {
         var out: ExtractedHeaders = .{};
+        var all: std.ArrayList(rpc.HeaderView) = .empty;
         var it = req.iterateHeaders();
         while (it.next()) |h| {
+            try all.append(scratch, .{
+                .name = try scratch.dupe(u8, h.name),
+                .value = try scratch.dupe(u8, h.value),
+            });
             if (std.ascii.eqlIgnoreCase(h.name, "origin")) {
                 out.origin = try scratch.dupe(u8, h.value);
             } else if (std.ascii.eqlIgnoreCase(h.name, "host")) {
@@ -336,6 +390,7 @@ pub const BridgeServer = struct {
                 out.accept_encoding = try scratch.dupe(u8, h.value);
             }
         }
+        out.all = all.items;
         return out;
     }
 
@@ -417,12 +472,13 @@ pub const BridgeServer = struct {
             const handler = self.config.rpc_handler orelse {
                 try req.respond("{\"code\":\"NoRpcHandler\"}", .{
                     .status = .not_found,
+                    .keep_alive = false,
                     .extra_headers = &.{
                         .{ .name = "content-type", .value = "application/json" },
                         .{ .name = "tauri-response", .value = "error" },
                     },
                 });
-                return true;
+                return false;
             };
 
             var body_read_buf: [4096]u8 = undefined;
@@ -447,6 +503,7 @@ pub const BridgeServer = struct {
                 .scratch = scratch,
                 .origin = hdrs.origin orelse "",
                 .raw_body = body_bytes,
+                .raw_headers = hdrs.all,
                 .env_ptr = self.config.env_ptr,
                 .env_type_id = self.config.env_type_id,
             };
@@ -571,6 +628,44 @@ pub const BridgeServer = struct {
 // End-to-End Integration Test Suite (Live TCP Ephemeral Port + Node `fetch` + SSE + CSRF)
 // ============================================================================
 
+test "BridgeServer.formatBaseUrl brackets IPv6 and keeps IPv4 plain" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("http://127.0.0.1:8080", BridgeServer.formatBaseUrl(&buf, false, 8080));
+    try std.testing.expectEqualStrings("http://[::1]:8080", BridgeServer.formatBaseUrl(&buf, true, 8080));
+    try std.testing.expectEqualStrings("http://[::1]:65535", BridgeServer.formatBaseUrl(&buf, true, 65535));
+}
+
+test "BridgeServer.wakeAddress follows the bound address family" {
+    const v4 = BridgeServer.wakeAddress(false, 1234);
+    try std.testing.expect(v4 == .ip4);
+    try std.testing.expectEqual(@as(u16, 1234), v4.getPort());
+    const v6 = BridgeServer.wakeAddress(true, 4321);
+    try std.testing.expect(v6 == .ip6);
+    try std.testing.expectEqual(@as(u16, 4321), v6.getPort());
+}
+
+test "BridgeServer.acceptAction keeps the loop alive on transient errors" {
+    try std.testing.expectEqual(BridgeServer.AcceptAction.retry, BridgeServer.acceptAction(error.ConnectionAborted));
+    try std.testing.expectEqual(BridgeServer.AcceptAction.retry, BridgeServer.acceptAction(error.ProtocolFailure));
+    try std.testing.expectEqual(BridgeServer.AcceptAction.retry, BridgeServer.acceptAction(error.BlockedByFirewall));
+    try std.testing.expectEqual(BridgeServer.AcceptAction.backoff, BridgeServer.acceptAction(error.SystemFdQuotaExceeded));
+    try std.testing.expectEqual(BridgeServer.AcceptAction.stop, BridgeServer.acceptAction(error.SocketNotListening));
+    try std.testing.expectEqual(BridgeServer.AcceptAction.stop, BridgeServer.acceptAction(error.Canceled));
+}
+
+test "BridgeServer on an IPv6 loopback listener reports [::1] and shuts down" {
+    const srv = BridgeServer.start(std.testing.allocator, std.testing.io, .{ .host = "::1", .port = 0 }) catch |err| switch (err) {
+        // Hosts without IPv6 (some CI containers) cannot bind `::1`; nothing to test there.
+        error.AddressUnavailable, error.AddressFamilyUnsupported => return error.SkipZigTest,
+        else => return err,
+    };
+    var buf: [64]u8 = undefined;
+    const url = srv.baseUrl(&buf);
+    try std.testing.expect(std.mem.startsWith(u8, url, "http://[::1]:"));
+    // Must return promptly: the wake poke has to reach an IPv6-only listener.
+    srv.stopAndDeinit();
+}
+
 test "BridgeServer E2E on port 0: HTML bootstrap injection, 206 media seeking, JSON/Binary RPC, live SSE & 6 CSRF attacks -> 403" {
     const AppState = struct {
         total: i53 = 100,
@@ -661,4 +756,122 @@ test "BridgeServer E2E on port 0: HTML bootstrap injection, 206 media seeking, J
     }
 
     try testing.expectEqual(@as(i53, 150), state.total);
+}
+
+test "P1 regression: NoRpcHandler 404 sets connection: close and closes socket without draining POST body" {
+    const srv = try BridgeServer.start(
+        testing.allocator,
+        testing.io,
+        .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .rpc_handler = null,
+        },
+    );
+    defer srv.stopAndDeinit();
+
+    const port = srv.port();
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+    const stream = try addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+    defer stream.close(testing.io);
+
+    const post_body = "{\"a\":1234}";
+    var write_buf: [1024]u8 = undefined;
+    var writer = stream.writer(testing.io, &write_buf);
+    try writer.interface.print(
+        "POST /__zts_ipc__/ping HTTP/1.1\r\n" ++
+            "Host: 127.0.0.1:{d}\r\n" ++
+            "Origin: http://127.0.0.1:{d}\r\n" ++
+            "Cookie: {s}={s}\r\n" ++
+            "Tauri-Invoke-Key: {s}\r\n" ++
+            "Connection: keep-alive\r\n" ++
+            "Content-Length: {d}\r\n\r\n{s}",
+        .{
+            port,
+            port,
+            auth.cookie_name,
+            &srv.security.session_token,
+            &srv.security.invoke_key,
+            post_body.len,
+            post_body,
+        },
+    );
+    try writer.interface.flush();
+
+    var read_buf: [4096]u8 = undefined;
+    var reader = stream.reader(testing.io, &read_buf);
+    var resp: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer resp.deinit();
+    // Server MUST close the socket (EOF) after the 404 instead of keeping alive and trying to
+    // parse the undrained POST body as a second HTTP request!
+    _ = try reader.interface.streamRemaining(&resp.writer);
+
+    const raw = resp.written();
+    try testing.expect(std.mem.indexOf(u8, raw, "404 Not Found") != null);
+    try testing.expect(std.mem.indexOf(u8, raw, "{\"code\":\"NoRpcHandler\"}") != null);
+    try testing.expect(
+        std.mem.indexOf(u8, raw, "connection: close") != null or
+            std.mem.indexOf(u8, raw, "Connection: close") != null,
+    );
+}
+
+test "M6-17: ipc POST exposes raw body and case-insensitive headers on rpc.Ctx" {
+    const RawCmds = struct {
+        pub fn echo_raw(ctx: *rpc.Ctx) error{MissingHeader}![]const u8 {
+            const trace = ctx.header("x-trace-id") orelse return error.MissingHeader;
+            const ctype = ctx.header("CONTENT-TYPE") orelse return error.MissingHeader;
+            return std.fmt.allocPrint(ctx.scratch, "{s}|{s}|{s}", .{ trace, ctype, ctx.raw_body.? }) catch
+                return error.MissingHeader;
+        }
+    };
+    const S = rpc.Schema(.{ .root = RawCmds });
+    var router = S.bind(.{});
+
+    const srv = try BridgeServer.start(testing.allocator, testing.io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .rpc_handler = router.handler(),
+    });
+    defer srv.stopAndDeinit();
+
+    const port = srv.port();
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+    const stream = try addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+    defer stream.close(testing.io);
+
+    const post_body = "raw-bytes-123";
+    var write_buf: [1024]u8 = undefined;
+    var writer = stream.writer(testing.io, &write_buf);
+    try writer.interface.print(
+        "POST /__zts_ipc__/echo_raw HTTP/1.1\r\n" ++
+            "Host: 127.0.0.1:{d}\r\n" ++
+            "Origin: http://127.0.0.1:{d}\r\n" ++
+            "Cookie: {s}={s}\r\n" ++
+            "Tauri-Invoke-Key: {s}\r\n" ++
+            "Connection: close\r\n" ++
+            "Content-Type: application/octet-stream\r\n" ++
+            "X-Trace-Id: trace-7\r\n" ++
+            "Content-Length: {d}\r\n\r\n{s}",
+        .{
+            port,
+            port,
+            auth.cookie_name,
+            &srv.security.session_token,
+            &srv.security.invoke_key,
+            post_body.len,
+            post_body,
+        },
+    );
+    try writer.interface.flush();
+
+    var read_buf: [4096]u8 = undefined;
+    var reader = stream.reader(testing.io, &read_buf);
+    var resp: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer resp.deinit();
+    _ = try reader.interface.streamRemaining(&resp.writer);
+
+    const raw = resp.written();
+    const expected = "\"trace-7|application/octet-stream|raw-bytes-123\"";
+    try testing.expect(std.mem.indexOf(u8, raw, "200 OK") != null);
+    try testing.expect(std.mem.indexOf(u8, raw, expected) != null);
 }

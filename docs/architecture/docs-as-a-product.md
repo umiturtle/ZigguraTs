@@ -559,7 +559,7 @@ Rust `learn`（3 つの学習スタイルを明示）。いずれも「最初に
 
 4 ページ目の「実用パターン」（`docs/learn/*/patterns/`）は、チュートリアルの直後と
 examples（完成形）の間に置きます。完成形のコードは「なぜそう書くか」を復元できないので、
-書きはじめた直後に**判断基準と練習**を渡すのが目的です（[`../tasks/M5-12-patterns-docs.md`](../tasks/M5-12-patterns-docs.md)）。
+書きはじめた直後に**判断基準と練習**を渡すのが目的です（[`../tasks/archive/M5-12-patterns-docs.md`](../tasks/archive/M5-12-patterns-docs.md)）。
 
 **判定基準**:
 
@@ -763,5 +763,3 @@ OK docsite pages=221 links=731 assets=16158 words=495012 bytes=6757466 demos=60
 
 Diátaxis（Tutorial / How-to / Reference / Explanation の 4 分類）は、3 サイトの情報設計を
 整理する枠組みとして参照した一般に知られた分類です（この文書では §3 P9 でのみ使用）。
-
-<!-- zts-doc-meta: source-version=0.1.1 verified=2026-10-21 last-rewritten=2026-11-14 -->

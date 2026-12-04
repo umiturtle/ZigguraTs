@@ -5,7 +5,7 @@
 - **関連**: [`0007-windows-win32-webview2.md`](0007-windows-win32-webview2.md)、
   [`0006-macos-appkit-wkwebview-backend.md`](0006-macos-appkit-wkwebview-backend.md)、
   [`../architecture/zts-webview-backends.md`](../architecture/zts-webview-backends.md)、
-  [`../tasks/M3-03-overlay-embed-c-abi.md`](../tasks/M3-03-overlay-embed-c-abi.md)
+  [`../tasks/archive/M3-03-overlay-embed-c-abi.md`](../tasks/archive/M3-03-overlay-embed-c-abi.md)
 
 ---
 
@@ -134,5 +134,3 @@ Zig のテストだけでは「C から本当に使えるか」は証明でき�
   1 子までという GTK の制約をそのまま受ける。
 - C の例は `EXIT_SKIP`（=0）で終わるため、**CI は必ずマーカーで判定する** 約束を守る必要がある。
   この約束は `ci.yml` の 3 箇所のゲートで機械化してある。
-
-<!-- zts-doc-meta: source-version=0.1.1 verified=2026-10-21 last-rewritten=2026-11-14 -->

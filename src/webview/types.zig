@@ -6,7 +6,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const foundation = @import("zts_foundation");
-const png = @import("png.zig");
+const png_header = @import("png_header.zig");
 
 pub const Handle = foundation.Handle;
 pub const OwnedBytes = foundation.OwnedBytes;
@@ -41,14 +41,14 @@ pub const StepMode = enum(u32) {
 /// Which engine `Backend.init()` should build.
 ///
 /// `.auto` picks a native backend when one was compiled in **and** the platform can actually open a
-/// window (a GTK backend without `$DISPLAY` falls back), otherwise `HeadlessMock`. `.native` and
-/// `.headless_mock` are for tests that must not silently change engine.
+/// window (a GTK backend without `$DISPLAY` falls back), otherwise `HeadlessMock` if enabled.
+/// `.native` and `.headless_mock` are for tests that must not silently change engine.
 pub const BackendKind = enum(u32) {
-    /// Native when it was compiled in and a display is available, else the mock.
+    /// Native when it was compiled in and a display is available, else the mock if enabled.
     auto = 0,
-    /// Force the in-memory engine (tests never silently switch backends).
+    /// Force the in-memory engine (tests never silently switch backends); `error.Unsupported` if omitted.
     headless_mock = 1,
-    /// Force the native engine; `error.DisplayUnavailable` when there is none.
+    /// Force the native engine; `error.Unsupported` if omitted or `error.DisplayUnavailable` if it cannot start.
     native = 2,
 };
 
@@ -354,7 +354,7 @@ pub const Capture = struct {
     /// Takes ownership of `bytes`; returns `error.PlatformFailure` (and frees them) when the buffer
     /// is not a readable PNG, so a broken encoder can never surface as a "0×0 screenshot".
     pub fn initOwned(allocator: Allocator, bytes: []u8) WebviewError!Capture {
-        const size = png.parseSize(bytes) catch {
+        const size = png_header.parseSize(bytes) catch {
             allocator.free(bytes);
             return error.PlatformFailure;
         };
@@ -406,6 +406,8 @@ pub const WindowConfig = struct {
     devtools: bool = false,
     /// Painted before the first frame, so a dark theme does not flash white.
     background_color: ?Color = null,
+    /// Requested title-bar appearance (shared `zts_foundation.Theme` ordinal).
+    theme: foundation.Theme = .system,
     /// Optional native parent widget/view handle (`*GtkWidget` / `NSView*` / `HWND`) for embedding
     /// a WebView inside an existing game engine / broadcast dock window!
     parent_native_handle: ?*anyopaque = null,
@@ -449,6 +451,7 @@ pub const WindowConfig = struct {
 /// options are hashed so no borrow of the caller's config outlives `createWindow`.
 pub fn creationOptions(cfg: WindowConfig) WindowCreationOptions {
     return .{
+        .theme = cfg.theme,
         .center = cfg.center,
         .maximized = cfg.maximized,
         .skip_taskbar = cfg.skip_taskbar,

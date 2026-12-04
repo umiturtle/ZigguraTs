@@ -2,7 +2,7 @@
 
 - **Status**: Accepted（`M5-01`）
 - **Date**: 2026-10-29
-- **関連**: [`../tasks/M5-01-build-tools.md`](../tasks/M5-01-build-tools.md)、
+- **関連**: [`../tasks/archive/M5-01-build-tools.md`](../tasks/archive/M5-01-build-tools.md)、
   [`../architecture/build-tools.md`](../architecture/build-tools.md)、
   [`0009-screenshot-capture-and-ci-gallery.md`](0009-screenshot-capture-and-ci-gallery.md)
 
@@ -81,5 +81,3 @@
 - **解消済み（M5-19 / P0-4）**: 生成された `assets: web.Assets` が `gzip_entries` を保持し、
   `zts_web.Assets.resolve()` が `Accept-Encoding` を解釈して `Content-Encoding: gzip` と
   `Vary` を返す。デスクトップのカスタムプロトコルと Live Preview の両方で同じ経路。
-
-<!-- zts-doc-meta: source-version=0.1.1 verified=2026-10-21 last-rewritten=2026-11-14 -->

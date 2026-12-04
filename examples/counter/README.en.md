@@ -67,6 +67,10 @@ Unit tests cover the commands and state invariants; the Live Preview E2E test dr
 bridge; the WASM E2E test runs the same commands in a browser-like host. CI builds all three on
 Linux, macOS and Windows and compares the screenshots.
 
+The test step also runs the desktop self-test with `HeadlessMock`. Native ReleaseSmall and
+ReleaseFast builds of the installed `counter` omit the mock by default. To use `counter --selftest`
+with such a build, pass `-Dheadless-mock=true` to `zig build desktop`.
+
 ## 6. Constraints and next steps
 
 - `@tauri-apps/api` v2 is used unmodified; the frontend makes no target checks.
@@ -76,5 +80,3 @@ Linux, macOS and Windows and compares the screenshots.
 See [the tutorials](../../docs/learn/en/tutorials/index.md) to build a smaller version yourself,
 [static-site guide](../../docs/learn/en/guides/static-site.md) for `exportStaticSite`, and
 [the API reference](../../docs/api/index.html) for the declarations.
-
-<!-- zts-doc-meta: source-version=0.1.1 verified=2026-10-21 last-rewritten=2026-10-21 -->

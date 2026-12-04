@@ -1,7 +1,7 @@
 # インクリメンタル dev ビルド（`zts dev`）の設計
 
 > **対象読者**: `src/cli/` を触る人、`zts dev` の体感速度を改善したい人。
-> **対応タスク**: [`../tasks/M5-17-incremental-zig-build.md`](../tasks/M5-17-incremental-zig-build.md)
+> **対応タスク**: [`../tasks/archive/M5-17-incremental-zig-build.md`](../tasks/archive/M5-17-incremental-zig-build.md)
 > **決定記録**: [`../decisions/0020-incremental-dev-build.md`](../decisions/0020-incremental-dev-build.md)
 
 ## 1. 問題
@@ -235,5 +235,3 @@ python3 scripts/check-docs.py → OK（--sync で台帳を更新）
 * 次のボトルネックは 50 ms ポーリング＋60 ms まとめ。ネイティブのファイル監視は
   3 OS 同一挙動の制約で避けているので、必要なら「変更検知のみイベント、差分はポーリング」
   のハイブリッドを検討する。
-
-<!-- zts-doc-meta: source-version=0.1.1 verified=2026-10-21 last-rewritten=2026-11-14 -->

@@ -51,6 +51,31 @@ MODULES = [
 
 ZIG = os.environ.get("ZTS_ZIG") or "zig"
 
+
+def resolve_agora_root() -> str:
+    """Locate the pinned Agora checkout providing `agora_core` (same order as `zigw quick-test`):
+    `$AGORA_ROOT`, a sibling `../Agora` checkout, `<repo>/zig-pkg/<hash>` (Zig 0.17.1 unpacks
+    packages there), then `zig build --fetch` to populate it on demand."""
+    def ok(root: str) -> bool:
+        return os.path.isfile(os.path.join(root, "src/core/root.zig"))
+
+    env = os.environ.get("AGORA_ROOT")
+    if env and ok(env):
+        return env
+    sibling = os.path.join(os.path.dirname(REPO_ROOT), "Agora")
+    if ok(sibling):
+        return sibling
+    zon = open(os.path.join(REPO_ROOT, "build.zig.zon"), encoding="utf-8").read()
+    m = re.search(r'\.agora\s*=\s*\.\{[^}]*?\.hash\s*=\s*"([^"]+)"', zon, re.S)
+    if not m:
+        raise SystemExit("doc-tests: cannot find the agora dependency hash in build.zig.zon")
+    root = os.path.join(REPO_ROOT, "zig-pkg", m.group(1))
+    if not ok(root):
+        subprocess.run([ZIG, "build", "--fetch"], cwd=REPO_ROOT, check=False, stdout=subprocess.DEVNULL)
+    if not ok(root):
+        raise SystemExit(f"doc-tests: agora not found at {root} after `zig build --fetch`")
+    return root
+
 PREAMBLE = """const std = @import("std");
 const zts = @import("zts_rpc");
 const rpc = @import("zts_rpc");
@@ -68,10 +93,12 @@ FENCE = re.compile(r"^```(?P<info>[^\n]*)\n(?P<body>.*?)^```[ \t]*$", re.S | re.
 
 
 def module_args() -> list[str]:
-    args: list[str] = []
+    args: list[str] = [f"-Magora_core={os.path.join(resolve_agora_root(), 'src/core/root.zig')}"]
     for name, path, deps in MODULES:
         for dep in deps:
             args.extend(["--dep", dep])
+        if name == "zts_foundation":
+            args.extend(["--dep", "agora_core"])
         args.append(f"-M{name}={path}")
     return args
 

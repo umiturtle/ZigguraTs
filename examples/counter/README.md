@@ -117,6 +117,10 @@ dist/
 | `tests/ssg_probe.mjs` | 静的 `dist/` をファイルシステムから読み、**実 `.wasm` + 最小 DOM** でボタン操作（28 チェック） |
 | `counter --selftest` | `HeadlessMock` 上で `tauri://` / `ipc://` を実走（ウィンドウ不要） |
 
+ネイティブ向けの ReleaseSmall / ReleaseFast では、配布用 `counter` に `HeadlessMock` を既定で含めません。
+配布用バイナリで `--selftest` を使うには `zig build desktop -Dheadless-mock=true` でビルドしてください。
+`zig build test` は専用の mock 有効バイナリで自己診断を実行します。
+
 `live_probe.mjs` は実ブラウザと同じ経路（Cookie + `Tauri-Invoke-Key` + `Origin`）に加え、
 **三重 CSRF 攻撃（キー欠落 / Cookie 改竄 / クロスオリジン）が全て `403`** になること、
 `plugin:event|listen` 登録後に `counter:changed` が SSE で届くことを検証します。
@@ -137,5 +141,3 @@ dist/
   導入時に `State.deinit` と `app.zig` の初期化へ追加します。
 - 定量ベンチマーク（冷間ビルド時間・バイナリサイズ・起動時間・RSS・IPC レイテンシ）は `M5-03` の
   `bench/` で本家 Rust Tauri と比較します。このサンプルはその **同一機能アプリ** を提供します。
-
-<!-- zts-doc-meta: source-version=0.1.1 verified=2026-10-21 last-rewritten=2026-10-21 -->

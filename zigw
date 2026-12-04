@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# ./zigw — Zero-config, cold-cache-optimized Zig 0.17.0 wrapper for ziggurats
+# ./zigw — Zero-config, cold-cache-optimized Zig 0.17.1 wrapper for ziggurats
 #
 # Key features:
-# 1. Auto-bootstraps Zig 0.17.0 (with bundled LLVM 22.1.8 / Clang 22.1.8 / LLD) in ~3.5s
+# 1. Auto-bootstraps Zig 0.17.1 (with bundled LLVM 22.1.8 / Clang 22.1.8 / LLD) in ~3.5s
 #    via PyPI binary wheel if missing in fresh Arena chat containers.
 # 2. `./zigw quick-test [extra args...]` bypasses compiling the 94s `std.Build` runner on cold
 #    containers by directly running `zig test` across the full pure-Zig module graph in ~5s cold
@@ -18,23 +18,62 @@ set -euo pipefail
 #    Node 22 Live `BridgeServer` E2E, and native GTK/WebKit2GTK tests.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ZIG_VERSION="${ZIG_VERSION:-0.17.0}"
-FALLBACK_DIR="/tmp/zts-toolchains/zig-${ZIG_VERSION}"
+ZIG_VERSION="${ZIG_VERSION:-0.17.1}"
+FALLBACK_DIR="/tmp/umiturtle-zig/zig-${ZIG_VERSION}"
 
 find_zig() {
   if command -v zig >/dev/null 2>&1; then
     local v
     v="$(zig version 2>/dev/null || true)"
-    if [[ "$v" == "$ZIG_VERSION" ]]; then
+    # An exact match wins; any 0.17.x patch release on PATH is accepted only for the 0.17.1 default.
+    if [[ "$v" == "$ZIG_VERSION" || ( "$ZIG_VERSION" == "0.17.1" && "$v" == 0.17.* && "$v" != "0.17.0" ) ]]; then
       command -v zig
       return 0
     fi
   fi
-  if [[ -x "${FALLBACK_DIR}/ziglang/zig" ]]; then
-    echo "${FALLBACK_DIR}/ziglang/zig"
+  local candidate
+  for candidate in \
+    "/tmp/umiturtle-zig/zig-${ZIG_VERSION}/ziglang/zig" \
+    "/tmp/zui-toolchains/zig-${ZIG_VERSION}/ziglang/zig" \
+    "/tmp/zts-toolchains/zig-${ZIG_VERSION}/ziglang/zig"; do
+    if [[ -x "$candidate" ]]; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# `agora_core` (Agora v0.2.0) backs `zts_foundation`. `quick-test` bypasses `zig build`, so it has to
+# find the package itself: `$AGORA_ROOT`, then a sibling `../Agora` checkout, then <repo>/zig-pkg/<hash>
+# (hash pinned in `build.zig.zon`; populated on demand via `zig build --fetch`).
+resolve_agora_root() {
+  if [[ -n "${AGORA_ROOT:-}" && -f "${AGORA_ROOT}/src/core/root.zig" ]]; then
+    echo "$AGORA_ROOT"
     return 0
   fi
-  return 1
+  if [[ -f "${SCRIPT_DIR}/../Agora/src/core/root.zig" ]]; then
+    (cd "${SCRIPT_DIR}/../Agora" && pwd)
+    return 0
+  fi
+  local zon="${SCRIPT_DIR}/build.zig.zon" hash root
+  hash="$(sed -n '/\.agora *= *\.{/,/}/s/.*\.hash *= *"\([^"]*\)".*/\1/p' "$zon" | head -n1)"
+  if [[ -z "$hash" ]]; then
+    echo "[zigw] cannot find the agora dependency hash in build.zig.zon" >&2
+    return 1
+  fi
+  # Zig 0.17.1 unpacks dependencies into <repo>/zig-pkg/<hash>/ (the global cache only keeps
+  # the .tar.gz archives). `zig build --fetch` populates it without compiling build.zig.
+  root="${SCRIPT_DIR}/zig-pkg/${hash}"
+  if [[ ! -f "${root}/src/core/root.zig" ]]; then
+    echo "[zigw] fetching agora (${hash})..." >&2
+    (cd "$SCRIPT_DIR" && "$ZIG_BIN" build --fetch >&2) || true
+  fi
+  if [[ ! -f "${root}/src/core/root.zig" ]]; then
+    echo "[zigw] agora not found at ${root} after 'zig build --fetch'" >&2
+    return 1
+  fi
+  echo "$root"
 }
 
 install_zig_fast() {
@@ -107,9 +146,18 @@ if [[ "${1:-}" == "quick-test" ]]; then
   shift
   cd "$SCRIPT_DIR"
   mkdir -p .zig-cache
-  printf 'pub const enable_gtk = false;\npub const enable_macos = false;\npub const enable_windows = false;\n' > .zig-cache/quick_webview_options.zig
+  AGORA_ROOT="$(resolve_agora_root)"
+  AGORA_CORE="${AGORA_ROOT}/src/core/root.zig"
+  cat > .zig-cache/quick_webview_options.zig <<'EOF'
+pub const enable_gtk = false;
+pub const enable_macos = false;
+pub const enable_windows = false;
+pub const enable_headless_mock = true;
+pub const export_c_api = false;
+EOF
   TAURI_DEPS=(
-    -Mzts_foundation=src/core/foundation.zig
+    -Magora_core="$AGORA_CORE"
+    --dep agora_core -Mzts_foundation=src/core/foundation.zig
     --dep zts_foundation -Mzts_web=src/core/web.zig
     --dep zts_foundation --dep zts_web -Mzts_core=src/core/mod.zig
     --dep zts_foundation -Mzts_rpc=src/rpc/mod.zig
@@ -132,7 +180,8 @@ if [[ "${1:-}" == "quick-test" ]]; then
   # `zts_webview` (HeadlessMock + `coords.zig` CSS⇔Cocoa math) links no OS library when both
   # native backends are disabled, so it stays in the sub-second `quick-test` loop (`M3-01`).
   "$ZIG_BIN" test --dep zts_foundation --dep webview_options -Mroot=src/webview/mod.zig \
-    --dep zts_foundation -Mzts_foundation=src/core/foundation.zig \
+    --dep agora_core -Mzts_foundation=src/core/foundation.zig \
+    -Magora_core="$AGORA_CORE" \
     -Mwebview_options=.zig-cache/quick_webview_options.zig "$@"
   "$ZIG_BIN" test --dep zts_foundation --dep zts_web --dep zts_core --dep zts_rpc -Mroot=src/tauri/mod.zig "${TAURI_DEPS[@]}" "$@"
   "$ZIG_BIN" test --dep zts_foundation --dep zts_web --dep zts_core --dep zts_rpc --dep zts_tauri -Mroot=src/wasm/mod.zig "${WASM_DEPS[@]}" "$@"
@@ -144,6 +193,8 @@ if [[ "${1:-}" == "quick-test" ]]; then
   # Packager (`M5-03`): `.deb` writer, AppDir/`.app` plans, `.ico`/PE resource injection. Pure Zig,
   # so the whole bundler is in the fast loop instead of only being exercised by `zts package`.
   "$ZIG_BIN" test -Mroot=src/bundler/mod.zig "$@"
+  # Build-time asset pipeline (`M5-01`): pure Zig, covered here as its own header states.
+  "$ZIG_BIN" test -Mroot=src/build_tools/assets.zig "$@"
   exec "$ZIG_BIN" test --dep zts_foundation --dep zts_web --dep zts_core --dep zts_rpc --dep zts_bridge --dep zts_webview --dep zts_tauri --dep zts_wasm --dep zts_ssg -Mroot=src/root.zig "${FULL_DEPS[@]}" "$@"
 fi
 
@@ -156,8 +207,16 @@ if [[ "${1:-}" == "docs-check" ]]; then
   shift
   "$ZIG_BIN" test -Mroot=src/docsite/mod.zig "$@"
   python3 scripts/check-docs.py
+  python3 scripts/check-os-boundary.py
   ZTS_ZIG="$ZIG_BIN" python3 scripts/doc-tests.py
   exec "$ZIG_BIN" build docs
+fi
+
+# `check-os-boundary` — the OS-boundary audit's mechanical net (module ownership, native wiring,
+# silent no-ops, dead public functions). Runs in `ci-static`; this verb is for local use.
+if [[ "${1:-}" == "check-os-boundary" ]]; then
+  shift
+  exec python3 scripts/check-os-boundary.py "$@"
 fi
 
 # `doctest` — compile the ```zig check fences only. Split out so CI (where `zig` is not on PATH

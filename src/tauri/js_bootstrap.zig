@@ -81,8 +81,10 @@ pub const BootstrapOptions = struct {
     /// Secret per-launch key sent in `Tauri-Invoke-Key` on every IPC call.
     invoke_key: []const u8,
     /// 64 lowercase hex chars = AES-256-GCM key for `app.security.pattern: "isolation"`.
-    /// Empty means brownfield (no envelope). See `src/tauri/isolation.zig`.
+    /// Non-empty enables the isolated iframe transport. The key itself is never embedded here.
     isolation_key_hex: []const u8 = "",
+    /// Hardens built-in prototypes before any app code executes.
+    freeze_prototype: bool = false,
 };
 
 /// Writes the raw JavaScript initialization body (without `<script>` wrapper tags) for `addInitScript`.
@@ -96,13 +98,16 @@ pub fn writeScript(writer: *std.Io.Writer, opts: BootstrapOptions) std.Io.Writer
     try html_escape.writeJsonString(writer, opts.protocol_scheme, true);
     try writer.writeAll(",KEY=");
     try html_escape.writeJsonString(writer, opts.invoke_key, true);
-    try writer.writeAll(",ISOKEY=");
-    try html_escape.writeJsonString(writer, opts.isolation_key_hex, true);
+    try writer.writeAll(",ISOLATION=");
+    try writer.writeAll(if (opts.isolation_key_hex.len != 0) "true" else "false");
     try writer.writeAll(",SEP=");
     try html_escape.writeJsonString(writer, opts.os.pathSep(), true);
     try writer.writeAll(",DELIM=");
     try html_escape.writeJsonString(writer, opts.os.pathDelimiter(), true);
     try writer.writeAll(";\n");
+    if (opts.freeze_prototype) {
+        try writer.writeAll("Object.freeze(Object.prototype);Object.freeze(Array.prototype);Object.freeze(Function.prototype);Object.freeze(Number.prototype);Object.freeze(String.prototype);Object.freeze(Boolean.prototype);Object.freeze(RegExp.prototype);Object.freeze(Date.prototype);Object.freeze(Error.prototype);Object.freeze(Map.prototype);Object.freeze(Set.prototype);Object.freeze(WeakMap.prototype);Object.freeze(WeakSet.prototype);Object.freeze(Promise.prototype);\n");
+    }
     try writer.writeAll(bootstrap_body_js);
 }
 
@@ -141,11 +146,13 @@ const bootstrap_body_js =
     \\  while (callbacks.has(fallbackSeq)) fallbackSeq = (fallbackSeq + 1) >>> 0 || 1;
     \\  return fallbackSeq++;
     \\}
-    \\function convertFileSrc(filePath, protocol = "asset") {
-    \\  const p = encodeURIComponent(filePath);
+    \\function schemeUrl(scheme, path = "") {
     \\  return OS === "windows" || OS === "android"
-    \\    ? `${PROTO}://${protocol}.localhost/${p}`
-    \\    : `${protocol}://localhost/${p}`;
+    \\    ? `${PROTO}://${scheme}.localhost/${path}`
+    \\    : `${scheme}://localhost/${path}`;
+    \\}
+    \\function convertFileSrc(filePath, protocol = "asset") {
+    \\  return schemeUrl(protocol, encodeURIComponent(filePath));
     \\}
     \\function transformCallback(callback, once = false) {
     \\  const id = uid();
@@ -182,28 +189,42 @@ const bootstrap_body_js =
     \\  });
     \\  return { contentType: "application/json", data };
     \\}
-    \\function b64(bytes) {
-    \\  let s = "";
-    \\  for (let i = 0; i < bytes.length; i += 8192) {
-    \\    s += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
-    \\  }
-    \\  return btoa(s);
-    \\}
     \\function isolationHook(message) {
     \\  if (typeof window.__TAURI_ISOLATION_HOOK__ !== "function") return message;
     \\  const out = window.__TAURI_ISOLATION_HOOK__(message);
     \\  return out && typeof out === "object" ? out : message;
     \\}
+    \\let isolationFrame = null;
+    \\let isolationFrameReady = null;
+    \\if (ISOLATION && typeof document !== "undefined") {
+    \\  isolationFrameReady = new Promise((resolve, reject) => {
+    \\    isolationFrame = document.createElement("iframe");
+    \\    isolationFrame.id = "__tauri_isolation__";
+    \\    isolationFrame.src = schemeUrl("isolation");
+    \\    isolationFrame.setAttribute("sandbox", "allow-scripts");
+    \\    isolationFrame.style.display = "none";
+    \\    isolationFrame.onload = resolve;
+    \\    isolationFrame.onerror = () => reject(new Error("IsolationFrameUnavailable"));
+    \\    (document.documentElement || document).appendChild(isolationFrame);
+    \\  });
+    \\}
     \\async function isolationEncrypt(data) {
-    \\  const keyBytes = new Uint8Array(ISOKEY.match(/../g).map((h) => parseInt(h, 16)));
-    \\  const key = await crypto.subtle.importKey("raw", keyBytes, { name: "AES-GCM" }, false, ["encrypt"]);
-    \\  const nonce = crypto.getRandomValues(new Uint8Array(12));
-    \\  const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
-    \\  const ct = new Uint8Array(await crypto.subtle.encrypt({
-    \\    name: "AES-GCM", iv: nonce, tagLength: 128,
-    \\    additionalData: new TextEncoder().encode("ziggurats-isolation-v1")
-    \\  }, key, bytes));
-    \\  return JSON.stringify({ nonce: b64(nonce), ct: b64(ct) });
+    \\  if (!isolationFrameReady) throw new Error("IsolationFrameUnavailable");
+    \\  await isolationFrameReady;
+    \\  return new Promise((resolve, reject) => {
+    \\    const channel = new MessageChannel();
+    \\    channel.port1.onmessage = (event) => {
+    \\      const result = event.data;
+    \\      channel.port1.close();
+    \\      if (!result || typeof result.payload !== "string") {
+    \\        reject(new Error("IsolationEncryptionFailed"));
+    \\        return;
+    \\      }
+    \\      resolve(result.payload);
+    \\    };
+    \\    channel.port1.onmessageerror = () => reject(new Error("IsolationEncryptionFailed"));
+    \\    isolationFrame.contentWindow.postMessage({ data }, "*", [channel.port2]);
+    \\  });
     \\}
     \\let customProtocolFailed = false;
     \\function postViaNativeBridge(rawObj) {
@@ -240,7 +261,7 @@ const bootstrap_body_js =
     \\      .then(
     \\        ([cbId, out]) => runCallback(cbId, out),
     \\        () => {
-    \\          if (ISOKEY) {
+    \\          if (ISOLATION) {
     \\            runCallback(error, { code: "IsolationTransportUnavailable" });
     \\            return;
     \\          }
@@ -248,7 +269,7 @@ const bootstrap_body_js =
     \\          sendIpcMessage(message);
     \\        }
     \\      );
-    \\    if (ISOKEY) {
+    \\    if (ISOLATION) {
     \\      isolationEncrypt(data).then(post, () => {
     \\        runCallback(error, { code: "IsolationEncryptionFailed" });
     \\      });
@@ -256,7 +277,7 @@ const bootstrap_body_js =
     \\      post(data);
     \\    }
     \\  } else {
-    \\    if (ISOKEY) {
+    \\    if (ISOLATION) {
     \\      runCallback(error, { code: "IsolationTransportUnavailable" });
     \\      return;
     \\    }
@@ -285,6 +306,19 @@ const bootstrap_body_js =
     \\    sendIpcMessage({ cmd, callback, error, payload, options });
     \\  });
     \\}
+    \\function channelFetch(channelId, index, fetchId, kind) {
+    \\  return invoke("plugin:__TAURI_CHANNEL__|fetch", { id: fetchId }, {
+    \\    headers: { "Tauri-Channel-Id": String(fetchId) }
+    \\  }).then((buf) => {
+    \\    const bytes = buf instanceof ArrayBuffer
+    \\      ? new Uint8Array(buf)
+    \\      : ArrayBuffer.isView(buf)
+    \\        ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+    \\        : new Uint8Array(buf || []);
+    \\    const message = kind === "json" ? JSON.parse(new TextDecoder().decode(bytes)) : bytes;
+    \\    runCallback(channelId, { index, message });
+    \\  });
+    \\}
     \\const eventRegistry = Object.create(null);
     \\const directListeners = new Map();
     \\function registerEventListener(eventName, eventId, handlerId, target) {
@@ -308,6 +342,7 @@ const bootstrap_body_js =
     \\  transformCallback,
     \\  unregisterCallback,
     \\  runCallback,
+    \\  channelFetch,
     \\  callbacks,
     \\  convertFileSrc,
     \\  postMessage: sendIpcMessage,
@@ -406,7 +441,57 @@ test "js_bootstrap escapes hostile labels against </script> XSS and switches OS 
     try testing.expect(std.mem.indexOf(u8, inner, "SEP=\"\\\\\"") != null);
 }
 
-test "P0-3: isolation bootstrap embeds the AES key, hook and WebCrypto envelope" {
+test "freezePrototype emits hardening before bootstrap code only when enabled" {
+    const enabled = try renderScriptAlloc(testing.allocator, .{ .invoke_key = "k", .freeze_prototype = true });
+    defer testing.allocator.free(enabled);
+    const frozen_at = std.mem.indexOf(u8, enabled, "Object.freeze(Object.prototype)").?;
+    const bootstrap_at = std.mem.indexOf(u8, enabled, "const TO_IPC").?;
+    try testing.expect(frozen_at < bootstrap_at);
+    try testing.expect(std.mem.indexOf(u8, enabled, "Object.freeze(Promise.prototype)") != null);
+
+    const disabled = try renderScriptAlloc(testing.allocator, .{ .invoke_key = "k" });
+    defer testing.allocator.free(disabled);
+    try testing.expect(std.mem.indexOf(u8, disabled, "Object.freeze(Object.prototype)") == null);
+}
+
+test "isolation iframe URL uses isolation://localhost/ on POSIX and http://isolation.localhost/ on Windows" {
+    for ([_]OsTarget{ .linux, .macos, .windows }) |os| {
+        const script = try renderScriptAlloc(testing.allocator, .{
+            .os = os,
+            .invoke_key = "k",
+            .isolation_key_hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+        });
+        defer testing.allocator.free(script);
+
+        const platform = switch (os) {
+            .linux => "OS=\"linux\",PROTO=\"http\"",
+            .macos => "OS=\"macos\",PROTO=\"http\"",
+            .windows => "OS=\"windows\",PROTO=\"http\"",
+        };
+        try testing.expect(std.mem.indexOf(u8, script, platform) != null);
+        // Check both URL branches and their callers without requiring a JS runtime for Zig tests.
+        try testing.expect(std.mem.indexOf(u8, script,
+            \\function schemeUrl(scheme, path = "") {
+            \\  return OS === "windows" || OS === "android"
+            \\    ? `${PROTO}://${scheme}.localhost/${path}`
+            \\    : `${scheme}://localhost/${path}`;
+            \\}
+        ) != null);
+        try testing.expect(std.mem.indexOf(u8, script, "isolationFrame.src = schemeUrl(\"isolation\");") != null);
+        try testing.expect(std.mem.indexOf(u8, script, "return schemeUrl(protocol, encodeURIComponent(filePath));") != null);
+    }
+}
+
+test "channelFetch invokes plugin:__TAURI_CHANNEL__|fetch" {
+    const script = try renderScriptAlloc(testing.allocator, .{ .invoke_key = "k" });
+    defer testing.allocator.free(script);
+    try testing.expect(std.mem.indexOf(u8, script, "function channelFetch(channelId, index, fetchId, kind)") != null);
+    try testing.expect(std.mem.indexOf(u8, script, "\"plugin:__TAURI_CHANNEL__|fetch\"") != null);
+    try testing.expect(std.mem.indexOf(u8, script, "\"Tauri-Channel-Id\"") != null);
+    try testing.expect(std.mem.indexOf(u8, script, "  channelFetch,\n") != null);
+}
+
+test "isolation bootstrap mounts a sandboxed iframe and keeps the key and WebCrypto out of the app realm" {
     const key_hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
     const script = try renderScriptAlloc(testing.allocator, .{
         .invoke_key = "invoke-secret",
@@ -414,18 +499,20 @@ test "P0-3: isolation bootstrap embeds the AES key, hook and WebCrypto envelope"
     });
     defer testing.allocator.free(script);
 
-    try testing.expect(std.mem.indexOf(u8, script, "ISOKEY=\"" ++ key_hex ++ "\"") != null);
+    try testing.expect(std.mem.indexOf(u8, script, "ISOLATION=true") != null);
+    try testing.expect(std.mem.indexOf(u8, script, "id = \"__tauri_isolation__\"") != null);
+    try testing.expect(std.mem.indexOf(u8, script, "isolationFrame.src = schemeUrl(\"isolation\");") != null);
+    try testing.expect(std.mem.indexOf(u8, script, "setAttribute(\"sandbox\", \"allow-scripts\")") != null);
+    try testing.expect(std.mem.indexOf(u8, script, "new MessageChannel()") != null);
+    try testing.expect(std.mem.indexOf(u8, script, "contentWindow.postMessage") != null);
     try testing.expect(std.mem.indexOf(u8, script, "__TAURI_ISOLATION_HOOK__") != null);
-    try testing.expect(std.mem.indexOf(u8, script, "crypto.subtle.encrypt") != null);
-    try testing.expect(std.mem.indexOf(u8, script, "ziggurats-isolation-v1") != null);
+    try testing.expect(std.mem.indexOf(u8, script, "crypto.subtle") == null);
+    try testing.expect(std.mem.indexOf(u8, script, key_hex) == null);
     try testing.expect(std.mem.indexOf(u8, script, "IsolationTransportUnavailable") != null);
 
-    // Brownfield mode still ships the (inert) helpers but no key: `ISOKEY` is the empty string,
-    // so every branch takes the plaintext path and no envelope is produced.
-    const plain = try renderScriptAlloc(testing.allocator, .{
-        .invoke_key = "invoke-secret",
-    });
+    const plain = try renderScriptAlloc(testing.allocator, .{ .invoke_key = "invoke-secret" });
     defer testing.allocator.free(plain);
-    try testing.expect(std.mem.indexOf(u8, plain, "ISOKEY=\"\"") != null);
-    try testing.expect(std.mem.indexOf(u8, plain, key_hex) == null);
+    try testing.expect(std.mem.indexOf(u8, plain, "ISOLATION=false") != null);
+    // The shared bootstrap contains the isolated branch, but its false guard must keep it inert.
+    try testing.expect(std.mem.indexOf(u8, plain, "if (ISOLATION && typeof document") != null);
 }

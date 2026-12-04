@@ -1,0 +1,42 @@
+name: Bug report
+description: Something behaves differently from the docs or from upstream Tauri.
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: Observed behaviour, including the error output.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction
+      description: Minimal commands or code. Prefer a `HeadlessMock` reproduction when possible.
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: OS / backend
+      multiple: true
+      options:
+        - Linux (GTK3 + WebKit2GTK)
+        - macOS (WKWebView)
+        - Windows (WebView2)
+        - HeadlessMock
+    validations:
+      required: true
+  - type: input
+    id: zig
+    attributes:
+      label: Zig version (`./zigw zig-path` → `zig version`)
+      placeholder: 0.17.1

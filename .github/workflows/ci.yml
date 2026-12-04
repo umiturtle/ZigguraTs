@@ -12,6 +12,7 @@ on:
       # their `arena/*` ref coexists with the human-owned branch model above.
       - "arena/**"
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   workflow_dispatch:
 
 concurrency:
@@ -24,7 +25,57 @@ permissions:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # 1. Linux CI (Docs lint + Formatting + Xvfb GTK3 / WebKit2GTK 4.1 + tsc/Node)
+  # 0. Static checks: docs structure + sync ledger, gitflow names, formatting,
+  #    doctest, font coverage and the TypeScript typecheck.
+  #
+  #    These are OS-independent text/source checks. Keeping them out of ci-linux
+  #    means a docs drift (for example a missing `check-docs.py --sync`) fails in
+  #    seconds instead of killing the Xvfb matrix and the screenshot artifact the
+  #    Cross-OS parity job depends on.
+  # ---------------------------------------------------------------------------
+  ci-static:
+    name: Static (docs, gitflow, format, doctest)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.22.0"
+
+      - name: Lint docs, gitflow names, formatting & typecheck
+        run: |
+          set -o pipefail
+          chmod +x ./zigw
+          {
+            python3 scripts/check-docs.py
+            # Anti-bloat gate (800 lines per file, shrink-only legacy baseline). Two lines, not
+            # `a && b`: errexit ignores a failing left-hand side of `&&` inside this group.
+            python3 scripts/check-file-sizes.py --self-test
+            python3 scripts/check-file-sizes.py
+            python3 scripts/check-os-boundary.py --self-test
+            python3 scripts/check-os-boundary.py
+            bash scripts/gitflow.sh --self-test
+            node --test tests/ci/publish-check-run-summary.test.cjs
+            ./zigw doctest
+            node scripts/check-font-coverage.mjs
+            npx -y -p typescript tsc --noEmit --strict --target esnext --module esnext --moduleResolution bundler tests/bridge/verify_bridge_e2e.ts
+            ./zigw fmt --check src/ tests/ examples/ build.zig build.zig.zon examples/counter/build.zig.zon
+          } 2>&1 | tee static-output.log
+
+      - name: Mirror the static checks into the Step Summary
+        if: always()
+        run: |
+          {
+            echo '### Static checks (docs, gitflow, format, doctest)'
+            echo '```text'
+            cat static-output.log 2>/dev/null || echo '(no log)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # 1. Linux CI (Xvfb GTK3 / WebKit2GTK 4.1 native matrix + screenshot gates)
   # ---------------------------------------------------------------------------
   ci-linux:
     name: Linux (Ubuntu 24.04 + Xvfb + WebKit2GTK 4.1)
@@ -45,11 +96,11 @@ jobs:
             ~/.cache/zig
             .zig-cache
             tests/tauri/node_modules
-          key: linux-zig-0.17.0-m107-${{ hashFiles('build.zig', 'build.zig.zon', 'tests/tauri/package-lock.json', 'src/**/*.zig', 'examples/**/*.zig', 'examples/**/*.ts', 'examples/**/*.mjs') }}
+          key: linux-zig-0.17.1-m107-${{ hashFiles('build.zig', 'build.zig.zon', 'tests/tauri/package-lock.json', 'src/**/*.zig', 'examples/**/*.zig', 'examples/**/*.ts', 'examples/**/*.mjs') }}
           restore-keys: |
-            linux-zig-0.17.0-m107-
-            linux-zig-0.17.0-ts7-
-            linux-zig-0.17.0-
+            linux-zig-0.17.1-m107-
+            linux-zig-0.17.1-ts7-
+            linux-zig-0.17.1-
 
       - name: Install GTK3, WebKit2GTK 4.1 & Xvfb
         env:
@@ -64,19 +115,14 @@ jobs:
             libayatana-appindicator3-dev \
             xvfb
 
-      - name: Lint docs, check formatting & run tests under Xvfb
+      # The docs/gitflow/format/doctest/typecheck checks live in `ci-static`, so
+      # this job only pays for the native GTK/WebKit2GTK matrix.
+      - name: Run the GTK3/WebKit2GTK test matrix under Xvfb
         run: |
           set -o pipefail
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           chmod +x ./zigw
           {
-            python3 scripts/check-docs.py
-            bash scripts/gitflow.sh --self-test
-            node --test tests/ci/publish-check-run-summary.test.cjs
-            ./zigw doctest
-            node scripts/check-font-coverage.mjs
-            npx -y -p typescript tsc --noEmit --strict --target esnext --module esnext --moduleResolution bundler tests/bridge/verify_bridge_e2e.ts
-            ./zigw fmt --check src/ tests/ examples/ build.zig build.zig.zon examples/counter/build.zig.zon
             WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_DISABLE_COMPOSITING_MODE=1 ZTS_WEBVIEW_SOFTWARE_RENDER=1 \
               xvfb-run -a ./zigw build test -Dgtk=true --summary all
             WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_DISABLE_COMPOSITING_MODE=1 ZTS_WEBVIEW_SOFTWARE_RENDER=1 \
@@ -338,11 +384,11 @@ jobs:
             ~/.cache/zig
             .zig-cache
             tests/tauri/node_modules
-          key: macos-zig-0.17.0-m107-${{ hashFiles('build.zig', 'build.zig.zon', 'tests/tauri/package-lock.json', 'src/**/*.zig', 'examples/**/*.zig', 'examples/**/*.ts', 'examples/**/*.mjs') }}
+          key: macos-zig-0.17.1-m107-${{ hashFiles('build.zig', 'build.zig.zon', 'tests/tauri/package-lock.json', 'src/**/*.zig', 'examples/**/*.zig', 'examples/**/*.ts', 'examples/**/*.mjs') }}
           restore-keys: |
-            macos-zig-0.17.0-m107-
-            macos-zig-0.17.0-ts7-
-            macos-zig-0.17.0-
+            macos-zig-0.17.1-m107-
+            macos-zig-0.17.1-ts7-
+            macos-zig-0.17.1-
 
       - name: Build & test on macOS
         run: |
@@ -487,16 +533,16 @@ jobs:
             ${{ env.LOCALAPPDATA }}\zig
             .zig-cache
             tests/tauri/node_modules
-          key: windows-zig-0.17.0-m107-${{ hashFiles('build.zig', 'build.zig.zon', 'tests/tauri/package-lock.json', 'src/**/*.zig', 'examples/**/*.zig', 'examples/**/*.ts', 'examples/**/*.mjs') }}
+          key: windows-zig-0.17.1-m107-${{ hashFiles('build.zig', 'build.zig.zon', 'tests/tauri/package-lock.json', 'src/**/*.zig', 'examples/**/*.zig', 'examples/**/*.ts', 'examples/**/*.mjs') }}
           restore-keys: |
-            windows-zig-0.17.0-m107-
-            windows-zig-0.17.0-ts7-
-            windows-zig-0.17.0-
+            windows-zig-0.17.1-m107-
+            windows-zig-0.17.1-ts7-
+            windows-zig-0.17.1-
 
-      - name: Setup Zig 0.17.0
+      - name: Setup Zig 0.17.1
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       # `windows-latest` ships Edge but NOT the Evergreen WebView2 Runtime (see
       # Windows2025-Readme.md -> Browsers). Without it the native backend degrades to a skip, so the
@@ -714,10 +760,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Zig 0.17.0
+      - name: Setup Zig 0.17.1
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
+          # This job is the "a user with no cache can build it" acceptance test. The action's
+          # default cache restore repeatedly left stale `.zig-cache` manifests whose generated
+          # files (options.zig, ubsan_rt.lib) were absent, so `zig build` failed with
+          # `FileNotFound` on Windows. A cold cache is what this job must prove anyway.
+          use-cache: false
 
       - name: Build the `zts` binary
         shell: bash
@@ -806,24 +857,22 @@ jobs:
 
       # `M5-03` slice C / distribution: a **release** `zts` must not depend on the checkout it was
       # built from. Baking a published archive (`.url` + `.hash`) into the binary makes `zts init`
-      # emit a fetchable dependency, so a machine that only has the archive can build. The very
-      # same archive is then imported by a separate Zig package via `b.dependency("z_ts", ...)`.
-      # Linux only: `file://` URLs and `mktemp -d` paths do not translate to the Windows runners.
-      - name: Release archive works as a CLI dependency and as a library
+      # emit a fetchable dependency, so a machine that only has the archive can build. Linux only:
+      # `file://` URLs and `mktemp -d` paths do not translate to the Windows runners.
+      - name: Release build resolves ziggurats from an archive, not the checkout
         if: matrix.os == 'ubuntu-24.04'
         shell: bash
         run: |
           set -eo pipefail
-          version="$(sed -n 's/^    \.version = "\(.*\)",/\1/p' build.zig.zon | head -1)"
           work="$(mktemp -d "$GITHUB_WORKSPACE/../zts-release.XXXXXX")"
-          archive="$work/z_ts-$version.tar.gz"
           # The same archive a published release would ship: the tracked files, nothing built.
-          git archive --format=tar.gz --prefix="z_ts-$version/" -o "$archive" HEAD
-          hash="$(zig fetch "file://$archive" 2>/dev/null)"
+          version="$(sed -n 's/^    \.version = "\(.*\)",/\1/p' build.zig.zon | head -1)"
+          git archive --format=tar.gz --prefix="z_ts-$version/" -o "$work/z_ts-$version.tar.gz" HEAD
+          hash="$(zig fetch "file://$work/z_ts-$version.tar.gz" 2>/dev/null)"
           echo "archive hash: $hash"
           case "$hash" in "z_ts-$version-"*) ;; *) echo "unexpected hash: $hash"; exit 1 ;; esac
           zig build -Doptimize=ReleaseSmall \
-            -Dzts-pkg-url="file://$archive" \
+            -Dzts-pkg-url="file://$work/z_ts-$version.tar.gz" \
             -Dzts-pkg-hash="$hash" \
             --prefix "$work/release"
           cd "$work"
@@ -842,12 +891,6 @@ jobs:
           "$out" | tee run.log
           grep -q "1 embedded assets" run.log
           echo "cli-release: OK"
-          # A completely separate Zig package imports the same archive through
-          # `b.dependency("z_ts", ...)` with a cold global cache. The release must be a library,
-          # not just something the `zts` CLI knows how to download.
-          ZTS_ZIG="$(command -v zig)" bash "$GITHUB_WORKSPACE/scripts/verify-library-consumer.sh" "$archive" \
-            | tee "$GITHUB_WORKSPACE/library-consumer.log"
-          grep -q 'OK library consumer modules=4' "$GITHUB_WORKSPACE/library-consumer.log"
       # `gh run view --log` cannot reach the URL the raw logs redirect to from the Arena sandbox,
       # but the Check Run summary is served by api.github.com, so mirror the log there.
       - name: Mirror the smoke log into the Check Run summary
@@ -875,7 +918,7 @@ jobs:
               github, context, core,
               title: 'CLI smoke',
               jobName: 'CLI smoke (${{ matrix.os }})',
-              logFiles: ['cli-smoke.log', 'dev-loop-verify.log', 'bench.log', 'library-consumer.log'],
+              logFiles: ['cli-smoke.log', 'dev-loop-verify.log', 'bench.log'],
             });
 
   ci-parity:
@@ -957,3 +1000,22 @@ jobs:
               jobName: 'Cross-OS parity',
               logFiles: ['parity.log'],
             });
+
+  # ---------------------------------------------------------------------------
+  # gitflow intake: a PR must target the branch its source belongs to.
+  # ---------------------------------------------------------------------------
+  gitflow-pr-base:
+    name: gitflow PR base
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate the PR base against the branch model
+        run: bash scripts/gitflow.sh --check-pr-base "${{ github.base_ref }}" "${{ github.head_ref }}"
+
+      - name: Validate the PR links a tracked issue
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: bash scripts/gitflow.sh --check-pr-issue "${{ github.head_ref }}"

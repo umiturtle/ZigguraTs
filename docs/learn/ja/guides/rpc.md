@@ -217,7 +217,7 @@ try std.testing.expectEqualStrings(
     "{\"count\":0,\"step\":1,\"mutations\":0,\"mode\":\"desktop\"}", resp.body.slice());
 ```
 
-`resp.body` は [`OwnedBytes`](../../../api/zts_foundation/owned_bytes.html#OwnedBytes) です。
+`resp.body` は [`OwnedBytes`](../../../api/zts_foundation/foundation.html#OwnedBytes) です。
 大きい応答ではスタックにコピーせず、内部バッファを参照したまま返るので、
 **`deinit()` を忘れない**でください（`defer` で十分です）。
 
@@ -246,5 +246,3 @@ try std.testing.expectEqualStrings(
 - API ページの読み方: [API リファレンスの索引](../../../api/index.html)
 - 送り手側: [`plugins.md`](plugins.md)（Tauri 標準プラグイン） /
   [`static-site.md`](static-site.md)（同じスキーマを WASM で動かす）
-
-<!-- zts-doc-meta: source-version=0.1.1 verified=2026-10-21 last-rewritten=2026-10-21 -->

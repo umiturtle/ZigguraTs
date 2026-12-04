@@ -51,6 +51,10 @@ pub const Server = struct {
 
         const argv = try parseArgv(arena, captured.stdout, captured.stderr);
 
+        return startWithArgv(gpa, io, dir, argv);
+    }
+
+    fn startWithArgv(gpa: Allocator, io: Io, dir: []const u8, argv: []const []const u8) !*Server {
         const self = try gpa.create(Server);
         errdefer gpa.destroy(self);
         self.* = .{
@@ -65,17 +69,18 @@ pub const Server = struct {
             .stdout = .pipe,
             .stderr = .inherit,
         });
-        errdefer self.close();
 
         // `reader`/`writer` hold pointers into `self.in_buf` / `self.out_buf`; `self` is heap
-        // allocated and never moved, so those pointers stay valid.
+        // allocated and never moved, so those pointers stay valid. Initializing them before
+        // `errdefer self.deinitFields()` guarantees `deinitFields` always sees valid streams.
         self.reader = self.child.stdout.?.readerStreaming(io, &self.in_buf);
         self.writer = self.child.stdin.?.writerStreaming(io, &self.out_buf);
         self.client = .{ .in = &self.reader.interface, .out = &self.writer.interface };
+        errdefer self.deinitFields();
 
         const hello = try self.client.receiveMessage();
         const version = try self.client.in.take(hello.bytes_len);
-        if (hello.tag != .zig_version or !std.mem.eql(u8, version, builtin.zig_version_string)) {
+        if (hello.tag != .zig_version or !isCompatibleZigVersion(version, builtin.zig_version_string)) {
             return error.BadHandshake;
         }
         // The first `update` does the full semantic analysis and registers the file inputs that
@@ -108,8 +113,8 @@ pub const Server = struct {
         }
     }
 
-    /// Sends `exit`, reaps the child and frees the server. Safe to call after a protocol error.
-    pub fn close(self: *Server) void {
+    /// Sends `exit`, closes pipes, and reaps the child without freeing `self`.
+    fn deinitFields(self: *Server) void {
         if (self.closed) return;
         self.closed = true;
         self.client.serveBodylessMessage(.exit) catch {};
@@ -122,10 +127,30 @@ pub const Server = struct {
             f.close(self.io);
             self.child.stdout = null;
         }
+    }
+
+    /// Sends `exit`, reaps the child and frees the server. Safe to call after a protocol error.
+    pub fn close(self: *Server) void {
         const gpa = self.gpa;
+        self.deinitFields();
         gpa.destroy(self);
     }
 };
+
+/// Returns `true` when `reported` shares the `major.minor.` prefix of `expected` (so e.g. a
+/// `0.17.1` compiler handshake succeeds with a `0.17.0`-built `zts`), while rejecting different
+/// minor releases (`0.18.0`), prefix collisions (`0.170.0`), and malformed strings (`0.17.`).
+pub fn isCompatibleZigVersion(reported: []const u8, expected: []const u8) bool {
+    const dot1 = std.mem.indexOfScalar(u8, expected, '.') orelse return std.mem.eql(u8, reported, expected);
+    if (dot1 == 0 or dot1 + 1 >= expected.len) return std.mem.eql(u8, reported, expected);
+    const dot2_rel = std.mem.indexOfScalar(u8, expected[dot1 + 1 ..], '.') orelse
+        return std.mem.eql(u8, reported, expected);
+    if (dot2_rel == 0) return std.mem.eql(u8, reported, expected);
+    const prefix = expected[0 .. dot1 + 1 + dot2_rel + 1];
+    return std.mem.startsWith(u8, reported, prefix) and
+        reported.len > prefix.len and
+        std.ascii.isDigit(reported[prefix.len]);
+}
 
 /// Extracts the `zig build-exe … -fno-emit-bin … --listen=-` command from `--verbose` output and
 /// adds the flags the incremental self-hosted backend needs. Verbose output goes to stderr in
@@ -209,4 +234,28 @@ test "parseArgv rejects output without a compiler command" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     try testing.expectError(error.NoVerboseLine, parseArgv(arena_state.allocator(), "", "OK build-tools embed files=1\n"));
+}
+
+test "isCompatibleZigVersion matches major.minor prefix across patch versions" {
+    try testing.expect(isCompatibleZigVersion("0.17.0", "0.17.0"));
+    try testing.expect(isCompatibleZigVersion("0.17.1", "0.17.0"));
+    try testing.expect(isCompatibleZigVersion("0.17.2-dev.42+abc", "0.17.0"));
+    try testing.expect(isCompatibleZigVersion("0.17.0", "0.17.1"));
+
+    try testing.expect(!isCompatibleZigVersion("0.18.0", "0.17.0"));
+    try testing.expect(!isCompatibleZigVersion("1.17.0", "0.17.0"));
+    try testing.expect(!isCompatibleZigVersion("0.170.0", "0.17.0"));
+    try testing.expect(!isCompatibleZigVersion("0.17.", "0.17.0"));
+    try testing.expect(!isCompatibleZigVersion("0.17", "0.17.0"));
+    try testing.expect(!isCompatibleZigVersion("", "0.17.0"));
+}
+
+test "Server.startWithArgv cleans up child and memory without double-free on handshake failure" {
+    const argv: []const []const u8 = if (builtin.os.tag == .windows)
+        &.{ "cmd.exe", "/c", "exit", "0" }
+    else
+        &.{ "/bin/sh", "-c", "exit 0" };
+
+    const res = Server.startWithArgv(testing.allocator, testing.io, ".", argv);
+    try testing.expect(std.meta.isError(res));
 }

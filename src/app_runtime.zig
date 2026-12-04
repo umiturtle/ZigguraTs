@@ -1,7 +1,7 @@
 //! High-Level Desktop & Headless Integration Runtime (`src/app_runtime.zig`).
 //!
 //! Wires together:
-//! - `zts_webview.Engine` (`LinuxGtkBackend`, `HeadlessMock`, future macOS/Windows backends)
+//! - `zts_webview.Engine` (`LinuxGtkBackend`, `MacOsBackend`, `WindowsWebView2Backend`, `HeadlessMock`)
 //! - `WebviewHost` (`zts_core.Host` VTable implementation)
 //! - `zts_tauri.ProtocolRouter` (`tauri://`, `ipc://`, `asset://`, and `postMessage` fallback)
 //! - `zts_tauri.js_bootstrap` (`AT_DOCUMENT_START` injection of `window.__TAURI_INTERNALS__`)
@@ -42,6 +42,10 @@ pub const DesktopConfig = struct {
     isolation_key: ?tauri.IsolationKey = null,
     /// Asset path prefix backing `isolation://localhost/`.
     isolation_asset_prefix: []const u8 = "/isolation/",
+    /// Enables prototype freezing in every window's earliest initialization script.
+    freeze_prototype: bool = false,
+    /// Optional Tauri capability policy enforced on each incoming IPC command.
+    acl_policy: ?*const tauri.acl.Policy = null,
 };
 
 fn noopRpcDispatch(
@@ -53,6 +57,22 @@ fn noopRpcDispatch(
 ) core.OutgoingResponse {
     return rpc.Responses.unknown_command;
 }
+
+/// Observes windows created/closed by `DesktopRuntime`.
+///
+/// This is the native-agnostic seam an optional package (for example
+/// `zts_runtime_native`) uses to register a window with the OS menu backend and to unregister
+/// it again. `z_ts` itself stays free of GTK / Cocoa / Win32 imports.
+pub const WindowObserver = struct {
+    /// Opaque pointer handed back to both callbacks.
+    ctx: ?*anyopaque = null,
+    /// Called after the window exists and is registered in `WindowRegistry`.
+    onOpen: ?*const fn (ctx: ?*anyopaque, win_id: core.WindowId, spec: core.WindowSpec) void = null,
+    /// Called before `WindowRegistry` forgets the window when a close reaches the runtime
+    /// (the OS close handler). Wrappers that close programmatically must forget the window
+    /// themselves; see `zts_runtime_native.NativeRuntime.closeWindow`.
+    onClose: ?*const fn (ctx: ?*anyopaque, win_id: core.WindowId) void = null,
+};
 
 /// The whole desktop app in one struct: a WebView engine, the Tauri protocol router, the plugin
 /// registry and the per-window state. `run()` is `init` → `step` loop → `deinit`; tests can drive
@@ -74,6 +94,10 @@ pub const DesktopRuntime = struct {
     invoke_key: []const u8,
     /// Serves `tauri://` / `ipc://` / `asset://` and owns the RPC handler.
     router: tauri.ProtocolRouter,
+    /// Whether each window's bootstrap freezes JavaScript prototypes.
+    freeze_prototype: bool = false,
+    /// Optional observer used by `zts_runtime_native` (and similar wrappers) to track windows.
+    window_observer: WindowObserver = .{},
 
     /// Builds the engine, plugins and router, and wires the callbacks between them.
     pub fn create(allocator: Allocator, io: Io, cfg: DesktopConfig) !*DesktopRuntime {
@@ -96,6 +120,8 @@ pub const DesktopRuntime = struct {
             .invoke_key_storage = key_buf,
             .invoke_key = &.{},
             .router = undefined,
+            .freeze_prototype = cfg.freeze_prototype,
+            .window_observer = .{},
         };
         self.host_adapter = webview_host.WebviewHost.init(&self.engine);
         self.invoke_key = cfg.invoke_key_override orelse self.invoke_key_storage[0..];
@@ -106,12 +132,16 @@ pub const DesktopRuntime = struct {
             .invoke_key = self.invoke_key,
             .assets = cfg.assets,
             .inject_bootstrap_into_html = false,
+            .freeze_prototype = cfg.freeze_prototype,
             .csp = cfg.csp,
             .asset_root_dir = cfg.paths.resource_dir,
             .asset_allow_globs = cfg.asset_allow_globs,
             .extra_allowed_origins = cfg.extra_allowed_origins,
             .isolation_key = cfg.isolation_key,
             .isolation_asset_prefix = cfg.isolation_asset_prefix,
+            .acl_policy = cfg.acl_policy,
+            .acl_window_label = if (cfg.acl_policy != null) resolveAclWindowLabel else null,
+            .acl_window_label_ctx = if (cfg.acl_policy != null) self else null,
         }, .{ .userdata = null, .dispatchFn = noopRpcDispatch });
 
         const scheme_handler: webview.SchemeHandler = .{
@@ -135,6 +165,7 @@ pub const DesktopRuntime = struct {
         const alloc = self.allocator;
         // Detach callbacks BEFORE destroying GTK/OS windows so synchronous GObject `"destroy"`
         // signals emitted inside `engine.deinit()` never touch torn-down plugin registries!
+        self.window_observer = .{};
         self.engine.setCloseHandler(null);
         self.engine.setMessageHandler(null);
         self.engine.setWindowStateHandler(null);
@@ -165,6 +196,7 @@ pub const DesktopRuntime = struct {
             .label = spec.label,
             .invoke_key = self.invoke_key,
             .isolation_key_hex = iso_hex,
+            .freeze_prototype = self.freeze_prototype,
         });
         defer self.allocator.free(boot_js);
 
@@ -183,7 +215,11 @@ pub const DesktopRuntime = struct {
             .fullscreen = spec.fullscreen,
             .devtools = spec.devtools,
             .background_color = spec.background_color,
-            .initial_url = spec.initial_url,
+            .theme = spec.theme,
+            // An empty spec URL means "create the window but do not navigate". This is how a
+            // host opens a blank window (and how the OS-boundary integration test exercises
+            // menu registration without starting WebKit's network process).
+            .initial_url = if (spec.initial_url.len == 0) null else spec.initial_url,
             .center = spec.center,
             .maximized = spec.maximized,
             .skip_taskbar = spec.skip_taskbar,
@@ -201,7 +237,14 @@ pub const DesktopRuntime = struct {
             .init_scripts = &scripts,
         });
         try self.plugins.windows.registerWindow(win_id, spec);
+        if (self.window_observer.onOpen) |on_open| on_open(self.window_observer.ctx, win_id, spec);
         return win_id;
+    }
+
+    /// Installs (or clears) the window observer. The observer is not owned by the runtime; it
+    /// must outlive the windows it tracks.
+    pub fn setWindowObserver(self: *DesktopRuntime, observer: WindowObserver) void {
+        self.window_observer = observer;
     }
 
     /// Pumps one turn of the event loop; `false` once the app asked to quit.
@@ -214,8 +257,14 @@ pub const DesktopRuntime = struct {
         while (self.engine.step(.blocking)) {}
     }
 
+    fn resolveAclWindowLabel(ud: ?*anyopaque, allocator: Allocator, win_id: core.WindowId) Allocator.Error!?[]const u8 {
+        const self: *DesktopRuntime = @ptrCast(@alignCast(ud orelse return null));
+        return self.plugins.windows.labelForIdAlloc(allocator, win_id);
+    }
+
     fn onWindowClosed(ud: ?*anyopaque, win_id: webview.WindowId) void {
         const self: *DesktopRuntime = @ptrCast(@alignCast(ud.?));
+        if (self.window_observer.onClose) |on_close| on_close(self.window_observer.ctx, win_id);
         self.plugins.webviews.unregisterWindow(win_id);
         self.plugins.windows.unregisterWindow(win_id);
     }
@@ -266,14 +315,16 @@ pub const DesktopRuntime = struct {
             wv_hdrs[i] = .{ .name = p.name, .value = p.value };
         }
 
-        const moved_body = routed.body;
+        var moved_body = routed.body;
         routed.body = .empty;
         self.engine.completeRequest(req.request_id, .{
             .status_code = routed.status_code,
             .content_type = routed.content_type,
             .extra_headers = wv_hdrs,
             .body = moved_body,
-        }) catch {};
+        }) catch {
+            moved_body.deinit();
+        };
     }
 
     fn onJsMessage(ud: ?*anyopaque, win_id: webview.WindowId, message: []const u8) void {
@@ -339,6 +390,8 @@ test "DesktopRuntime + HeadlessMock runs end-to-end Tauri v2 custom commands, Ch
         .tauri_resources = &rt.plugins.resources,
         .tauri_menu = &rt.plugins.menu_state,
         .tauri_tray = &rt.plugins.tray_state,
+        .tauri_image = &rt.plugins.image,
+        .tauri_channel = &rt.plugins.channel_queue,
     });
     rt.setRpcHandler(bound.handler());
 
@@ -380,6 +433,43 @@ test "DesktopRuntime + HeadlessMock runs end-to-end Tauri v2 custom commands, Ch
     try testing.expectEqualStrings("3", mock.completed_records.items[1].body);
     // 3 indexed message frames + 1 end marker = 4 `evalJs` dispatches!
     try testing.expectEqual(evals_before + 4, mock.windows.getPtr(win_id).?.evaluated_scripts.items.len);
+
+    // 3. Exercise the upstream image resource wire contract through the same IPC route.
+    const pixels = [_]u8{ 255, 1, 2, 128, 3, 4, 5, 0 };
+    _ = try mock.simulateSchemeRequest(win_id, "POST", "ipc://localhost/plugin%3Aimage%7Cfrom_bytes", &auth_hdrs, "{\"bytes\":[255,1,2,128,3,4,5,0],\"width\":2,\"height\":1}");
+    _ = rt.step(.poll);
+    const created = mock.completed_records.items[2];
+    try testing.expectEqual(@as(u16, 200), created.status_code);
+    const rid = try std.fmt.parseInt(u53, created.body, 10);
+    var rid_buf: [64]u8 = undefined;
+    const rid_payload = try std.fmt.bufPrint(&rid_buf, "{{\"rid\":{d}}}", .{rid});
+    var icon_buf: [80]u8 = undefined;
+    const icon_payload = try std.fmt.bufPrint(&icon_buf, "{{\"label\":\"main\",\"value\":{d}}}", .{rid});
+    const calls = [_]struct { command: []const u8, payload: []const u8, expected: ?[]const u8 = null }{
+        .{ .command = "plugin%3Aimage%7Crgba", .payload = rid_payload, .expected = "[255,1,2,128,3,4,5,0]" },
+        .{ .command = "plugin%3Aimage%7Csize", .payload = rid_payload, .expected = "{\"width\":2,\"height\":1}" },
+        .{ .command = "plugin%3Awindow%7Cset_icon", .payload = icon_payload },
+        .{ .command = "plugin%3Aresources%7Cclose", .payload = rid_payload },
+        .{ .command = "plugin%3Awindow%7Cset_shadow", .payload = "{\"value\":false}" },
+    };
+    for (calls, 3..) |call, index| {
+        var path_buf: [120]u8 = undefined;
+        const uri = try std.fmt.bufPrint(&path_buf, "ipc://localhost/{s}", .{call.command});
+        _ = try mock.simulateSchemeRequest(win_id, "POST", uri, &auth_hdrs, call.payload);
+        _ = rt.step(.poll);
+        const response = mock.completed_records.items[index];
+        try testing.expectEqual(@as(u16, 200), response.status_code);
+        if (call.expected) |expected| try testing.expectEqualStrings(expected, response.body);
+    }
+    const state = mock.windows.getPtr(win_id).?;
+    try testing.expectEqualSlices(u8, &pixels, state.extras.icon_rgba.?);
+    try testing.expectEqual(@as(u32, 2), state.extras.icon_width);
+    try testing.expectEqual(@as(u32, 1), state.extras.icon_height);
+    try testing.expectError(error.BadImageId, rt.plugins.image.copyForRid(rid, testing.allocator));
+    _ = try mock.simulateSchemeRequest(win_id, "POST", "ipc://localhost/plugin%3Awindow%7Cset_icon", &auth_hdrs, "{\"value\":null}");
+    _ = rt.step(.poll);
+    try testing.expectEqual(@as(u16, 200), mock.completed_records.items[8].status_code);
+    try testing.expectEqual(@as(?[]const u8, null), state.extras.icon_rgba);
 }
 
 test "P0-1: JS WebviewWindow creation goes through the runtime factory and injects its own bootstrap" {
@@ -395,6 +485,8 @@ test "P0-1: JS WebviewWindow creation goes through the runtime factory and injec
         .tauri_resources = &rt.plugins.resources,
         .tauri_menu = &rt.plugins.menu_state,
         .tauri_tray = &rt.plugins.tray_state,
+        .tauri_image = &rt.plugins.image,
+        .tauri_channel = &rt.plugins.channel_queue,
     });
     rt.setRpcHandler(bound.handler());
     const main = try rt.openWindow(.{ .label = "main" });

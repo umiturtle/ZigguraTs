@@ -2,7 +2,7 @@
     .name = .counter,
     .version = "0.1.0",
     .fingerprint = 0xc1229478c284e54f,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .z_ts = .{ .path = "../.." },
     },

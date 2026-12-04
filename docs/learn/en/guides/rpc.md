@@ -218,7 +218,7 @@ try std.testing.expectEqualStrings(
     "{\"count\":0,\"step\":1,\"mutations\":0,\"mode\":\"desktop\"}", resp.body.slice());
 ```
 
-`resp.body` is an [`OwnedBytes`](../../../api/zts_foundation/owned_bytes.html#OwnedBytes). Large
+`resp.body` is an [`OwnedBytes`](../../../api/zts_foundation/foundation.html#OwnedBytes). Large
 responses are returned by reference to an internal buffer instead of being copied onto the stack,
 so **do not forget `deinit()`** (`defer` is enough).
 
@@ -246,5 +246,3 @@ so **do not forget `deinit()`** (`defer` is enough).
   [`docs/decisions/0004-tauri-v2-wire-and-deterministic-tsgen.md`](../../../decisions/0004-tauri-v2-wire-and-deterministic-tsgen.md)
 - The transport side: [Plugins](plugins.md) and [Static sites](static-site.md) (the same schema
   running in WASM)
-
-<!-- zts-doc-meta: source-version=0.1.1 verified=2026-10-21 last-rewritten=2026-10-21 -->

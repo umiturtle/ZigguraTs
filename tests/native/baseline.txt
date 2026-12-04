@@ -1,0 +1,3 @@
+# Known OS-boundary debt. One finding per line: rule|path|detail.
+# Delete a line when the debt is fixed; adding one requires an entry in
+# docs/architecture/os-boundary-audit.md.

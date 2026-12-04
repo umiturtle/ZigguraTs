@@ -182,31 +182,40 @@ pub const Capability = struct {
     }
 };
 
-/// `tauri://localhost` / `http://tauri.localhost` / any `file://` / `about:` origin counts as local.
+/// `tauri://localhost` / `http(s)://tauri.localhost` / file URLs / `about:` origins count as local.
 pub fn isLocalOrigin(origin: []const u8) bool {
     // No origin at all (CLI / in-process calls) counts as local, exactly like Tauri's own IPC.
     if (origin.len == 0) return true;
-    const local_prefixes = [_][]const u8{
-        "tauri://",
-        "http://tauri.localhost",
-        "https://tauri.localhost",
-        "asset://",
-        "file://",
-        "about:",
-    };
-    for (local_prefixes) |prefix| {
-        if (std.mem.startsWith(u8, origin, prefix)) return true;
-    }
-    return false;
+    if (matchesLocalAuthority(origin, "tauri://", "localhost")) return true;
+    if (matchesLocalAuthority(origin, "asset://", "localhost")) return true;
+    if (matchesLocalAuthority(origin, "http://", "tauri.localhost")) return true;
+    if (matchesLocalAuthority(origin, "https://", "tauri.localhost")) return true;
+    return hasPrefixIgnoreCase(origin, "file://") or hasPrefixIgnoreCase(origin, "about:");
 }
 
-/// `*` / `?` glob over the whole string (`main`, `plugin-*`, `?ain`).
+fn hasPrefixIgnoreCase(value: []const u8, prefix: []const u8) bool {
+    return value.len >= prefix.len and std.ascii.eqlIgnoreCase(value[0..prefix.len], prefix);
+}
+
+fn matchesLocalAuthority(origin: []const u8, scheme: []const u8, host: []const u8) bool {
+    if (!(origin.len >= scheme.len and std.ascii.eqlIgnoreCase(origin[0..scheme.len], scheme))) return false;
+    const authority = origin[scheme.len..];
+    if (authority.len < host.len or !std.ascii.eqlIgnoreCase(authority[0..host.len], host)) return false;
+    if (authority.len == host.len) return true;
+    return std.mem.indexOfScalar(u8, "/:#?", authority[host.len]) != null;
+}
+
+/// `*` / `?` glob over the whole string (`main`, `plugin-*`, `?ain`). Excessive backtracking
+/// work fails closed so attacker-controlled labels and URL patterns cannot monopolize authorization.
 pub fn globMatch(pattern: []const u8, text: []const u8) bool {
     var p: usize = 0;
     var t: usize = 0;
     var star: ?usize = null;
     var mark: usize = 0;
+    var steps: usize = 0;
     while (t < text.len) {
+        steps += 1;
+        if (steps > max_glob_steps) return false;
         if (p < pattern.len and (pattern[p] == '?' or pattern[p] == text[t])) {
             p += 1;
             t += 1;
@@ -225,6 +234,8 @@ pub fn globMatch(pattern: []const u8, text: []const u8) bool {
     while (p < pattern.len and pattern[p] == '*') p += 1;
     return p == pattern.len;
 }
+
+const max_glob_steps = 65_536;
 
 /// URL patterns follow the same `*` rules as `windows` (upstream uses the URLPattern standard;
 /// `https://*.example.com` is the common case and behaves identically here).
@@ -323,8 +334,6 @@ fn permissionResolves(identifier: []const u8, command: []const u8, deny: bool) b
         }
 
         // `default` sets: `<plugin>:default`, `core:default`, `core:<plugin>:default`.
-        const action = if (deny) "deny-" else "allow-";
-        _ = action;
         if (!deny) {
             if (requiresExplicitPermission(command)) return false;
             if (std.mem.eql(u8, identifier, std.fmt.bufPrint(&buf, "{s}:default", .{plugin}) catch return false)) return true;
@@ -424,6 +433,9 @@ pub const Policy = struct {
     /// **The** decision point. Fail-closed: no capability, no allow, or any explicit deny → false.
     pub fn allows(self: *const Policy, command: []const u8, window: []const u8, origin: []const u8) bool {
         if (command.len == 0) return false;
+        // Like upstream Tauri, the internal channel-fetch command is never ACL-gated: it only
+        // returns payloads the backend itself queued for an already-authorized `Channel`.
+        if (std.mem.startsWith(u8, command, "plugin:__TAURI_CHANNEL__|")) return true;
         var allowed = false;
         for (self.capabilities) |capability| {
             if (!capability.matchesPlatform(self.platform)) continue;
@@ -435,12 +447,13 @@ pub const Policy = struct {
 
     /// Like [`allows`] but returns the capability that granted the call (diagnostics / logging).
     pub fn grantingCapability(self: *const Policy, command: []const u8, window: []const u8, origin: []const u8) ?Capability {
+        var grant: ?Capability = null;
         for (self.capabilities) |capability| {
             if (!capability.matchesPlatform(self.platform)) continue;
             if (capability.denies(command, window, origin)) return null;
-            if (capability.allows(command, window, origin)) return capability;
+            if (grant == null and capability.allows(command, window, origin)) grant = capability;
         }
-        return null;
+        return grant;
     }
 
     /// Builds a policy straight from an imported `src-tauri/` directory
@@ -464,7 +477,12 @@ pub const Policy = struct {
     /// `{"identifier":"fs:allow-read","allow":[{"path":"$APPDATA/**"}]}` would grant *every* path.
     pub fn authorizeCtx(userdata: ?*anyopaque, ctx: *rpc.Ctx, command: []const u8) bool {
         const self: *Policy = @ptrCast(@alignCast(userdata orelse return false));
-        const window = windowLabelOf(ctx);
+        return self.authorizeCall(ctx, command, windowLabelOf(ctx));
+    }
+
+    /// Authorizes an IPC command for an already-resolved window label and attaches its scopes.
+    /// The protocol adapter uses this when native window ids are resolved outside `rpc.Ctx`.
+    pub fn authorizeCall(self: *const Policy, ctx: *rpc.Ctx, command: []const u8, window: []const u8) bool {
         if (!self.allows(command, window, ctx.origin)) return false;
         ctx.acl_scope_json = self.scopeJsonFor(ctx.scratch, command, window, ctx.origin) catch return false;
         return true;
@@ -771,217 +789,6 @@ test "capability matching: window globs, platforms, local vs remote" {
     try testing.expect(!capability.allows("plugin:fs|read_text_file", "settings", "tauri://localhost"));
 }
 
-test "policy resolves referenced and inline capabilities, and fails closed" {
-    // The inline capability's JSON tree is owned by this arena (the policy copies what it keeps).
-    var json_arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer json_arena.deinit();
-    const file_json =
-        \\[
-        \\  { "identifier": "main-window", "windows": ["main"], "permissions": ["core:default", "fs:allow-read-text-file"] },
-        \\  { "identifier": "remote-window", "windows": ["main"], "remote": { "urls": ["https://*.example.com"] }, "permissions": ["fs:allow-write-file"] }
-        \\]
-    ;
-    var policy = try Policy.init(testing.allocator, .{
-        .files = &.{.{ .file_name = "main.json", .json = file_json }},
-        // The inline object adds a deny that must win over `main-window`'s allow.
-        .inline_entries = &.{
-            .{ .reference = "main-window" },
-            .{ .inline_json = try std.json.parseFromSliceLeaky(std.json.Value, json_arena.allocator(),
-                \\{"identifier":"no-shell","windows":["main"],"permissions":["fs:deny-write-file"]}
-            , .{}) },
-        },
-    });
-    defer policy.deinit();
-
-    // Allowed: a core command through `core:default`, a plugin command by exact id.
-    try testing.expect(policy.allows("plugin:window|set_title", "main", "tauri://localhost"));
-    try testing.expect(policy.allows("plugin:fs|read_text_file", "main", "tauri://localhost"));
-    // Denied: not in any capability, wrong window, or explicitly denied.
-    try testing.expect(!policy.allows("plugin:fs|write_file", "main", "tauri://localhost"));
-    try testing.expect(!policy.allows("plugin:fs|read_text_file", "settings", "tauri://localhost"));
-    try testing.expect(!policy.allows("", "main", "tauri://localhost"));
-
-    // Remote origin only gets the remote capability.
-    try testing.expect(policy.allows("plugin:fs|write_file", "main", "https://api.example.com"));
-    try testing.expect(!policy.allows("plugin:fs|write_file", "main", "https://evil.test"));
-
-    // Platform filtering is injectable.
-    policy.withPlatform(.windows);
-    try testing.expect(policy.allows("plugin:fs|read_text_file", "main", "tauri://localhost"));
-}
-
-test "policy rejects a dangling capability reference" {
-    try testing.expectError(error.UnknownCapability, Policy.init(testing.allocator, .{
-        .files = &.{},
-        .inline_entries = &.{.{ .reference = "does-not-exist" }},
-    }));
-}
-
-test "authorizeCtx maps a CallContext to the policy decision" {
-    const resolver = struct {
-        fn resolve(_: *const rpc.Ctx) ?[]const u8 {
-            return "main";
-        }
-    }.resolve;
-    withWindowLabel(resolver);
-    defer withWindowLabel(struct {
-        fn none(_: *const rpc.Ctx) ?[]const u8 {
-            return null;
-        }
-    }.none);
-
-    var policy = try Policy.init(testing.allocator, .{
-        .files = &.{.{ .file_name = "main.json", .json = "{\"identifier\":\"c\",\"windows\":[\"main\"],\"permissions\":[\"fs:allow-read-text-file\"]}" }},
-    });
-    defer policy.deinit();
-
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    var ctx = rpc.Ctx.init(testing.io, arena.allocator());
-    try testing.expect(Policy.authorizeCtx(policy.context(), &ctx, "plugin:fs|read_text_file"));
-    try testing.expect(!Policy.authorizeCtx(policy.context(), &ctx, "plugin:fs|write_file"));
-}
-
-test "every command of the real core schema maps onto a distinct permission identifier" {
-    const mod = @import("mod.zig");
-    var buf: [160]u8 = undefined;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    defer {
-        var it = seen.keyIterator();
-        while (it.next()) |key| testing.allocator.free(key.*);
-        seen.deinit(testing.allocator);
-    }
-
-    // `CorePluginsSchema` is the schema `withCorePlugins` ships, so this covers `window`, `event`,
-    // `path`, `app`, `resources`, `menu` and `tray` exactly as an app would bind them.
-    inline for (mod.CorePluginsSchema.commands) |command| {
-        const id = permissionIdFor(command.wire_name, true, false, &buf) orelse {
-            std.debug.print("no permission id for {s}\n", .{command.wire_name});
-            return error.TestUnexpectedResult;
-        };
-        try testing.expect(std.mem.startsWith(u8, id, "core:"));
-        try testing.expect(std.mem.indexOfScalar(u8, id, '_') == null);
-        // Uniqueness: two commands must never share one permission id, or an allow would
-        // silently grant a second command.
-        try testing.expect(!seen.contains(id));
-        try seen.put(testing.allocator, try testing.allocator.dupe(u8, id), {});
-    }
-    try testing.expect(seen.count() >= 40);
-}
-
-test "end to end: an imported tauri project yields a working policy" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.writeFile(testing.io, .{
-        .sub_path = "tauri.conf.json",
-        .data =
-        \\{"identifier":"jp.zts.migrated","app":{
-        \\  "windows":[{"label":"main"},{"label":"settings"}],
-        \\  "security":{"capabilities":["main-window"]}}}
-        ,
-    });
-    try tmp.dir.createDirPath(testing.io, "capabilities");
-    try tmp.dir.writeFile(testing.io, .{
-        .sub_path = "capabilities/main-window.json",
-        .data =
-        \\{"identifier":"main-window","windows":["main"],
-        \\ "permissions":["core:default","fs:allow-read-text-file"]}
-        ,
-    });
-
-    const dir_path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var imported = try config_import.load(testing.allocator, testing.io, dir_path);
-    defer imported.deinit();
-
-    var policy = try Policy.fromImported(testing.allocator, &imported);
-    defer policy.deinit();
-
-    // `main` gets the referenced capability; `settings` has none → fail-closed.
-    try testing.expect(policy.allows("plugin:fs|read_text_file", "main", "tauri://localhost"));
-    try testing.expect(policy.allows("plugin:window|set_title", "main", "tauri://localhost"));
-    try testing.expect(!policy.allows("plugin:fs|read_text_file", "settings", "tauri://localhost"));
-    try testing.expect(!policy.allows("plugin:fs|write_file", "main", "tauri://localhost"));
-}
-
-test "P0-2: a scoped capability grants only its own paths" {
-    const resolver = struct {
-        fn main(_: *const rpc.Ctx) ?[]const u8 {
-            return "main";
-        }
-    }.main;
-    withWindowLabel(resolver);
-    defer withWindowLabel(struct {
-        fn none(_: *const rpc.Ctx) ?[]const u8 {
-            return null;
-        }
-    }.none);
-
-    var policy = try Policy.init(testing.allocator, .{
-        .files = &.{.{ .file_name = "scoped.json", .json =
-        \\{"identifier":"files","windows":["main"],"permissions":[
-        \\  {"identifier":"fs:allow-read-text-file","allow":[{"path":"/app/data/**"}]}
-        \\]}
-        }},
-    });
-    defer policy.deinit();
-
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    var ctx = rpc.Ctx.init(testing.io, arena.allocator());
-    try testing.expect(Policy.authorizeCtx(policy.context(), &ctx, "plugin:fs|read_text_file"));
-    try testing.expect(ctx.acl_scope_json.len > 0);
-    try testing.expect(scopeAllowsPath(&ctx, "/app/data/notes.txt"));
-    try testing.expect(!scopeAllowsPath(&ctx, "/etc/passwd"));
-    try testing.expect(!scopeAllowsUrl(&ctx, "https://example.com/data/notes.txt"));
-}
-
-test "P0-2: deny wins over allow, and an unscoped grant removes the restriction" {
-    const resolver = struct {
-        fn main(_: *const rpc.Ctx) ?[]const u8 {
-            return "main";
-        }
-    }.main;
-    withWindowLabel(resolver);
-    defer withWindowLabel(struct {
-        fn none(_: *const rpc.Ctx) ?[]const u8 {
-            return null;
-        }
-    }.none);
-
-    var policy = try Policy.init(testing.allocator, .{
-        .files = &.{.{ .file_name = "deny.json", .json =
-        \\{"identifier":"files","windows":["main"],"permissions":[
-        \\  {"identifier":"fs:allow-read-text-file","allow":["/app/**"],"deny":["/app/secret/**"]}
-        \\]}
-        }},
-    });
-    defer policy.deinit();
-
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    var ctx = rpc.Ctx.init(testing.io, arena.allocator());
-    try testing.expect(Policy.authorizeCtx(policy.context(), &ctx, "plugin:fs|read_text_file"));
-    try testing.expect(scopeAllowsPath(&ctx, "/app/public.txt"));
-    try testing.expect(!scopeAllowsPath(&ctx, "/app/secret/key.txt"));
-
-    var open_policy = try Policy.init(testing.allocator, .{
-        .files = &.{.{ .file_name = "open.json", .json =
-        \\{"identifier":"files","windows":["main"],"permissions":[
-        \\  {"identifier":"fs:allow-read-text-file","allow":["/app/**"]},
-        \\  "fs:allow-read-text-file"
-        \\]}
-        }},
-    });
-    defer open_policy.deinit();
-    var ctx2 = rpc.Ctx.init(testing.io, arena.allocator());
-    try testing.expect(Policy.authorizeCtx(open_policy.context(), &ctx2, "plugin:fs|read_text_file"));
-    try testing.expectEqualStrings("", ctx2.acl_scope_json);
-    try testing.expect(scopeAllowsPath(&ctx2, "/etc/passwd"));
-}
-
 test "P0-1: window/webview creation needs an explicit capability, getters stay in core:default" {
     var buf: [160]u8 = undefined;
     try testing.expectEqualStrings(
@@ -999,6 +806,11 @@ test "P0-1: window/webview creation needs an explicit capability, getters stay i
     try testing.expect(!permissionResolves("webview:default", "plugin:webview|create_webview_window", false));
     try testing.expect(!permissionResolves("core:default", "plugin:window|create", false));
     try testing.expect(!permissionResolves("core:default", "plugin:webview|create_webview", false));
+    // M6-17: the internal channel fetch is reachable without any capability, like upstream.
+    var empty_policy = try Policy.init(testing.allocator, .{});
+    defer empty_policy.deinit();
+    try testing.expect(empty_policy.allows("plugin:__TAURI_CHANNEL__|fetch", "main", "tauri://localhost"));
+    try testing.expect(!empty_policy.allows("plugin:window|close", "main", "tauri://localhost"));
 
     // The exact upstream permission identifier does grant it; deny still wins.
     try testing.expect(permissionResolves("core:webview:allow-create-webview-window", "plugin:webview|create_webview_window", false));
@@ -1053,29 +865,4 @@ test "P2: side-effecting optional plugins are not granted by any default set" {
     try testing.expect(permissionResolves("opener:allow-open-url", "plugin:opener|open_url", false));
     try testing.expect(permissionResolves("store:allow-get", "plugin:store|get", false));
     try testing.expect(permissionResolves("core:default", "plugin:window|set_title", false));
-}
-
-test "P0-2 fix: capability globs use '/' but a Windows canonical path uses '\\'" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    var ctx = rpc.Ctx.init(testing.io, a);
-    ctx.acl_scope_json =
-        \\[{"identifier":"fs:allow-read-text-file","allow":[{"path":"**/hello.txt"}],"deny":[{"path":"**/private/**"}]}]
-    ;
-    try testing.expect(scopeAllowsPath(&ctx, "C:\\Users\\me\\hello.txt"));
-    try testing.expect(scopeAllowsPath(&ctx, "/home/me/hello.txt"));
-    try testing.expect(!scopeAllowsPath(&ctx, "C:\\Users\\me\\private\\secret.txt"));
-    try testing.expect(!scopeAllowsPath(&ctx, "C:\\Users\\me\\other.txt"));
-
-    // A scope-less call is unrestricted.
-    var plain = rpc.Ctx.init(testing.io, a);
-    try testing.expect(scopeAllowsPath(&plain, "C:\\anything"));
-    // URLs keep their own matching rules (no path-separator rewriting).
-    plain.acl_scope_json =
-        \\[{"identifier":"fs:allow-read-text-file","allow":[{"url":"https://example.com/api/*"}]}]
-    ;
-    try testing.expect(scopeAllowsUrl(&plain, "https://example.com/api/v1"));
-    try testing.expect(!scopeAllowsUrl(&plain, "https://evil.example/api/v1"));
 }

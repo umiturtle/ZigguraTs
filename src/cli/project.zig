@@ -58,27 +58,145 @@ pub fn versionOf(zon: []const u8) ?[]const u8 {
 /// still reports the right path, and a zon without the dependency answers `null` instead of
 /// guessing at the first `.path` in the file.
 pub fn dependencyPath(zon: []const u8, dep: []const u8) ?[]const u8 {
-    var cursor: usize = 0;
-    while (std.mem.find(u8, zon[cursor..], dep)) |offset| {
-        const at = cursor + offset;
-        cursor = at + dep.len;
-        if (at > 0 and (std.ascii.isAlphanumeric(zon[at - 1]) or zon[at - 1] == '_')) continue;
-        if (fieldValue(zon[at..], ".path")) |path| return path;
-    }
-    return null;
+    const block = dependencyBlock(zon, dep) orelse return null;
+    return fieldValue(block, ".path");
 }
 
 /// The `.url` of a dependency entry, or `null`. A project depending on a published archive has no
 /// path to check on disk; `zts doctor` reports the URL instead.
 pub fn dependencyUrl(zon: []const u8, dep: []const u8) ?[]const u8 {
+    const block = dependencyBlock(zon, dep) orelse return null;
+    return fieldValue(block, ".url");
+}
+
+/// The balanced `.{ … }` body of `<dep> = .{ … }`, or `null`.
+///
+/// Bounding the field lookup to this block keeps a later dependency's `.path`/`.url` from being
+/// reported as the one `dep` uses. String literals are skipped so a `}` inside a URL cannot end the
+/// block early.
+pub fn dependencyBlock(zon: []const u8, dep: []const u8) ?[]const u8 {
     var cursor: usize = 0;
     while (std.mem.find(u8, zon[cursor..], dep)) |offset| {
         const at = cursor + offset;
         cursor = at + dep.len;
         if (at > 0 and (std.ascii.isAlphanumeric(zon[at - 1]) or zon[at - 1] == '_')) continue;
-        if (fieldValue(zon[at..], ".url")) |url| return url;
+        if (cursor < zon.len and (std.ascii.isAlphanumeric(zon[cursor]) or zon[cursor] == '_')) continue;
+
+        var rest = std.mem.trimStart(u8, zon[cursor..], " \t\r\n");
+        if (rest.len == 0 or rest[0] != '=') continue;
+        rest = std.mem.trimStart(u8, rest[1..], " \t\r\n");
+        if (rest.len < 2 or rest[0] != '.' or rest[1] != '{') continue;
+
+        var depth: usize = 0;
+        var i: usize = 1;
+        var in_string = false;
+        while (i < rest.len) : (i += 1) {
+            const ch = rest[i];
+            if (in_string) {
+                if (ch == '\\') {
+                    i += 1;
+                } else if (ch == '"') {
+                    in_string = false;
+                }
+                continue;
+            }
+            switch (ch) {
+                '"' => in_string = true,
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if (depth == 0) return rest[1 .. i + 1];
+                },
+                else => {},
+            }
+        }
+        return null;
     }
     return null;
+}
+
+/// A published ziggurats archive: the `.url`/`.hash` pair a generated `build.zig.zon` depends on.
+pub const Release = struct {
+    /// Archive URL written as `.url`.
+    url: []const u8,
+    /// `zig fetch` hash written as `.hash`.
+    hash: []const u8,
+};
+
+/// Where a generated project gets ziggurats from — shared by `zts init` and `zts migrate`.
+///
+/// An explicit `--zts-url`/`--zts-hash` pair wins; an explicit `--zts-path` means "use that
+/// checkout"; otherwise a release binary's baked-in archive (non-empty `baked_url`/`baked_hash`)
+/// is used. `null` means "fall back to a relative `.path` to the checkout".
+pub fn releaseSource(
+    explicit_url: ?[]const u8,
+    explicit_hash: ?[]const u8,
+    explicit_path: ?[]const u8,
+    baked_url: []const u8,
+    baked_hash: []const u8,
+) ?Release {
+    if (explicit_url) |url| {
+        if (explicit_hash) |hash| return .{ .url = url, .hash = hash };
+    }
+    if (explicit_path == null and baked_url.len > 0 and baked_hash.len > 0) {
+        return .{ .url = baked_url, .hash = baked_hash };
+    }
+    return null;
+}
+
+/// `--binary <given>` resolved against the project directory. Absolute paths (POSIX `/…`, Windows
+/// `C:\…`) are used as-is instead of being glued onto `dir`.
+pub fn binaryPath(alloc: Allocator, dir: []const u8, given: []const u8) Allocator.Error![]u8 {
+    if (std.fs.path.isAbsolute(given) or std.fs.path.isAbsolutePosix(given) or std.fs.path.isAbsoluteWindows(given)) {
+        return alloc.dupe(u8, given);
+    }
+    return std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, given });
+}
+
+/// Minimum Zig minor version (with major 0) the CLI and the library are written against.
+pub const min_zig_minor: u32 = 17;
+
+/// Verdict on a `zig version` line, as `zts doctor` reports it.
+pub const ZigVersionCheck = enum {
+    /// `0.17.x` or a newer `0.x`/`1.x` release.
+    supported,
+    /// An older `0.x` release (`< 0.17`).
+    too_old,
+    /// Output that does not look like a version at all.
+    unknown,
+};
+
+/// Classifies `zig version` output (`0.17.0`, `0.17.0-dev.123+abc`, `0.16.0`, …).
+pub fn checkZigVersion(output: []const u8) ZigVersionCheck {
+    const text = std.mem.trim(u8, output, " \t\r\n");
+    var parts = std.mem.splitScalar(u8, text, '.');
+    const major = std.fmt.parseInt(u32, parts.next() orelse return .unknown, 10) catch return .unknown;
+    const minor_text = parts.next() orelse return .unknown;
+    var minor_end: usize = 0;
+    while (minor_end < minor_text.len and std.ascii.isDigit(minor_text[minor_end])) : (minor_end += 1) {}
+    const minor = std.fmt.parseInt(u32, minor_text[0..minor_end], 10) catch return .unknown;
+    if (major > 0) return .supported;
+    return if (minor >= min_zig_minor) .supported else .too_old;
+}
+
+/// The package-name source for `zts init [dir]`: `dir`'s own basename when it has one, else the
+/// basename of `resolved` (the absolute path of `dir`, so plain `zts init` in `~/apps/demo` yields
+/// `demo`). Both separators are accepted because Windows `realPath` answers with `\`.
+pub fn initNameSource(dir: []const u8, resolved: ?[]const u8) ?[]const u8 {
+    if (plainBasename(dir)) |base| return base;
+    return plainBasename(resolved orelse return null);
+}
+
+fn plainBasename(path: []const u8) ?[]const u8 {
+    var trimmed = path;
+    while (trimmed.len > 0 and (trimmed[trimmed.len - 1] == '/' or trimmed[trimmed.len - 1] == '\\')) {
+        trimmed = trimmed[0 .. trimmed.len - 1];
+    }
+    if (trimmed.len == 0) return null;
+    const base = if (std.mem.findLastAny(u8, trimmed, "/\\")) |slash| trimmed[slash + 1 ..] else trimmed;
+    if (base.len == 0 or std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, "..")) return null;
+    if (base.len == 2 and base[1] == ':') return null; // a bare Windows drive (`C:`)
+    return base;
 }
 
 /// Where `zts build` puts the executable: `zig-out/bin/<name>` (plus `.exe` for Windows targets,
@@ -204,12 +322,11 @@ pub fn reloadScript(alloc: Allocator, build: u64) Allocator.Error![]u8 {
         alloc,
         "<script data-zts-dev>(function(){{var v={d};" ++
             "var swap=function(n){{var links=document.querySelectorAll('link[rel~=\"stylesheet\"]');" ++
-            "if(!links.length)return false;var done=0,failed=false;" ++
-            "Array.prototype.forEach.call(links,function(old){{" ++
-            "var href=old.href.replace(/[?&]zts=\\d+/,'');" ++
-            "var next=document.createElement('link');next.rel='stylesheet';" ++
-            "next.href=href+(href.indexOf('?')<0?'?':'&')+'zts='+n;" ++
-            "next.onload=function(){{if(!failed&&++done===links.length)old.parentNode.removeChild(old)}};" ++
+            "if(!links.length)return false;var done=0,failed=false,olds=Array.prototype.slice.call(links);" ++
+            "olds.forEach(function(old){{" ++
+            "var url=new URL(old.href,location.href);url.searchParams.set('zts',String(n));" ++
+            "var next=document.createElement('link');next.rel='stylesheet';next.href=url.toString();" ++
+            "next.onload=function(){{if(!failed&&++done===olds.length)olds.forEach(function(o){{if(o.parentNode)o.parentNode.removeChild(o)}})}};" ++
             "next.onerror=function(){{failed=true;location.reload()}};" ++
             "old.parentNode.insertBefore(next,old.nextSibling)}});return true}};" ++
             "var poll=function(){{fetch('/__zts_dev__/state',{{cache:'no-store'}})" ++
@@ -308,7 +425,7 @@ test "dependencyUrl reads the published-archive form" {
     const zon =
         \\.{
         \\    .dependencies = .{
-        \\        .z_ts = .{ .url = "https://example.invalid/z_ts.tar.gz", .hash = "z_ts-0.1.1-AAAA" },
+        \\        .z_ts = .{ .url = "https://example.invalid/z_ts.tar.gz", .hash = "z_ts-0.2.0-AAAA" },
         \\    },
         \\}
         \\
@@ -330,6 +447,81 @@ test "dependencyPath finds the z_ts entry and not some other path" {
     try testing.expectEqualStrings("../Z-Ts", dependencyPath(zon, ".z_ts").?);
     try testing.expect(dependencyPath(zon, ".zts") == null);
     try testing.expect(dependencyPath(zon, ".missing") == null);
+}
+
+test "dependency lookups stay inside the named entry's block" {
+    // Regression (M6-14): `.z_ts` uses `.path`, a later `.other` uses `.url`. The URL must not be
+    // reported as z_ts's, and `.z_ts`'s path must still be found.
+    const zon =
+        \\.{ .name = .demo, .dependencies = .{
+        \\    .z_ts = .{ .path = "../Z-Ts" },
+        \\    .other = .{ .url = "https://example.invalid/o}ther.tar.gz", .hash = "x" },
+        \\} }
+    ;
+    try testing.expectEqualStrings("../Z-Ts", dependencyPath(zon, ".z_ts").?);
+    try testing.expectEqual(@as(?[]const u8, null), dependencyUrl(zon, ".z_ts"));
+    try testing.expectEqualStrings("https://example.invalid/o}ther.tar.gz", dependencyUrl(zon, ".other").?);
+    try testing.expectEqual(@as(?[]const u8, null), dependencyPath(zon, ".other"));
+    // A prefix of a longer name is not the dependency.
+    try testing.expect(dependencyBlock(".{ .z_ts_extra = .{ .path = \"x\" } }", ".z_ts") == null);
+}
+
+test "reloadScript swaps every stylesheet and keeps existing query strings valid" {
+    const alloc = testing.allocator;
+    const script = try reloadScript(alloc, 3);
+    defer alloc.free(script);
+    // The query string is edited through URL/searchParams, never by regex concatenation.
+    try testing.expect(std.mem.find(u8, script, "new URL(old.href") != null);
+    try testing.expect(std.mem.find(u8, script, "searchParams.set('zts'") != null);
+    try testing.expect(std.mem.find(u8, script, ".replace(/") == null);
+    // Every replaced link is removed once all replacements loaded, not only the last one.
+    try testing.expect(std.mem.find(u8, script, "olds.forEach(function(o){if(o.parentNode)o.parentNode.removeChild(o)})") != null);
+}
+
+test "releaseSource prefers explicit flags, then the baked-in release, then a path" {
+    const explicit = releaseSource("https://u", "h", null, "https://baked", "bh").?;
+    try testing.expectEqualStrings("https://u", explicit.url);
+    try testing.expectEqualStrings("h", explicit.hash);
+    // A release binary (`zts migrate` has no --zts-url) uses the baked archive, not a `.path`.
+    const baked = releaseSource(null, null, null, "https://baked", "bh").?;
+    try testing.expectEqualStrings("https://baked", baked.url);
+    try testing.expectEqualStrings("bh", baked.hash);
+    // An explicit checkout or a source build (empty baked values) falls back to `.path`.
+    try testing.expect(releaseSource(null, null, "../Z-Ts", "https://baked", "bh") == null);
+    try testing.expect(releaseSource(null, null, null, "", "") == null);
+    try testing.expect(releaseSource(null, null, null, "https://baked", "") == null);
+}
+
+test "binaryPath keeps absolute --binary paths intact" {
+    const alloc = testing.allocator;
+    const rel = try binaryPath(alloc, "proj", "out/app");
+    defer alloc.free(rel);
+    try testing.expectEqualStrings("proj/out/app", rel);
+    const abs = try binaryPath(alloc, ".", "/abs/path/app");
+    defer alloc.free(abs);
+    try testing.expectEqualStrings("/abs/path/app", abs);
+    const win = try binaryPath(alloc, ".", "C:\\build\\app.exe");
+    defer alloc.free(win);
+    try testing.expectEqualStrings("C:\\build\\app.exe", win);
+}
+
+test "checkZigVersion accepts 0.17+ and flags older toolchains" {
+    try testing.expectEqual(ZigVersionCheck.supported, checkZigVersion("0.17.0\n"));
+    try testing.expectEqual(ZigVersionCheck.supported, checkZigVersion("0.17.0-dev.12+abcdef"));
+    try testing.expectEqual(ZigVersionCheck.supported, checkZigVersion("0.18.1"));
+    try testing.expectEqual(ZigVersionCheck.too_old, checkZigVersion("0.16.0"));
+    try testing.expectEqual(ZigVersionCheck.too_old, checkZigVersion("0.9.1"));
+    try testing.expectEqual(ZigVersionCheck.unknown, checkZigVersion("command not found"));
+    try testing.expectEqual(ZigVersionCheck.unknown, checkZigVersion(""));
+}
+
+test "initNameSource derives the name of `.` from the resolved directory" {
+    try testing.expectEqualStrings("demo", initNameSource(".", "/home/u/apps/demo").?);
+    try testing.expectEqualStrings("demo", initNameSource("./", "/home/u/apps/demo/").?);
+    try testing.expectEqualStrings("my-app", initNameSource(".", "C:\\Users\\u\\my-app").?);
+    try testing.expectEqualStrings("explicit", initNameSource("apps/explicit", "/x/y").?);
+    try testing.expect(initNameSource(".", null) == null);
+    try testing.expect(initNameSource(".", "/") == null);
 }
 
 test "executablePath adds .exe only for Windows targets" {

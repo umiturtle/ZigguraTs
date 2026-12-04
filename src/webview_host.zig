@@ -2,7 +2,7 @@
 //!
 //! Connects `zts_core.Host` (`WindowSpec`, `evalJs`, `navigate`, `completeRequest`, `requestQuit`,
 //! window geometry/state operations) directly to a standalone `zts_webview.Engine` (`HeadlessMock`
-//! or native `LinuxGtkBackend`) with zero allocation overhead on VTable dispatch.
+//! or the native `LinuxGtkBackend` / `MacOsBackend` / `WindowsWebView2Backend`) with zero allocation overhead on VTable dispatch.
 
 const std = @import("std");
 const testing = std.testing;
@@ -92,6 +92,7 @@ pub const WebviewHost = struct {
             .fullscreen = spec.fullscreen,
             .devtools = spec.devtools,
             .background_color = spec.background_color,
+            .theme = spec.theme,
             .initial_url = spec.initial_url,
             .center = spec.center,
             .maximized = spec.maximized,

@@ -2,7 +2,7 @@
 
 - **Status**: Accepted（`M4-03`・GTK3 実装済み / AppKit・Win32 は段階実装）
 - **Date**: 2026-10-29
-- **関連**: [`../tasks/M4-03-menu-tray.md`](../tasks/M4-03-menu-tray.md)、
+- **関連**: [`../tasks/archive/M4-03-menu-tray.md`](../tasks/archive/M4-03-menu-tray.md)、
   [`../architecture/tauri-menu-tray.md`](../architecture/tauri-menu-tray.md)、
   [`0012-dialog-and-clipboard-backends.md`](0012-dialog-and-clipboard-backends.md)
 
@@ -67,5 +67,3 @@ Tauri 本家は `muda` が OS ごとにツリーを差分更新する。ziggurat
   AppKit / Win32 は未実装で、`error.Unavailable` により fail-closed する。
 - トレードオフ: 画像アイコン（`JsImage`）は wire として受理するが描画しない。
   トレイのアイコンは現状プラットフォーム既定のもの。
-
-<!-- zts-doc-meta: source-version=0.1.1 verified=2026-10-21 last-rewritten=2026-11-14 -->

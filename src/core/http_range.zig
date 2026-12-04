@@ -107,10 +107,10 @@ pub fn evaluate(header_value: []const u8, total_len: u64) RangeEval {
     }
 
     const end_req = std.fmt.parseInt(u64, end_str, 10) catch return .ignore;
-    // RFC 9110 §14.1.2: If last-pos < first-pos, the byte-range-spec is syntactically invalid -> ignore,
-    // UNLESS out-of-range check expects 416. Specifically, RFC 9110 §14.1.2 states a byte-range-spec
-    // is invalid if last-pos < first-pos; returning `.unsatisfiable` prevents serving wrong offsets.
-    if (end_req < start or start >= total_len) return .unsatisfiable;
+    // RFC 9110 §14.1.2: a reversed interval is malformed and MUST be ignored; a valid
+    // interval whose first byte is outside the representation is unsatisfiable (416).
+    if (end_req < start) return .ignore;
+    if (start >= total_len) return .unsatisfiable;
 
     const clamped_end = @min(end_req, total_len - 1);
     return .{ .partial = .{ .start = start, .end_inclusive = clamped_end } };
@@ -152,7 +152,7 @@ test "HTTP Range parser handles bounded, open-ended, suffix, clamped, 416, and m
     try testing.expect(evaluate("bytes=10-12", sample.len) == .unsatisfiable);
     try testing.expect(evaluate("bytes=10-", sample.len) == .unsatisfiable);
     try testing.expect(evaluate("bytes=-0", sample.len) == .unsatisfiable);
-    try testing.expect(evaluate("bytes=5-2", sample.len) == .unsatisfiable);
+    try testing.expect(evaluate("bytes=5-2", sample.len) == .ignore);
     try testing.expect(evaluate("bytes=0-", 0) == .unsatisfiable);
     try testing.expectEqualStrings("bytes */10", formatUnsatisfiableContentRange(&unsat_buf, sample.len));
 

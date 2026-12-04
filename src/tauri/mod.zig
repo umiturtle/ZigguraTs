@@ -21,17 +21,23 @@ pub const app = @import("app.zig");
 pub const clipboard = @import("clipboard/mod.zig");
 pub const channel = @import("channel.zig");
 pub const config_import = @import("config_import.zig");
+pub const deep_link = @import("deep_link.zig");
 pub const dialog = @import("dialog/mod.zig");
 pub const event = @import("event.zig");
 pub const fs = @import("fs/mod.zig");
+pub const http = @import("http/mod.zig");
 pub const isolation = @import("isolation.zig");
+pub const image = @import("image.zig");
 pub const js_bootstrap = @import("js_bootstrap.zig");
 pub const menu = @import("menu/mod.zig");
 pub const path = @import("path.zig");
 pub const plugins = @import("plugins.zig");
 pub const protocol = @import("protocol.zig");
 pub const resources = @import("resources.zig");
+/// Opt-in `plugin:sql` (not in `CorePluginsSchema`); merge `sql.Commands` explicitly.
+pub const sql = @import("sql.zig");
 pub const tray = @import("tray/mod.zig");
+pub const updater = @import("updater/mod.zig");
 pub const monitor = @import("monitor.zig");
 pub const webview = @import("webview.zig");
 pub const window = @import("window.zig");
@@ -42,6 +48,7 @@ pub const BaseDirectory = path.BaseDirectory;
 pub const BootstrapOptions = js_bootstrap.BootstrapOptions;
 pub const Channel = channel.Channel;
 pub const ChannelError = channel.ChannelError;
+pub const ChannelFetchQueue = channel.ChannelFetchQueue;
 pub const EventBus = event.EventBus;
 pub const FsState = fs.FsState;
 pub const MenuState = menu.MenuState;
@@ -57,12 +64,41 @@ pub const PathState = path.PathState;
 pub const ProtocolConfig = protocol.ProtocolConfig;
 pub const ProtocolRouter = protocol.ProtocolRouter;
 pub const ResourceTable = resources.ResourceTable;
+/// Opt-in `plugin:sql` command namespace, for `rpc.merge` / `tauri.mergeSchema`.
+pub const SqlCommands = sql.Commands;
+/// Opt-in `plugin:sql` runtime state (bind it next to `CorePluginStates`).
+pub const SqlState = sql.SqlState;
+/// Pluggable SQL engine vtable behind `plugin:sql`.
+pub const SqlDriver = sql.SqlDriver;
+/// Connection-URL allowlist for `plugin:sql`.
+pub const SqlScope = sql.SqlScope;
 pub const RoutedResponse = protocol.RoutedResponse;
 pub const WindowRegistry = window.WindowRegistry;
 pub const WebviewRegistry = webview.WebviewRegistry;
 pub const MonitorRegistry = monitor.MonitorRegistry;
 pub const WirePosition = window.WirePosition;
 pub const WireSize = window.WireSize;
+
+// Opt-in plugins: exported for `mergeSchema`, never part of `CorePluginsSchema` / `CorePluginStates`,
+// so apps that do not merge them link 0 bytes of HTTP, updater or deep-link code.
+/// `plugin:http|*` commands (opt-in).
+pub const HttpCommands = http.HttpCommands;
+/// Runtime state for `plugin:http` (transport, scope, pooled requests/bodies).
+pub const HttpState = http.HttpState;
+/// URL allow/deny rules and SSRF / redirect policy for `plugin:http`.
+pub const HttpScope = http.HttpScope;
+/// `plugin:updater|*` commands (opt-in).
+pub const UpdaterCommands = updater.UpdaterCommands;
+/// Runtime state for `plugin:updater` (manifest endpoints, public key, transport).
+pub const UpdaterState = updater.UpdaterState;
+/// `plugin:deep-link|*` commands (opt-in).
+pub const DeepLinkCommands = deep_link.DeepLinkCommands;
+/// Runtime state for `plugin:deep-link` (scheme allowlist, pending URLs).
+pub const DeepLinkState = deep_link.DeepLinkState;
+
+/// Merges several `rpc.Schema` types (or namespace struct literals) into one, e.g.
+/// `tauri.mergeSchema(.{ tauri.withCorePlugins(App), rpc.Schema(.{ .http = tauri.HttpCommands }) })`.
+pub const mergeSchema = rpc.merge;
 
 /// Pre-built schema combining all 8 official `@tauri-apps/api` v2 core plugin namespaces.
 /// Prefixed with `tauri_*` so user schemas can freely declare `.app`, `.window`, `.event`, or `.path`!
@@ -77,6 +113,9 @@ pub const CorePluginsSchema = rpc.Schema(.{
     // like upstream `tauri`, so `@tauri-apps/api/menu` & `/tray` work without extra wiring.
     .tauri_menu = menu.Commands,
     .tauri_tray = tray.Commands,
+    .tauri_image = image.Commands,
+    // `plugin:__TAURI_CHANNEL__|fetch` serves large / binary `Channel` payloads.
+    .tauri_channel = channel.ChannelCommands,
 });
 
 /// Merges a user's application `rpc.Schema(...)` (or `.{ .ns = Cmds }` struct literal)
@@ -110,6 +149,10 @@ pub const CorePluginStates = struct {
     menu_state: MenuState,
     /// `plugin:tray` (needs `menu_state` for the attached menus).
     tray_state: TrayState,
+    /// `plugin:image` RGBA image handles.
+    image: image.ImageRegistry,
+    /// `plugin:__TAURI_CHANNEL__` state: large JSON / binary `Channel` payloads awaiting `fetch`.
+    channel_queue: ChannelFetchQueue,
 
     /// Heap-allocated bundle because internal cross-references (`events.window_labels -> &self.windows`)
     /// require a stable memory address.
@@ -135,9 +178,13 @@ pub const CorePluginStates = struct {
             // `self` is heap-allocated, so `&self.resources` / `&self.menu_state` stay valid for
             // the whole lifetime of the bundle.
             .menu_state = MenuState.init(allocator, io, &self.resources),
+            .channel_queue = ChannelFetchQueue.init(allocator, io),
             .tray_state = undefined, // patched right below: it needs `&self.menu_state`
+            .image = image.ImageRegistry.init(allocator, io),
         };
         self.tray_state = TrayState.init(allocator, io, &self.resources, &self.menu_state);
+        self.image.resource_table = &self.resources;
+        self.windows.images = &self.image;
         self.windows.monitors = &self.monitors;
         self.windows.events = &self.events;
         self.events.window_labels = lookupWindowLabel;
@@ -167,6 +214,8 @@ pub const CorePluginStates = struct {
         self.resources.deinit();
         self.menu_state.deinit();
         self.tray_state.deinit();
+        self.image.deinit();
+        self.channel_queue.deinit();
         self.events.deinit();
         self.webviews.deinit();
         self.monitors.deinit();
@@ -190,10 +239,14 @@ test {
     _ = acl;
     _ = asset_scope;
     _ = isolation;
+    _ = image;
     _ = app;
     _ = channel;
     _ = clipboard;
     _ = config_import;
+    _ = deep_link;
+    _ = http;
+    _ = updater;
     _ = dialog;
     _ = event;
     _ = fs;
@@ -203,8 +256,11 @@ test {
     _ = protocol;
     _ = plugins;
     _ = resources;
+    _ = sql;
     _ = tray;
     _ = window;
     _ = webview;
     _ = monitor;
+    _ = @import("acl_edge_test.zig");
+    _ = @import("acl_test.zig");
 }

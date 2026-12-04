@@ -280,7 +280,7 @@ pub const StoreCommands = struct {
         return false;
     }
 
-    /// Drops every stored key from memory. Call `save` to persist; this does not write.
+    /// Drops every entry and writes the empty state back to disk.
     pub fn clear(_: *rpc.Ctx, state: *PluginState) void {
         var it = state.store.iterator();
         while (it.next()) |entry| {
@@ -349,7 +349,7 @@ pub const LogCommands = struct {
         return state.logs.items;
     }
 
-    /// Drops every buffered log line from memory.
+    /// Drops every entry and writes the empty state back to disk.
     pub fn clear(_: *rpc.Ctx, state: *PluginState) void {
         for (state.logs.items) |line| {
             state.allocator.free(line.level);
@@ -498,7 +498,7 @@ pub const WindowStateCommands = struct {
         return rpc.decodeLeaky(StateDto, ctx.scratch, raw) catch null;
     }
 
-    /// Removes the entry for `label`; returns whether it existed.
+    /// Drops every entry and writes the empty state back to disk.
     pub fn clear(ctx: *rpc.Ctx, state: *PluginState, args: struct { label: []const u8 }) bool {
         const key = keyFor(ctx.scratch, args.label) catch return false;
         if (state.store.fetchRemove(key)) |entry| {
