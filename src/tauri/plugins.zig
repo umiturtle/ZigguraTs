@@ -34,6 +34,7 @@ const testing = std.testing;
 const core = @import("zts_core");
 const rpc = @import("zts_rpc");
 const monitor = @import("monitor.zig");
+const os_info = @import("os_info.zig");
 
 pub const PluginError = error{
     OutOfMemory,
@@ -89,6 +90,8 @@ pub const Options = struct {
     lock_path: ?[]const u8 = null,
     /// Optional provider for `plugin:opener` / `shell`.
     opener: OpenerProvider = .{},
+    /// Reads host OS version, locale, and process ID when true; deterministic by default.
+    live_os_info: bool = false,
 };
 
 /// One state object can back every P2 namespace. All owned strings live in `allocator`; a HashMap
@@ -118,6 +121,8 @@ pub const PluginState = struct {
     lock_held: bool = false,
     /// Exit code recorded by `plugin:process|exit`, or `null`.
     requested_exit_code: ?i32 = null,
+    /// Enables live host values for the OS and process plugins.
+    live_os_info: bool = false,
 
     /// Creates an empty, deterministic instance.
     pub fn init(allocator: Allocator, io: Io, options: Options) PluginError!PluginState {
@@ -128,6 +133,7 @@ pub const PluginState = struct {
             .argv = options.argv,
             .opener = options.opener,
             .lock_path = options.lock_path,
+            .live_os_info = options.live_os_info,
         };
         errdefer self.deinit();
         if (options.store_path) |_| self.restore() catch {};
@@ -248,9 +254,7 @@ pub const PluginState = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
 // plugin:store|* — JSON key/value store
-// ---------------------------------------------------------------------------
 
 /// `plugin:store|*` — JSON key/value store.
 pub const StoreCommands = struct {
@@ -325,9 +329,7 @@ pub const StoreCommands = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
 // plugin:log|* — bounded in-memory log
-// ---------------------------------------------------------------------------
 
 /// `plugin:log|*` — bounded in-memory log.
 pub const LogCommands = struct {
@@ -359,9 +361,7 @@ pub const LogCommands = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
 // plugin:os|* — compile-time target facts (no runtime OS calls)
-// ---------------------------------------------------------------------------
 
 /// `plugin:os|*` — compile-time target facts.
 pub const OsCommands = struct {
@@ -397,21 +397,20 @@ pub const OsCommands = struct {
         return if (builtin.os.tag == .windows) "exe" else "";
     }
 
-    /// ziggurats does not read the host kernel version: doing so would break bit-for-bit parity
-    /// across OSes and CI runners. Upstream callers get a stable string instead.
-    pub fn version(_: *rpc.Ctx, _: *PluginState) []const u8 {
+    /// Returns the host kernel version only when live OS information was enabled.
+    pub fn version(ctx: *rpc.Ctx, state: *PluginState) []const u8 {
+        if (state.live_os_info) return (os_info.versionAlloc(ctx.scratch, state.io) catch null) orelse "ziggurats";
         return "ziggurats";
     }
 
-    /// `locale` is intentionally `null`: reading it needs an OS locale API.
-    pub fn locale(_: *rpc.Ctx, _: *PluginState) ?[]const u8 {
-        return null;
+    /// Returns a normalized live locale when enabled; otherwise remains deterministic null.
+    pub fn locale(ctx: *rpc.Ctx, state: *PluginState) ?[]const u8 {
+        if (!state.live_os_info) return null;
+        return os_info.localeAlloc(ctx.scratch, state.io) catch null;
     }
 };
 
-// ---------------------------------------------------------------------------
 // plugin:process|* — exit is recorded and delegated to Host.requestQuit
-// ---------------------------------------------------------------------------
 
 /// `plugin:process|*` — exit request and deterministic pid.
 pub const ProcessCommands = struct {
@@ -427,15 +426,13 @@ pub const ProcessCommands = struct {
         if (ctx.getEnv(core.CallContext)) |call| call.host.requestQuit();
     }
 
-    /// Deterministic placeholder. A real PID would differ on every run and break reproducibility.
-    pub fn pid(_: *rpc.Ctx, _: *PluginState) u32 {
-        return 0;
+    /// Returns a live PID only when requested; otherwise stays zero for deterministic parity.
+    pub fn pid(_: *rpc.Ctx, state: *PluginState) u32 {
+        return if (state.live_os_info) os_info.pid() else 0;
     }
 };
 
-// ---------------------------------------------------------------------------
 // plugin:cli|* — argv snapshot and simple flag matching
-// ---------------------------------------------------------------------------
 
 /// `plugin:cli|*` — argv snapshot and flag matching.
 pub const CliCommands = struct {
@@ -459,9 +456,7 @@ pub const CliCommands = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
 // plugin:window-state|* — geometry persisted in the store under a reserved key
-// ---------------------------------------------------------------------------
 
 /// `plugin:window-state|*` — persisted window geometry.
 pub const WindowStateCommands = struct {
@@ -510,9 +505,7 @@ pub const WindowStateCommands = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
 // plugin:opener|* — capability-gated external open, behind a provider
-// ---------------------------------------------------------------------------
 
 /// `plugin:opener|*` — capability-gated external open.
 pub const OpenerCommands = struct {
@@ -540,9 +533,7 @@ pub const OpenerCommands = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
 // plugin:single-instance|* — advisory lock file, identical on all 3 OSes
-// ---------------------------------------------------------------------------
 
 /// `plugin:single-instance|*` — advisory lock file.
 pub const SingleInstanceCommands = struct {
@@ -567,9 +558,7 @@ pub const SingleInstanceCommands = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
 // plugin:notification|* — in-app event + ring buffer (not the OS notification center)
-// ---------------------------------------------------------------------------
 
 /// `plugin:notification|*` — in-app event and ring buffer.
 pub const NotificationCommands = struct {
@@ -620,9 +609,7 @@ pub const NotificationCommands = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
 // plugin:positioner|* — pure geometry, no OS call
-// ---------------------------------------------------------------------------
 
 /// Where `plugin:positioner` places a window relative to its monitor.
 pub const Position = enum {
@@ -685,9 +672,7 @@ pub const PositionerCommands = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
 // Tests
-// ---------------------------------------------------------------------------
 
 const P2Schema = rpc.Schema(.{
     .store = StoreCommands,
@@ -805,6 +790,14 @@ test "P2: store, log, os, cli, process, window-state, opener, single-instance, n
         defer r.deinit();
         try testing.expectEqualStrings("0", r.body.slice());
     }
+    try testing.expectEqualStrings("ziggurats", OsCommands.version(&ctx, &state));
+    try testing.expect(OsCommands.locale(&ctx, &state) == null);
+    state.live_os_info = true;
+    if (builtin.os.tag == .linux) {
+        try testing.expect(ProcessCommands.pid(&ctx, &state) != 0);
+        try testing.expect(!std.mem.eql(u8, OsCommands.version(&ctx, &state), "ziggurats"));
+    }
+    state.live_os_info = false;
 
     // window-state round-trip through the store
     {
