@@ -67,7 +67,6 @@
   "page-allocator|src/tauri/tray/native_macos.zig": 1,
   "page-allocator|src/tauri/tray/native_windows.zig": 1,
   "page-allocator|src/wasm/runtime.zig": 1,
-  "recording-host-prod|src/bridge_host.zig": 2,
   "recording-host-prod|src/wasm/host.zig": 2,
   "rodata-html-gz-source|src/build_tools/assets.zig": 1,
   "wasm-dep-optimize|build.zig": 1,

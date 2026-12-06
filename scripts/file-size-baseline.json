@@ -1,7 +1,6 @@
 {
   "build.zig": 888,
   "scripts/check-docs.py": 1292,
-  "src/bridge/server.zig": 877,
   "src/cli/main.zig": 1202,
   "src/rpc/tsgen.zig": 976,
   "src/tauri/config_import.zig": 1176,

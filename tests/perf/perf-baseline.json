@@ -4,8 +4,6 @@
   "boundary-incremental-string-import": "complete=0 limit=1 detail=ImportScanner must ignore @import in string literals (Issue #98)",
   "idle-wakeup-macos-cocoa": "wakeups=2 limit=1 detail=Cocoa zts_macos_step polls via dateWithTimeIntervalSinceNow (Issue #93)",
   "idle-wakeup-windows-win32": "wakeups=2 limit=1 detail=Win32 MsgWaitForMultipleObjectsEx uses finite 1000ms timeout (Issue #93)",
-  "steady-bridge-keepalive": "retained_bytes=1339396 limit=65536 detail=256 KiB burst + 500 small Keep-Alive requests on open conn (Issue #91)",
-  "steady-eval-js-bridge-host": "live_delta_bytes=43384 limit=4096 detail=1000 BridgeHost.evalJs calls (Issue #91)",
   "steady-file-sql-conn-reuse": "live_delta_bytes=4296 limit=1024 detail=500 FileSqlDriver open/close cycles (Issue #94)",
   "steady-tray-set-tooltip": "live_delta_bytes=52384 limit=1024 detail=1000 plugin:tray|set_tooltip calls (Issue #95)",
   "steady-wasm-host-eval-js": "live_delta_bytes=39384 limit=1024 detail=1000 WasmHost.evalJs calls (Issue #97)"
