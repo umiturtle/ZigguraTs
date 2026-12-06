@@ -4,10 +4,10 @@
 - **Issue**: #104
 - **Branch**: `feature/m6-44-memory-safety-uaf-oom`
 - **Author**: Antigravity (Event/Notify Worker + HTTP/PE Worker)
-- **Reviewer**: Antigravity Independent Reviewer Subagent (`zts-reviewer`)
+- **Reviewer**: Antigravity Independent Reviewer Subagent (`zts-reviewer`, `e6786cd1`)
 - **Scope**: `src/tauri/event.zig`, `src/tauri/plugins.zig`, `src/tauri/http/mod.zig`, `src/tauri/http/tests.zig`, `src/bundler/pe.zig`, `internal/tasks/M6-44-memory-safety-uaf-oom.md`
 - **Upstream Reference**: `vendor/tauri/crates/tauri/src/event/`, `vendor/tauri-plugins-workspace/plugins/http/`
-- **Next Step**: Complete independent `zts-reviewer` cross-review (`VERDICT: PASS`), record sign-off, push branch, open PR `--base develop` (`Closes #104`), and verify 3-OS GitHub Actions CI green.
+- **Next Step**: Push `feature/m6-44-memory-safety-uaf-oom`, open PR `--base develop` (`Closes #104`), and verify 3-OS GitHub Actions CI green.
 
 ---
 
@@ -18,7 +18,8 @@
 - [x] **`pe.injectAlloc` OOM パニック (`src/bundler/pe.zig`)**: `allocator.dupe(u8, bytes) catch unreachable` を `try` に変更し、空リソース・フルリソース双方の OOM テストを追加。
 - [x] **`notification|notify` / `appendLog` OOM リーク (`src/tauri/plugins.zig`)**: スコープ分割・`errdefer`・`ensureUnusedCapacity`/`appendAssumeCapacity` により OOM リークと早期 eviction 破壊を防ぎ、ベースライン行数（`<= 906`）を維持して `checkAllAllocationFailures` テストを追加。
 - [x] `AGORA_ROOT=/home/antigravity/umiturtle/Agora bash scripts/gate.sh`, `python3 scripts/check-os-boundary.py --strict`, および Windows/macOS cross-target `--test-no-exec` がすべて通過（0 leaks）。
-- [ ] 独立クロスレビュー (`zts-reviewer`, `Author != Reviewer`) で `VERDICT: PASS` を取得し、3-OS GitHub Actions CI が通過すること。
+- [x] 独立クロスレビュー (`zts-reviewer`, `Author != Reviewer`) で `VERDICT: PASS` を取得。
+- [ ] 3-OS GitHub Actions CI green.
 
 ---
 
@@ -30,5 +31,6 @@
   - `src/tauri/http/mod.zig` (508行) & `src/tauri/http/tests.zig` (506行): `BodyEntry` に `in_flight` / `closing`、`HttpState` に `Io.Condition` を導入し、`readBody` の直列化および進行中 `closeBody` 時の遅延 `release` + `body.close()` 化、飽和加算 `read_total` を実装。決定的バリアテスト・3スレッド50ボディ競合テストを追加（188/188 `zts_tauri` pass）。
   - `src/bundler/pe.zig` (537行): 空リソース時の `allocator.dupe(u8, bytes) catch unreachable` を `try allocator.dupe(u8, bytes)` に変更し、`testing.failing_allocator` および `checkAllAllocationFailures` テストを追加（38/38 `bundler` pass）。
   - `AGORA_ROOT=/home/antigravity/umiturtle/Agora bash scripts/gate.sh` (`ALL GATES PASSED`)、`python3 scripts/check-os-boundary.py --strict` (`OK os-boundary findings=0 known=0`)、`x86_64-windows-gnu` / `aarch64-macos` cross-target `--test-no-exec` 通過確認済み。
+  - 独立クロスレビュー (`zts-reviewer`, `e6786cd1`) がコミット `82f319d` の全差分・行数上限・ゲート・クロスコンパイルを再検証し `VERDICT: PASS`。
 - **作業中・直前の状態**:
-  - 6 ファイルをコミットし、独立クロスレビュー (`zts-reviewer`) へ提出する直前。
+  - Push して PR (`--base develop`, `Closes #104`) を作成し、3 OS CI 完了を確認する。
