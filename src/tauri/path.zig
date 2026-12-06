@@ -120,35 +120,50 @@ pub const PathState = struct {
     pub fn resolveBaseAlloc(self: *const PathState, scratch: Allocator, raw_dir: u8) PathError![]const u8 {
         const dir = std.enums.fromInt(BaseDirectory, raw_dir) orelse return error.UnknownBaseDirectory;
         const home = self.home_dir;
-        const cfg_base = self.config_dir orelse try joinWithStyle(scratch, self.style, &.{ home, ".config" });
-        const data_base = self.data_dir orelse try joinWithStyle(scratch, self.style, &.{ home, ".local", "share" });
-        const local_base = self.local_data_dir orelse data_base;
-        const cache_base = self.cache_dir orelse try joinWithStyle(scratch, self.style, &.{ home, ".cache" });
-
+        const style = self.style;
         return switch (dir) {
             .home => home,
-            .cache => cache_base,
-            .config => cfg_base,
-            .data => data_base,
-            .local_data => local_base,
-            .audio => try joinWithStyle(scratch, self.style, &.{ home, "Music" }),
-            .document => try joinWithStyle(scratch, self.style, &.{ home, "Documents" }),
-            .download => try joinWithStyle(scratch, self.style, &.{ home, "Downloads" }),
-            .picture => try joinWithStyle(scratch, self.style, &.{ home, "Pictures" }),
-            .public => try joinWithStyle(scratch, self.style, &.{ home, "Public" }),
-            .video => try joinWithStyle(scratch, self.style, &.{ home, "Videos" }),
-            .desktop => try joinWithStyle(scratch, self.style, &.{ home, "Desktop" }),
-            .template => try joinWithStyle(scratch, self.style, &.{ home, "Templates" }),
-            .font => try joinWithStyle(scratch, self.style, &.{ data_base, "fonts" }),
             .resource => self.resource_dir,
             .executable => self.executable_dir,
             .runtime => self.runtime_dir,
             .temp => self.temp_dir,
-            .app_config => try joinWithStyle(scratch, self.style, &.{ cfg_base, self.app_identifier }),
-            .app_data => try joinWithStyle(scratch, self.style, &.{ data_base, self.app_identifier }),
-            .app_local_data => try joinWithStyle(scratch, self.style, &.{ local_base, self.app_identifier }),
-            .app_cache => try joinWithStyle(scratch, self.style, &.{ cache_base, self.app_identifier }),
-            .app_log => try joinWithStyle(scratch, self.style, &.{ local_base, self.app_identifier, "logs" }),
+            .cache => self.cache_dir orelse try joinWithStyle(scratch, style, &.{ home, ".cache" }),
+            .config => self.config_dir orelse try joinWithStyle(scratch, style, &.{ home, ".config" }),
+            .data => self.data_dir orelse try joinWithStyle(scratch, style, &.{ home, ".local", "share" }),
+            .local_data => self.local_data_dir orelse self.data_dir orelse
+                try joinWithStyle(scratch, style, &.{ home, ".local", "share" }),
+            .audio => try joinWithStyle(scratch, style, &.{ home, "Music" }),
+            .document => try joinWithStyle(scratch, style, &.{ home, "Documents" }),
+            .download => try joinWithStyle(scratch, style, &.{ home, "Downloads" }),
+            .picture => try joinWithStyle(scratch, style, &.{ home, "Pictures" }),
+            .public => try joinWithStyle(scratch, style, &.{ home, "Public" }),
+            .video => try joinWithStyle(scratch, style, &.{ home, "Videos" }),
+            .desktop => try joinWithStyle(scratch, style, &.{ home, "Desktop" }),
+            .template => try joinWithStyle(scratch, style, &.{ home, "Templates" }),
+            .font => if (self.data_dir) |d|
+                try joinWithStyle(scratch, style, &.{ d, "fonts" })
+            else
+                try joinWithStyle(scratch, style, &.{ home, ".local", "share", "fonts" }),
+            .app_config => if (self.config_dir) |c|
+                try joinWithStyle(scratch, style, &.{ c, self.app_identifier })
+            else
+                try joinWithStyle(scratch, style, &.{ home, ".config", self.app_identifier }),
+            .app_data => if (self.data_dir) |d|
+                try joinWithStyle(scratch, style, &.{ d, self.app_identifier })
+            else
+                try joinWithStyle(scratch, style, &.{ home, ".local", "share", self.app_identifier }),
+            .app_local_data => if (self.local_data_dir orelse self.data_dir) |ld|
+                try joinWithStyle(scratch, style, &.{ ld, self.app_identifier })
+            else
+                try joinWithStyle(scratch, style, &.{ home, ".local", "share", self.app_identifier }),
+            .app_cache => if (self.cache_dir) |c|
+                try joinWithStyle(scratch, style, &.{ c, self.app_identifier })
+            else
+                try joinWithStyle(scratch, style, &.{ home, ".cache", self.app_identifier }),
+            .app_log => if (self.local_data_dir orelse self.data_dir) |ld|
+                try joinWithStyle(scratch, style, &.{ ld, self.app_identifier, "logs" })
+            else
+                try joinWithStyle(scratch, style, &.{ home, ".local", "share", self.app_identifier, "logs" }),
         };
     }
 };
@@ -298,19 +313,30 @@ pub fn resolveWithStyle(
     cwd: []const u8,
     parts: []const []const u8,
 ) Allocator.Error![]u8 {
-    var acc = try allocator.dupe(u8, cwd);
-    defer allocator.free(acc);
-
-    for (parts) |p| {
-        if (p.len == 0) continue;
-        const next = if (isAbsoluteWithStyle(style, p))
-            try normalizeWithStyle(allocator, style, p)
-        else
-            try joinWithStyle(allocator, style, &.{ acc, p });
-        allocator.free(acc);
-        acc = next;
+    var i = parts.len;
+    while (i > 0) {
+        i -= 1;
+        const p = parts[i];
+        if (p.len > 0 and isAbsoluteWithStyle(style, p)) {
+            return joinWithStyle(allocator, style, parts[i..]);
+        }
     }
-    return normalizeWithStyle(allocator, style, acc);
+
+    const sep_char = style.sep();
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+
+    if (cwd.len > 0) {
+        aw.writer.writeAll(cwd) catch return error.OutOfMemory;
+    }
+    for (parts) |part| {
+        if (part.len == 0) continue;
+        if (aw.written().len > 0) {
+            aw.writer.writeByte(sep_char) catch return error.OutOfMemory;
+        }
+        aw.writer.writeAll(part) catch return error.OutOfMemory;
+    }
+    return normalizeWithStyle(allocator, style, aw.written());
 }
 
 /// Directory part of `p`, without allocating. Trailing separators are ignored and a bare file name
@@ -497,4 +523,147 @@ test "P0/P2 regression: Windows UNC paths preserve \\\\server\\share root and re
         defer testing.allocator.free(p);
         try testing.expectEqualStrings("\\\\server\\share\\b\\file.txt", p);
     }
+}
+
+test "M6-35: resolveBaseAlloc is lazy and zero-alloc for borrowed bases and overrides" {
+    const default_state: PathState = .{
+        .style = .posix,
+        .app_identifier = "io.zts.app",
+        .home_dir = "/home/bob",
+        .resource_dir = "/res",
+        .executable_dir = "/bin",
+        .runtime_dir = "/run/1000",
+        .temp_dir = "/tmp",
+    };
+
+    for ([_]BaseDirectory{ .home, .resource, .executable, .runtime, .temp }) |dir| {
+        const res = try default_state.resolveBaseAlloc(testing.failing_allocator, @backingInt(dir));
+        try testing.expect(res.len > 0);
+    }
+
+    var overridden = default_state;
+    overridden.config_dir = "/etc/xdg";
+    overridden.data_dir = "/srv/data";
+    overridden.cache_dir = "/var/cache";
+    overridden.local_data_dir = "/var/local";
+    for ([_]BaseDirectory{ .config, .data, .cache, .local_data }) |dir| {
+        const res = try overridden.resolveBaseAlloc(testing.failing_allocator, @backingInt(dir));
+        try testing.expect(res.len > 0);
+    }
+
+    overridden.local_data_dir = null;
+    try testing.expectEqualStrings(
+        "/srv/data",
+        try overridden.resolveBaseAlloc(testing.failing_allocator, @backingInt(BaseDirectory.local_data)),
+    );
+}
+
+test "M6-35: resolveBaseAlloc leaks zero bytes across all 23 discriminants with testing.allocator" {
+    const state: PathState = .{
+        .style = .posix,
+        .app_identifier = "io.zts.novel",
+        .home_dir = "/home/alice",
+    };
+
+    var code: u8 = 1;
+    while (code <= 23) : (code += 1) {
+        const dir: BaseDirectory = @fromBackingInt(@intCast(code));
+        const resolved = try state.resolveBaseAlloc(testing.allocator, code);
+        switch (dir) {
+            .home, .resource, .executable, .runtime, .temp => {},
+            else => testing.allocator.free(resolved),
+        }
+    }
+
+    const overridden: PathState = .{
+        .style = .posix,
+        .app_identifier = "io.zts.novel",
+        .home_dir = "/home/alice",
+        .config_dir = "/opt/cfg",
+        .data_dir = "/opt/data",
+        .local_data_dir = "/opt/local",
+        .cache_dir = "/opt/cache",
+    };
+    code = 1;
+    while (code <= 23) : (code += 1) {
+        const dir: BaseDirectory = @fromBackingInt(@intCast(code));
+        const resolved = try overridden.resolveBaseAlloc(testing.allocator, code);
+        switch (dir) {
+            .home, .resource, .executable, .runtime, .temp, .config, .data, .local_data, .cache => {},
+            else => testing.allocator.free(resolved),
+        }
+    }
+}
+
+test "M6-35: resolveWithStyle edge cases and O(K) relative chains leak zero bytes" {
+    // Empty and all-empty parts.
+    {
+        const p = try resolveWithStyle(testing.allocator, .posix, "/workspace/a/../b", &.{});
+        defer testing.allocator.free(p);
+        try testing.expectEqualStrings("/workspace/b", p);
+    }
+    {
+        const p = try resolveWithStyle(testing.allocator, .posix, "", &.{});
+        defer testing.allocator.free(p);
+        try testing.expectEqualStrings(".", p);
+    }
+    {
+        const p = try resolveWithStyle(testing.allocator, .posix, "/workspace", &.{ "", "", "" });
+        defer testing.allocator.free(p);
+        try testing.expectEqualStrings("/workspace", p);
+    }
+
+    // Multiple absolute parts: last non-empty absolute part wins.
+    {
+        const p = try resolveWithStyle(
+            testing.allocator,
+            .posix,
+            "/cwd",
+            &.{ "rel", "/first/a", "mid", "/second/sub", "..", "leaf" },
+        );
+        defer testing.allocator.free(p);
+        try testing.expectEqualStrings("/second/leaf", p);
+    }
+    {
+        const p = try resolveWithStyle(testing.allocator, .posix, "/cwd", &.{ "/a/b", "/", "c" });
+        defer testing.allocator.free(p);
+        try testing.expectEqualStrings("/c", p);
+    }
+
+    // Windows UNC and drive restarts; drive-relative does not restart.
+    {
+        const p = try resolveWithStyle(
+            testing.allocator,
+            .windows,
+            "C:\\Work",
+            &.{ "D:\\Alpha", "\\\\srv\\shr\\one", "..", "two" },
+        );
+        defer testing.allocator.free(p);
+        try testing.expectEqualStrings("\\\\srv\\shr\\two", p);
+    }
+    {
+        const p = try resolveWithStyle(
+            testing.allocator,
+            .windows,
+            "\\\\srv\\shr\\old",
+            &.{ "E:\\Root\\sub", "..", "end" },
+        );
+        defer testing.allocator.free(p);
+        try testing.expectEqualStrings("E:\\Root\\end", p);
+    }
+    {
+        const p = try resolveWithStyle(testing.allocator, .windows, "C:\\Work", &.{ "rel", "D:sub" });
+        defer testing.allocator.free(p);
+        try testing.expectEqualStrings("C:\\Work\\rel\\D:sub", p);
+    }
+
+    // Long chain of relative segments with `..` collapses cleanly in a single pass.
+    var chain: [96][]const u8 = undefined;
+    for (chain[0..40]) |*slot| slot.* = "seg";
+    for (chain[40..78]) |*slot| slot.* = "..";
+    for (chain[78..96]) |*slot| slot.* = "tail";
+    const p = try resolveWithStyle(testing.allocator, .posix, "/root", &chain);
+    defer testing.allocator.free(p);
+    try testing.expect(std.mem.startsWith(u8, p, "/root/seg/seg/tail/"));
+    try testing.expect(std.mem.endsWith(u8, p, "/tail"));
 }
