@@ -18,8 +18,8 @@ version was verified consistent with the implementation. The source of truth is
 ## Verified against
 
 - **Verified version**: `ziggurats 0.2.0` / Zig `0.17.1`
-- **Verified on**: `2026-12-04`
-- **Base commit**: `4062804` (HEAD when verification began; the sha256 below identifies the implementation)
+- **Verified on**: `2026-12-06`
+- **Base commit**: `d31b6ee` (HEAD when verification began; the sha256 below identifies the implementation)
 - **Verified with**: `python3 scripts/check-docs.py` · `python3 scripts/gen-framework-tutorials.py --check` · `./zigw docs-check` · `./zigw quick-test` · `./zigw test -Mroot=src/cli/mod.zig` · `./zigw fmt --check src/ build.zig build.zig.zon`
 - **Implementation hash**: `a19590b08d89c8bda590c400ab590cc90e24c753cbf182cca0532b33a3893508`
 
@@ -29,7 +29,7 @@ Implementation files compared: `build.zig`, `build.zig.zon`, `src/cli/args.zig`,
 
 | Japanese | English | Last rewritten | Verified version |
 |---|---|---|---|
-| `README.md` | `README.en.md` | 2026-12-04 | 0.2.0 |
+| `README.md` | `README.en.md` | 2026-12-06 | 0.2.0 |
 | `docs/INDEX.md` | `docs/INDEX.en.md` | 2026-12-04 | 0.2.0 |
 | `docs/contributing/README.md` | `docs/contributing/README.en.md` | 2026-12-04 | 0.2.0 |
 | `docs/contributing/doc-sync.md` | `docs/contributing/doc-sync.en.md` | 2026-10-21 | 0.2.0 |

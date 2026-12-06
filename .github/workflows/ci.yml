@@ -56,10 +56,14 @@ jobs:
             python3 scripts/check-file-sizes.py
             python3 scripts/check-os-boundary.py --self-test
             python3 scripts/check-os-boundary.py
+            python3 scripts/check-static-hygiene.py --self-test
+            python3 scripts/check-static-hygiene.py
             bash scripts/gitflow.sh --self-test
             bash scripts/release.sh --self-test
             node --test tests/ci/publish-check-run-summary.test.cjs
             ./zigw doctest
+            python3 tests/perf/run.py --self-test
+            python3 tests/perf/run.py
             node scripts/check-font-coverage.mjs
             npx -y -p typescript tsc --noEmit --strict --target esnext --module esnext --moduleResolution bundler tests/bridge/verify_bridge_e2e.ts
             ./zigw fmt --check src/ tests/ examples/ build.zig build.zig.zon examples/counter/build.zig.zon

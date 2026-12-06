@@ -171,6 +171,8 @@ step 1.
 
 ## Licence
 
+ziggurats itself is licensed under the **MIT License** (see [`LICENSE`](LICENSE)).
+
 The upstream [`tauri`](https://github.com/tauri-apps/tauri) / [`wry`](https://github.com/tauri-apps/wry) /
 [`tao`](https://github.com/tauri-apps/tao) / [`muda`](https://github.com/tauri-apps/muda) projects
 keep their respective licences (MIT / Apache-2.0). Code under `vendor/` is **for reference only**

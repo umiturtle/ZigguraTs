@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "verified": {
-    "date": "2026-12-04",
-    "commit": "4062804",
+    "date": "2026-12-06",
+    "commit": "d31b6ee",
     "zts_version": "0.2.0",
     "zig_version": "0.17.1",
     "checks": [
@@ -36,9 +36,9 @@
     {
       "ja": "README.md",
       "en": "README.en.md",
-      "last_rewritten": "2026-12-04",
-      "ja_sha256": "5bf2eae5b1ef5853041ed7cd3250a11a77fa5c9a8d9a10a6d50fcc5a5b5e0249",
-      "en_sha256": "12471362dfd28bca60f4209043f2398a847d64deb5d4d08e43fb833dc7578b03"
+      "last_rewritten": "2026-12-06",
+      "ja_sha256": "191f995463770de5e8808b62de640fff73e81fd28309fcb65e0ef2efdf3558a2",
+      "en_sha256": "c3cbe4ac227b95203023419beb04625d793c911504a7d07d6e7fae382837ba52"
     },
     {
       "ja": "docs/INDEX.md",
@@ -58,8 +58,8 @@
       "ja": "docs/contributing/doc-sync.md",
       "en": "docs/contributing/doc-sync.en.md",
       "last_rewritten": "2026-10-21",
-      "ja_sha256": "2afd99718d78667875db4d307f97343e50ced67c8b8fd52e332ea99b677b4b53",
-      "en_sha256": "e013e695b494c160b52c599dbc0964a726fb99e921af88c02d44f608aeb9e012"
+      "ja_sha256": "1e8039f7ba40127e1a0cd411885107da6dc4399865b2bb558763d48bee81bdae",
+      "en_sha256": "08357950c82ad82ecc345d95f8d6b76ae2cfea75702cf1772f6a764eb8450e4b"
     },
     {
       "ja": "docs/contributing/gitflow.md",
