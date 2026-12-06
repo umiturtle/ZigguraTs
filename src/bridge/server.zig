@@ -384,7 +384,20 @@ pub const BridgeServer = struct {
                 if (d == 0) continue;
                 if (d <= now_ns) {
                     slot.value_ptr.deadline_ns = 0;
-                    slot.value_ptr.stream.shutdown(io, .both) catch {};
+                    // Graceful shutdown (SEND|RECEIVE) sends FIN to the peer without aborting an
+                    // already-pending Windows AFD RECEIVE IRP when the peer stays silent; use an
+                    // abortive disconnect so netReadWindows wakes immediately with ConnectionResetByPeer.
+                    const info: std.os.windows.AFD.PARTIAL_DISCONNECT_INFO = .{
+                        .DisconnectMode = .{ .SEND = true, .RECEIVE = true, .ABORTIVE = true },
+                        .Timeout = -1,
+                    };
+                    _ = io.operate(.{ .device_io_control = .{
+                        .file = .{ .handle = slot.value_ptr.stream.socket.handle, .flags = .{ .nonblocking = false } },
+                        .code = std.os.windows.IOCTL.AFD.PARTIAL_DISCONNECT,
+                        .in = std.mem.asBytes(&info),
+                    } }) catch {
+                        slot.value_ptr.stream.shutdown(io, .both) catch {};
+                    };
                 } else if (earliest_ns == null or d < earliest_ns.?) {
                     earliest_ns = d;
                 }
