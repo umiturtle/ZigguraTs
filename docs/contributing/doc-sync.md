@@ -16,8 +16,8 @@
 ## 確認したバージョン
 
 - **確認バージョン**: `ziggurats 0.2.0` / Zig `0.17.1`
-- **確認日**: `2026-12-04`
-- **基準コミット**: `4062804`（確認開始時点の HEAD。実装の同一性は下のハッシュで判定）
+- **確認日**: `2026-12-06`
+- **基準コミット**: `d31b6ee`（確認開始時点の HEAD。実装の同一性は下のハッシュで判定）
 - **確認コマンド**: `python3 scripts/check-docs.py` · `python3 scripts/gen-framework-tutorials.py --check` · `./zigw docs-check` · `./zigw quick-test` · `./zigw test -Mroot=src/cli/mod.zig` · `./zigw fmt --check src/ build.zig build.zig.zon`
 - **実装ハッシュ**: `a19590b08d89c8bda590c400ab590cc90e24c753cbf182cca0532b33a3893508`
 
@@ -27,7 +27,7 @@
 
 | 日本語 | English | 最終書き換え | 確認バージョン |
 |---|---|---|---|
-| `README.md` | `README.en.md` | 2026-12-04 | 0.2.0 |
+| `README.md` | `README.en.md` | 2026-12-06 | 0.2.0 |
 | `docs/INDEX.md` | `docs/INDEX.en.md` | 2026-12-04 | 0.2.0 |
 | `docs/contributing/README.md` | `docs/contributing/README.en.md` | 2026-12-04 | 0.2.0 |
 | `docs/contributing/doc-sync.md` | `docs/contributing/doc-sync.en.md` | 2026-10-21 | 0.2.0 |

@@ -164,6 +164,8 @@ zts_ssg         ← 外向き SSG（dist/ 書き出し）と埋め込み（dist/
 
 ## ライセンス
 
+ziggurats 本体は **MIT License** のもとで公開されています（詳細は [`LICENSE`](LICENSE) を参照）。
+
 上流の [`tauri`](https://github.com/tauri-apps/tauri) / [`wry`](https://github.com/tauri-apps/wry) /
 [`tao`](https://github.com/tauri-apps/tao) / [`muda`](https://github.com/tauri-apps/muda) は
 それぞれのライセンス（MIT / Apache-2.0）に従います。`vendor/` 以下のコードは**参照用**であり、
