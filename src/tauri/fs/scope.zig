@@ -41,18 +41,10 @@ pub const ResolveError = Allocator.Error || error{
 };
 
 /// Errors returned when walking or opening an FD-pinned directory handle.
-pub const PinnedOpenError = Io.Dir.OpenError || Io.Dir.StatError || Io.Dir.RealPathError || error{
-    OutOfScope,
-    InvalidPath,
-    SymLinkLoop,
-    CannotVerify,
-};
+pub const PinnedOpenError = Io.Dir.OpenError || Io.Dir.StatError || Io.Dir.RealPathError || error{ OutOfScope, InvalidPath, SymLinkLoop, CannotVerify };
 
 /// Errors returned by [`PinnedParent.createFileNoFollow`].
-pub const PinnedCreateFileError = Io.File.OpenError || Io.File.StatError || Io.File.RealPathError || Io.File.SetLengthError || error{
-    OutOfScope,
-    WouldBlock,
-};
+pub const PinnedCreateFileError = Io.File.OpenError || Io.File.StatError || Io.File.RealPathError || Io.File.SetLengthError || error{ OutOfScope, WouldBlock };
 
 /// Errors returned by [`Scope.createDirPathPinned`].
 pub const PinnedCreateDirError = PinnedOpenError || Io.Dir.CreateDirError;
@@ -178,12 +170,7 @@ fn pushComponentsReverse(pending: *std.ArrayList([]const u8), allocator: Allocat
 
 /// Resolves every symlink component of an already-normalized absolute path in O(K+D) without
 /// restarting from the filesystem root on relative links.
-pub fn canonicalizeNormalizedAlloc(
-    io: Io,
-    allocator: Allocator,
-    style: path.PathStyle,
-    normalized_abs: []const u8,
-) ResolveError![]u8 {
+pub fn canonicalizeNormalizedAlloc(io: Io, allocator: Allocator, style: path.PathStyle, normalized_abs: []const u8) ResolveError![]u8 {
     if (normalized_abs.len == 0) return error.InvalidPath;
     const init_parts = splitRoot(style, normalized_abs);
     if (init_parts.root.len == 0) return error.InvalidPath;
@@ -298,6 +285,8 @@ pub const PinnedParent = struct {
     dir: Io.Dir,
     /// Leaf component relative to `dir` (or `"."` when targeting a root directory itself).
     leaf: []const u8,
+    /// Resolved canonical target path expected after opening `leaf` (guards Windows capability ACLs).
+    canonical: []const u8,
     /// Borrowed capability scope for post-open validation on Windows.
     scope: *const Scope,
     /// True when the resolved canonical target is a root prefix (`/`, `C:\`, `\\server\share`).
@@ -318,7 +307,7 @@ pub const PinnedParent = struct {
             errdefer file.close(io);
             const st = file.stat(io) catch return error.AccessDenied;
             if (st.kind == .sym_link) return error.SymLinkLoop;
-            try verifyWinFileFinalPath(self.scope, io, file);
+            try verifyWinFileFinalPath(self.scope, io, file, self.canonical);
         }
         return file;
     }
@@ -333,15 +322,19 @@ pub const PinnedParent = struct {
                 error.FileNotFound => {},
                 else => return err,
             }
+            // Zig 0.17.1 `Io.Dir.createFile` lacks `FILE_FLAG_OPEN_REPARSE_POINT`; a TOCTOU swap to
+            // a dangling symlink can leave a 0-byte out-of-scope file before `verifyWinFileFinalPath`
+            // rejects it with `OutOfScope`. TODO: switch to a direct `NtCreateFile` wrapper.
             var create_opts = opts;
             create_opts.truncate = false;
             const file = try self.dir.createFile(io, self.leaf, create_opts);
             errdefer file.close(io);
-            try verifyWinFileFinalPath(self.scope, io, file);
+            try verifyWinFileFinalPath(self.scope, io, file, self.canonical);
             if (opts.truncate) try file.setLength(io, 0);
             return file;
         } else {
             if (opts.exclusive) return self.dir.createFile(io, self.leaf, opts);
+            // Zig 0.17.1 `Io.Dir.createFile` lacks `.follow_symlinks`, so call `openat` with `.NOFOLLOW`.
             var flags: std.posix.O = .{
                 .ACCMODE = if (opts.read) .RDWR else .WRONLY,
                 .CREAT = true,
@@ -350,7 +343,8 @@ pub const PinnedParent = struct {
             };
             if (@hasField(std.posix.O, "LARGEFILE")) flags.LARGEFILE = true;
             if (@hasField(std.posix.O, "CLOEXEC")) flags.CLOEXEC = true;
-            const fd = try std.posix.openat(self.dir.handle, self.leaf, flags, 0o666);
+            const mode: std.posix.mode_t = if (@hasDecl(Io.File.Permissions, "toMode")) opts.permissions.toMode() else 0o666;
+            const fd = try std.posix.openat(self.dir.handle, self.leaf, flags, mode);
             return .{ .handle = fd, .flags = .{ .nonblocking = false } };
         }
     }
@@ -366,10 +360,28 @@ pub const PinnedParent = struct {
     }
 };
 
-fn verifyWinFileFinalPath(scope: *const Scope, io: Io, file: Io.File) (Io.File.OpenError || error{OutOfScope})!void {
+fn trimWinSep(p: []const u8) []const u8 {
+    var end = p.len;
+    while (end > 1 and isSep(.windows, p[end - 1]) and !(end == 3 and std.ascii.isAlphabetic(p[0]) and p[1] == ':')) : (end -= 1) {}
+    return p[0..end];
+}
+
+fn winPathMatches(ci: bool, actual: []const u8, expected: []const u8) bool {
+    const a = trimWinSep(actual);
+    const e = trimWinSep(expected);
+    if (a.len != e.len) return false;
+    for (a, e) |ca, ce| {
+        if (isSep(.windows, ca) and isSep(.windows, ce)) continue;
+        if ((if (ci) std.ascii.toLower(ca) else ca) != (if (ci) std.ascii.toLower(ce) else ce)) return false;
+    }
+    return true;
+}
+
+fn verifyWinFileFinalPath(scope: *const Scope, io: Io, file: Io.File, expected: []const u8) (Io.File.OpenError || error{OutOfScope})!void {
     var rp_buf: [std.fs.max_path_bytes]u8 = undefined;
     const len = file.realPath(io, &rp_buf) catch return error.AccessDenied;
-    if (!scope.allowsCanonical(normalizeWinExtendedPath(&rp_buf, len))) return error.OutOfScope;
+    const actual = normalizeWinExtendedPath(&rp_buf, len);
+    if (!scope.allowsCanonical(actual) or !winPathMatches(scope.case_insensitive, actual, expected)) return error.OutOfScope;
 }
 
 /// Opens a direct child directory `comp` without dereferencing symlinks or reparse points.
@@ -399,21 +411,15 @@ fn verifyWinDirHandle(scope: *const Scope, io: Io, dir: Io.Dir, expected_prefix:
 
     var rp_buf: [std.fs.max_path_bytes]u8 = undefined;
     const actual = normalizeWinExtendedPath(&rp_buf, try dir.realPath(io, &rp_buf));
+    if (!winPathMatches(scope.case_insensitive, actual, expected_prefix)) return error.OutOfScope;
     if (scope.allowsCanonical(expected_prefix) and !scope.allowsCanonical(actual)) return error.OutOfScope;
 
     const l = leaf orelse return;
-    if (std.mem.eql(u8, l, ".")) {
-        if (!scope.allowsCanonical(actual)) return error.OutOfScope;
-        return;
-    }
-    var joined_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const need_sep = actual.len == 0 or !isSep(.windows, actual[actual.len - 1]);
-    const extra: usize = if (need_sep) 1 else 0;
-    if (actual.len + extra + l.len > joined_buf.len) return error.NameTooLong;
-    @memcpy(joined_buf[0..actual.len], actual);
-    if (need_sep) joined_buf[actual.len] = '\\';
-    @memcpy(joined_buf[actual.len + extra .. actual.len + extra + l.len], l);
-    if (!scope.allowsCanonical(joined_buf[0 .. actual.len + extra + l.len])) return error.OutOfScope;
+    if (std.mem.eql(u8, l, ".")) return if (scope.allowsCanonical(actual)) {} else error.OutOfScope;
+    var jbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const sep: []const u8 = if (actual.len == 0 or !isSep(.windows, actual[actual.len - 1])) "\\" else "";
+    const joined = std.fmt.bufPrint(&jbuf, "{s}{s}{s}", .{ actual, sep, l }) catch return error.NameTooLong;
+    if (!scope.allowsCanonical(joined)) return error.OutOfScope;
 }
 
 fn compEndOffset(base: []const u8, comp: []const u8) usize {
@@ -553,7 +559,7 @@ pub const Scope = struct {
         while (end > parts.root.len and isSep(self.style, canonical[end - 1])) : (end -= 1) {}
         if (end <= parts.root.len) {
             try verifyWinDirHandle(self, io, cur, parts.root, ".");
-            return .{ .dir = cur, .leaf = ".", .scope = self, .is_root = true };
+            return .{ .dir = cur, .leaf = ".", .canonical = parts.root, .scope = self, .is_root = true };
         }
 
         var leaf_start = end;
@@ -572,7 +578,7 @@ pub const Scope = struct {
             try verifyWinDirHandle(self, io, cur, canonical[0..compEndOffset(canonical, comp)], null);
         }
         try verifyWinDirHandle(self, io, cur, canonical[0..leaf_start], leaf);
-        return .{ .dir = cur, .leaf = leaf, .scope = self, .is_root = false };
+        return .{ .dir = cur, .leaf = leaf, .canonical = canonical[0..end], .scope = self, .is_root = false };
     }
 
     /// Opens an existing canonical directory with `.follow_symlinks = false` via an FD-pinned walk.
@@ -637,7 +643,7 @@ fn trySymLink(dir: Io.Dir, target: []const u8, link_path: []const u8) !bool {
     return true;
 }
 
-test "allowsPath, allowsPathCase, hasRecursiveRootCovering & splitRoot" {
+test "allowsPath, allowsPathCase, hasRecursiveRootCovering, splitRoot & winPathMatches" {
     const roots = [_]Root{ .{ .path = "/srv/app", .recursive = true }, .{ .path = "/srv/single.txt", .recursive = false } };
     try testing.expect(allowsPath(.posix, &roots, "/srv/app"));
     try testing.expect(allowsPath(.posix, &roots, "/srv/app/a/b"));
@@ -652,6 +658,10 @@ test "allowsPath, allowsPathCase, hasRecursiveRootCovering & splitRoot" {
     try testing.expect(allowsPath(.windows, &win, "c:\\users\\app\\data\\a.txt"));
     try testing.expect(!allowsPath(.windows, &win, "C:\\Users\\App\\Data2\\a.txt"));
     try testing.expect(!allowsPath(.posix, &[_]Root{.{ .path = "/Data" }}, "/data/x"));
+    try testing.expect(winPathMatches(true, "C:\\app\\public", "C:\\APP\\PUBLIC\\"));
+    try testing.expect(!winPathMatches(true, "C:\\app\\private", "C:\\app\\public\\dir"));
+    try testing.expect(winPathMatches(true, "C:\\", "C:\\"));
+    try testing.expect(winPathMatches(true, "\\\\srv\\shr", "\\\\SRV\\SHR\\"));
 
     const apfs = [_]Root{ .{ .path = "/Users/Alice/AppData", .recursive = true }, .{ .path = "/Users/Alice/single", .recursive = false } };
     try testing.expect(allowsPathCase(.posix, &apfs, "/users/alice/appdata/save.dat", true));
@@ -666,35 +676,34 @@ test "allowsPath, allowsPathCase, hasRecursiveRootCovering & splitRoot" {
     try testing.expect(scope.hasRecursiveRootCovering("/USERS/ALICE/APPDATA"));
     try testing.expect(!scope.hasRecursiveRootCovering("/users/alice/single"));
     try testing.expect(!scope.hasRecursiveRootCovering("/users/alice"));
-
     try testing.expectEqualStrings("/", splitRoot(.posix, "/usr/bin").root);
     try testing.expectEqualStrings("C:\\", splitRoot(.windows, "C:\\Users\\me").root);
     try testing.expectEqualStrings("\\\\server\\share", splitRoot(.windows, "\\\\server\\share\\dir\\f.txt").root);
+}
+
+fn jpath(a: Allocator, style: path.PathStyle, parts: []const []const u8) ![]u8 {
+    return path.joinWithStyle(a, style, parts);
 }
 
 test "Scope.addRoot: deduplicates roots and upgrades recursive without downgrading" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const root_path = buf[0..try tmp.dir.realPath(io, &buf)];
-
     try tmp.dir.createDir(io, "sub", .default_dir);
-    const sub_abs = try path.joinWithStyle(testing.allocator, path.PathStyle.current(), &.{ root_path, "sub" });
-    defer testing.allocator.free(sub_abs);
+    const sub_abs = try jpath(arena.allocator(), path.PathStyle.current(), &.{ root_path, "sub" });
 
     var scope = try Scope.initCanonical(testing.allocator, io, path.PathStyle.current(), &.{
-        .{ .path = sub_abs, .recursive = false },
-        .{ .path = sub_abs, .recursive = false },
+        .{ .path = sub_abs, .recursive = false }, .{ .path = sub_abs, .recursive = false },
     });
     defer scope.deinit();
     try testing.expectEqual(@as(usize, 1), scope.roots.items.len);
     try testing.expect(!scope.roots.items[0].recursive);
-
     if (try trySymLink(tmp.dir, "sub", "alias")) {
-        const alias_abs = try path.joinWithStyle(testing.allocator, path.PathStyle.current(), &.{ root_path, "alias" });
-        defer testing.allocator.free(alias_abs);
-        try scope.addRoot(io, alias_abs, true);
+        try scope.addRoot(io, try jpath(arena.allocator(), path.PathStyle.current(), &.{ root_path, "alias" }), true);
     } else try scope.addRoot(io, sub_abs, true);
     try testing.expectEqual(@as(usize, 1), scope.roots.items.len);
     try testing.expect(scope.roots.items[0].recursive);
@@ -707,20 +716,20 @@ test "Scope.resolveAlloc & canonicalizeAlloc: traversal, chained symlinks, nonex
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const root_path = buf[0..try tmp.dir.realPath(io, &buf)];
-
     try tmp.dir.createDir(io, "outside", .default_dir);
     try tmp.dir.createDirPath(io, "root/deep/sub");
     try tmp.dir.createDir(io, "root/real", .default_dir);
     try touchFile(tmp.dir, "outside/secret.txt");
     try touchFile(tmp.dir, "root/real/data.txt");
-    const root_spec = try path.joinWithStyle(testing.allocator, path.PathStyle.current(), &.{ root_path, "root" });
-    defer testing.allocator.free(root_spec);
+    const root_spec = try jpath(aa, path.PathStyle.current(), &.{ root_path, "root" });
 
     var scope = try Scope.initCanonical(testing.allocator, io, path.PathStyle.current(), &.{.{ .path = root_spec }});
     defer scope.deinit();
-
     const inside = try scope.resolveAlloc(io, testing.allocator, "sub/../file.txt", root_spec);
     defer testing.allocator.free(inside);
     try testing.expect(std.mem.endsWith(u8, inside, "file.txt"));
@@ -730,24 +739,18 @@ test "Scope.resolveAlloc & canonicalizeAlloc: traversal, chained symlinks, nonex
     try testing.expectError(error.InvalidPath, scope.resolveAlloc(io, testing.allocator, "", root_spec));
 
     if (path.PathStyle.current() == .posix and try trySymLink(tmp.dir, "../outside", "root/esc")) {
-        const abs_real = try path.joinWithStyle(testing.allocator, .posix, &.{ root_spec, "real" });
-        defer testing.allocator.free(abs_real);
+        const abs_real = try jpath(aa, .posix, &.{ root_spec, "real" });
         try tmp.dir.symLink(io, abs_real, "root/deep/sub/mid", .{});
         try tmp.dir.symLink(io, "deep/sub/mid", "root/alias", .{});
         try tmp.dir.symLink(io, "missing/../esc", "root/back", .{});
-
         try testing.expectError(error.OutOfScope, scope.resolveAlloc(io, testing.allocator, "esc/secret.txt", root_spec));
         try testing.expectError(error.OutOfScope, scope.resolveAlloc(io, testing.allocator, "back/secret.txt", root_spec));
         const resolved = try scope.resolveAlloc(io, testing.allocator, "alias/data.txt", root_spec);
         defer testing.allocator.free(resolved);
-        const expected = try path.joinWithStyle(testing.allocator, .posix, &.{ abs_real, "data.txt" });
-        defer testing.allocator.free(expected);
-        try testing.expectEqualStrings(expected, resolved);
-
+        try testing.expectEqualStrings(try jpath(aa, .posix, &.{ abs_real, "data.txt" }), resolved);
         try tmp.dir.symLink(io, "b", "root/a", .{});
         try tmp.dir.symLink(io, "a", "root/b", .{});
-        const loop_abs = try path.joinWithStyle(testing.allocator, .posix, &.{ root_spec, "a" });
-        defer testing.allocator.free(loop_abs);
+        const loop_abs = try jpath(aa, .posix, &.{ root_spec, "a" });
         try testing.expectError(error.SymLinkLoop, canonicalizeAlloc(io, testing.allocator, .posix, loop_abs));
         try testing.expectError(error.SymLinkLoop, scope.resolveAlloc(io, testing.allocator, "a", root_spec));
     }
@@ -758,21 +761,20 @@ test "PinnedParent: rejects parent/leaf symlink TOCTOU and preserves FileNotFoun
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const root_path = buf[0..try tmp.dir.realPath(io, &buf)];
-
     try tmp.dir.createDir(io, "outside", .default_dir);
     try tmp.dir.createDirPath(io, "root/dir");
     try touchFile(tmp.dir, "root/dir/leaf.txt");
     try touchFile(tmp.dir, "root/regular");
-    const root_spec = try path.joinWithStyle(testing.allocator, .posix, &.{ root_path, "root" });
-    defer testing.allocator.free(root_spec);
+    const root_spec = try jpath(aa, .posix, &.{ root_path, "root" });
 
     var scope = try Scope.initCanonical(testing.allocator, io, .posix, &.{.{ .path = root_spec }});
     defer scope.deinit();
-
-    const resolved = try scope.resolveAlloc(io, testing.allocator, "dir/leaf.txt", root_spec);
-    defer testing.allocator.free(resolved);
+    const resolved = try scope.resolveAlloc(io, aa, "dir/leaf.txt", root_spec);
 
     try tmp.dir.deleteFile(io, "root/dir/leaf.txt");
     try tmp.dir.symLink(io, "../../outside/evil.txt", "root/dir/leaf.txt", .{});
@@ -784,16 +786,9 @@ test "PinnedParent: rejects parent/leaf symlink TOCTOU and preserves FileNotFoun
         try testing.expectError(error.SymLinkLoop, p.openDirNoFollow(io, false));
         try testing.expectEqual(Io.File.Kind.sym_link, (try p.statFileNoFollow(io)).kind);
     }
-
     try tmp.dir.deleteTree(io, "root/dir");
     try tmp.dir.symLink(io, "../outside", "root/dir", .{});
     try testing.expectError(error.SymLinkLoop, scope.openPinnedParent(io, resolved));
-
-    const missing = try scope.resolveAlloc(io, testing.allocator, "missing/x.txt", root_spec);
-    defer testing.allocator.free(missing);
-    try testing.expectError(error.FileNotFound, scope.openPinnedParent(io, missing));
-
-    const under_file = try scope.resolveAlloc(io, testing.allocator, "regular/x.txt", root_spec);
-    defer testing.allocator.free(under_file);
-    try testing.expectError(error.NotDir, scope.openPinnedParent(io, under_file));
+    try testing.expectError(error.FileNotFound, scope.openPinnedParent(io, try scope.resolveAlloc(io, aa, "missing/x.txt", root_spec)));
+    try testing.expectError(error.NotDir, scope.openPinnedParent(io, try scope.resolveAlloc(io, aa, "regular/x.txt", root_spec)));
 }

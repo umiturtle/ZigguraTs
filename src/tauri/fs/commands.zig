@@ -276,10 +276,6 @@ pub const FileHandle = struct {
     pub fn deinit(self: *FileHandle) void {
         self.file.close(self.io);
     }
-
-    fn appendMode(self: *FileHandle, io: Io) FsError!void {
-        self.pos = self.file.length(io) catch |err| return mapIoError(err);
-    }
 };
 
 /// RPC state for the `plugin:fs|*` namespace.
@@ -367,13 +363,9 @@ pub const FsState = struct {
         return parent.createFileNoFollow(self.io, opts) catch |err| return mapIoError(err);
     }
 
-    fn insertFileHandle(self: *FsState, file: Io.File) FsError!u53 {
+    fn insertFileHandle(self: *FsState, file: Io.File, pos: u64) FsError!u53 {
         errdefer file.close(self.io);
-        return self.resources.insertOwned(FileHandle, .{ .io = self.io, .file = file }) catch |err| return mapIoError(err);
-    }
-
-    fn openHandle(self: *FsState, canonical: []const u8, mode: Io.Dir.OpenFileOptions) FsError!u53 {
-        return self.insertFileHandle(try self.openFilePinned(canonical, mode));
+        return self.resources.insertOwned(FileHandle, .{ .io = self.io, .file = file, .pos = pos }) catch |err| return mapIoError(err);
     }
 
     fn getHandle(self: *FsState, rid: u53) FsError!*FileHandle {
@@ -462,27 +454,31 @@ pub const FsState = struct {
             if (entry.kind == .sym_link) continue;
 
             const st = top.dir.statFile(self.io, entry.name, .{ .follow_symlinks = false }) catch |err| return mapIoError(err);
-            switch (st.kind) {
-                .file => total += st.size,
-                .directory => {
-                    var saved_len: usize = 0;
-                    if (!all_allowed) {
-                        saved_len = path_buf.items.len;
-                        if (path_buf.items.len > 0 and path_buf.items[path_buf.items.len - 1] != self.scope.style.sep()) {
-                            try path_buf.append(self.allocator, self.scope.style.sep());
-                        }
-                        try path_buf.appendSlice(self.allocator, entry.name);
-                        if (!self.scope.allowsCanonical(path_buf.items)) {
-                            path_buf.items.len = saved_len;
-                            continue;
-                        }
-                    }
-                    if (sp >= max_dir_depth) return error.FileTooLarge;
-                    const sub = scope_mod.openDirComponentNoFollow(top.dir, self.io, entry.name, true) catch |err| return mapIoError(err);
-                    stack[sp] = .{ .dir = sub, .it = sub.iterate(), .path_len = saved_len };
-                    sp += 1;
-                },
-                else => {},
+            if (st.kind != .file and st.kind != .directory) continue;
+
+            var saved_len: usize = 0;
+            if (!all_allowed) {
+                saved_len = path_buf.items.len;
+                if (path_buf.items.len > 0 and path_buf.items[path_buf.items.len - 1] != self.scope.style.sep()) {
+                    try path_buf.append(self.allocator, self.scope.style.sep());
+                }
+                try path_buf.appendSlice(self.allocator, entry.name);
+                if (!self.scope.allowsCanonical(path_buf.items)) {
+                    path_buf.items.len = saved_len;
+                    continue;
+                }
+            }
+            if (st.kind == .file) {
+                if (!all_allowed) path_buf.items.len = saved_len;
+                total = std.math.add(u64, total, st.size) catch return error.FileTooLarge;
+            } else {
+                errdefer if (!all_allowed) {
+                    path_buf.items.len = saved_len;
+                };
+                if (sp >= max_dir_depth) return error.FileTooLarge;
+                const sub = scope_mod.openDirComponentNoFollow(top.dir, self.io, entry.name, true) catch |err| return mapIoError(err);
+                stack[sp] = .{ .dir = sub, .it = sub.iterate(), .path_len = saved_len };
+                sp += 1;
             }
         }
         return total;
@@ -724,7 +720,7 @@ pub const Commands = struct {
     /// `plugin:fs|create` — creates a file and returns its resource handle.
     pub fn create(ctx: *rpc.Ctx, state: *FsState, args: struct { path: []const u8, options: ?BaseOptions = null }) FsError!u53 {
         const target = try resolveScoped(ctx, state, args.path, (args.options orelse BaseOptions{}).base_dir);
-        return state.insertFileHandle(try state.createFilePinned(target, .{ .read = true, .truncate = true }));
+        return state.insertFileHandle(try state.createFilePinned(target, .{ .read = true, .truncate = true }), 0);
     }
 
     /// `plugin:fs|open` — opens a file with the requested modes and returns its handle.
@@ -739,19 +735,19 @@ pub const Commands = struct {
         else
             .read_only;
 
-        const rid = if (opts.create_new or opts.create)
-            try state.insertFileHandle(try state.createFilePinned(target, .{
+        const file = if (opts.create_new or opts.create)
+            try state.createFilePinned(target, .{
                 .read = opts.read,
                 .truncate = opts.truncate,
                 .exclusive = opts.create_new,
-            }))
+            })
         else
-            try state.openHandle(target, .{ .mode = mode, .allow_directory = false });
-        if (opts.append) {
-            const h = try state.getHandle(rid);
-            try h.appendMode(state.io);
-        }
-        return rid;
+            try state.openFilePinned(target, .{ .mode = mode, .allow_directory = false });
+        const pos: u64 = if (opts.append) blk: {
+            errdefer file.close(state.io);
+            break :blk file.length(state.io) catch |err| return mapIoError(err);
+        } else 0;
+        return state.insertFileHandle(file, pos);
     }
 
     /// `plugin:fs|read` — reads `len` bytes from the handle's cursor.
@@ -1104,9 +1100,12 @@ test "plugin:fs read_dir fast-path vs non-recursive root, pinned ops, and symlin
     var nr_state = FsState.init(testing.allocator, testing.io, nr_scope, &f.resources, &f.paths);
     defer nr_state.deinit();
     try f.tmp.dir.createDirPath(testing.io, "a/child_dir");
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "a/child.txt", .data = "secret" });
     f.resetScratch();
     var ctx = rpc.Ctx.init(testing.io, f.arena.allocator());
     try testing.expectEqual(@as(usize, 0), (try Commands.read_dir(&ctx, &nr_state, .{ .path = a_abs })).len);
+    try testing.expectEqual(@as(i64, 0), (try Commands.size(&ctx, &nr_state, .{ .path = a_abs })).get());
+    try testing.expectEqual(@as(i64, 6), (try Commands.size(&ctx, &f.state, .{ .path = a_abs })).get());
 
     if (path.PathStyle.current() == .posix) {
         try f.tmp.dir.createDirPath(testing.io, "outside");

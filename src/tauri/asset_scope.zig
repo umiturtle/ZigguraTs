@@ -33,6 +33,31 @@ pub const max_glob_len = 512;
 
 var next_tmp_seq: std.atomic.Value(u64) = .init(0);
 
+fn serializeGlobsFilteredAlloc(
+    allocator: Allocator,
+    globs: []const []u8,
+    skip_idx: ?usize,
+    extra: ?[]const u8,
+) Allocator.Error![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    const w = &aw.writer;
+    w.writeByte('[') catch return error.OutOfMemory;
+    var first = true;
+    for (globs, 0..) |g, i| {
+        if (skip_idx != null and skip_idx.? == i) continue;
+        if (!first) w.writeByte(',') catch return error.OutOfMemory;
+        first = false;
+        std.json.Stringify.encodeJsonString(g, .{}, w) catch return error.OutOfMemory;
+    }
+    if (extra) |pat| {
+        if (!first) w.writeByte(',') catch return error.OutOfMemory;
+        std.json.Stringify.encodeJsonString(pat, .{}, w) catch return error.OutOfMemory;
+    }
+    w.writeAll("]\n") catch return error.OutOfMemory;
+    return aw.toOwnedSlice();
+}
+
 /// Serializes `globs` as a compact JSON string array ending in `\n` using a single buffer.
 pub fn serializeGlobsAlloc(allocator: Allocator, globs: []const []const u8) Allocator.Error![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
@@ -53,7 +78,7 @@ pub const AssetScope = struct {
     allocator: Allocator,
     /// IO reactor used for mutexes and the persist file.
     io: Io,
-    /// Serializes disk persistence (read/write/rollback). Always acquire before `mu`.
+    /// Serializes disk persistence (read/write). Always acquire before `mu`.
     persist_mu: Io.Mutex = .init,
     /// Guards `globs` across threads. Never acquire `persist_mu` while holding `mu`.
     mu: Io.Mutex = .init,
@@ -94,109 +119,107 @@ pub const AssetScope = struct {
     /// Adds a grant. Returns `false` when it was already present (no duplicate, no disk write).
     pub fn add(self: *AssetScope, pattern: []const u8) AssetScopeError!bool {
         if (pattern.len == 0 or pattern.len > max_glob_len) return error.InvalidGlob;
-        const persist_path = self.persist_path;
-        if (persist_path != null) self.persist_mu.lockUncancelable(self.io);
-        defer if (persist_path != null) self.persist_mu.unlock(self.io);
-
-        const json_bytes: ?[]u8 = blk: {
+        const persist_path = self.persist_path orelse {
             self.mu.lockUncancelable(self.io);
             defer self.mu.unlock(self.io);
             for (self.globs.items) |g| {
                 if (std.mem.eql(u8, g, pattern)) return false;
             }
             try self.appendOwned(pattern);
-            if (persist_path == null) break :blk null;
-            errdefer {
-                const last = self.globs.pop().?;
-                self.allocator.free(last);
-            }
-            break :blk try serializeGlobsAlloc(self.allocator, self.globs.items);
+            return true;
         };
 
-        if (persist_path) |path| {
-            const bytes = json_bytes.?;
-            defer self.allocator.free(bytes);
-            self.writeAtomic(path, bytes) catch |err| {
-                self.mu.lockUncancelable(self.io);
-                defer self.mu.unlock(self.io);
-                const last = self.globs.pop().?;
-                self.allocator.free(last);
-                return err;
-            };
-        }
+        self.persist_mu.lockUncancelable(self.io);
+        defer self.persist_mu.unlock(self.io);
+
+        const copy = try self.allocator.dupe(u8, pattern);
+        errdefer self.allocator.free(copy);
+
+        const json_bytes: []u8 = blk: {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            for (self.globs.items) |g| {
+                if (std.mem.eql(u8, g, pattern)) {
+                    self.allocator.free(copy);
+                    return false;
+                }
+            }
+            try self.globs.ensureUnusedCapacity(self.allocator, 1);
+            break :blk try serializeGlobsFilteredAlloc(self.allocator, self.globs.items, null, pattern);
+        };
+        defer self.allocator.free(json_bytes);
+
+        try self.writeAtomic(persist_path, json_bytes);
+
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.globs.appendAssumeCapacity(copy);
         return true;
     }
 
     /// Removes a grant. Returns `false` when it was not present.
     pub fn remove(self: *AssetScope, pattern: []const u8) AssetScopeError!bool {
-        const persist_path = self.persist_path;
-        if (persist_path != null) self.persist_mu.lockUncancelable(self.io);
-        defer if (persist_path != null) self.persist_mu.unlock(self.io);
-
-        var removed_idx: usize = 0;
-        var removed_owned: []u8 = undefined;
-        var found = false;
-        const json_bytes: ?[]u8 = blk: {
+        const persist_path = self.persist_path orelse {
             self.mu.lockUncancelable(self.io);
             defer self.mu.unlock(self.io);
             for (self.globs.items, 0..) |g, i| {
                 if (std.mem.eql(u8, g, pattern)) {
-                    removed_idx = i;
-                    removed_owned = self.globs.orderedRemove(i);
+                    const owned = self.globs.orderedRemove(i);
+                    self.allocator.free(owned);
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        self.persist_mu.lockUncancelable(self.io);
+        defer self.persist_mu.unlock(self.io);
+
+        var found_idx: usize = 0;
+        const json_bytes: []u8 = blk: {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            var found = false;
+            for (self.globs.items, 0..) |g, i| {
+                if (std.mem.eql(u8, g, pattern)) {
+                    found_idx = i;
                     found = true;
                     break;
                 }
             }
             if (!found) return false;
-            if (persist_path == null) break :blk null;
-            errdefer self.globs.insertAssumeCapacity(removed_idx, removed_owned);
-            break :blk try serializeGlobsAlloc(self.allocator, self.globs.items);
+            break :blk try serializeGlobsFilteredAlloc(self.allocator, self.globs.items, found_idx, null);
         };
+        defer self.allocator.free(json_bytes);
 
-        if (persist_path) |path| {
-            const bytes = json_bytes.?;
-            defer self.allocator.free(bytes);
-            self.writeAtomic(path, bytes) catch |err| {
-                self.mu.lockUncancelable(self.io);
-                defer self.mu.unlock(self.io);
-                self.globs.insertAssumeCapacity(removed_idx, removed_owned);
-                return err;
-            };
-        }
-        self.allocator.free(removed_owned);
+        try self.writeAtomic(persist_path, json_bytes);
+
+        self.mu.lockUncancelable(self.io);
+        const removed = self.globs.orderedRemove(found_idx);
+        self.mu.unlock(self.io);
+        self.allocator.free(removed);
         return true;
     }
 
     /// Drops every runtime grant.
     pub fn clear(self: *AssetScope) AssetScopeError!void {
-        const persist_path = self.persist_path;
-        if (persist_path != null) self.persist_mu.lockUncancelable(self.io);
-        defer if (persist_path != null) self.persist_mu.unlock(self.io);
-
-        var saved_globs: std.ArrayList([]u8) = .empty;
-        const json_bytes: ?[]u8 = blk: {
+        var old: std.ArrayList([]u8) = .empty;
+        if (self.persist_path) |persist_path| {
+            self.persist_mu.lockUncancelable(self.io);
+            defer self.persist_mu.unlock(self.io);
+            try self.writeAtomic(persist_path, "[]\n");
             self.mu.lockUncancelable(self.io);
-            defer self.mu.unlock(self.io);
-            saved_globs = self.globs;
+            old = self.globs;
             self.globs = .empty;
-            if (persist_path == null) break :blk null;
-            errdefer self.globs = saved_globs;
-            break :blk try serializeGlobsAlloc(self.allocator, self.globs.items);
-        };
-
-        if (persist_path) |path| {
-            const bytes = json_bytes.?;
-            defer self.allocator.free(bytes);
-            self.writeAtomic(path, bytes) catch |err| {
-                self.mu.lockUncancelable(self.io);
-                defer self.mu.unlock(self.io);
-                self.globs = saved_globs;
-                return err;
-            };
+            self.mu.unlock(self.io);
+        } else {
+            self.mu.lockUncancelable(self.io);
+            old = self.globs;
+            self.globs = .empty;
+            self.mu.unlock(self.io);
         }
-
-        for (saved_globs.items) |g| self.allocator.free(g);
-        saved_globs.deinit(self.allocator);
+        for (old.items) |g| self.allocator.free(g);
+        old.deinit(self.allocator);
     }
 
     /// Whether any glob admits `path`. Called on every `asset://` request.
@@ -209,13 +232,27 @@ pub const AssetScope = struct {
         return false;
     }
 
-    /// Snapshot of the current grants, allocated from `allocator`.
+    /// Snapshot of the current grants, deep-copied into `allocator` so concurrent mutations stay safe.
     pub fn list(self: *AssetScope, allocator: Allocator) Allocator.Error![]const []const u8 {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         const out = try allocator.alloc([]const u8, self.globs.items.len);
-        for (self.globs.items, out) |g, *slot| slot.* = g;
+        var initialized: usize = 0;
+        errdefer {
+            for (out[0..initialized]) |s| allocator.free(s);
+            allocator.free(out);
+        }
+        for (self.globs.items, out) |g, *slot| {
+            slot.* = try allocator.dupe(u8, g);
+            initialized += 1;
+        }
         return out;
+    }
+
+    /// Frees a slice returned by [`list`] when allocated from a non-arena allocator.
+    pub fn freeList(allocator: Allocator, items: []const []const u8) void {
+        for (items) |item| allocator.free(item);
+        allocator.free(items);
     }
 
     fn writeAtomic(self: *AssetScope, path: []const u8, bytes: []const u8) AssetScopeError!void {
@@ -278,12 +315,16 @@ pub const AssetScope = struct {
         };
         if (parsed != .array) return error.CorruptPersistFile;
 
+        for (parsed.array.items) |item| {
+            if (item != .string) return error.CorruptPersistFile;
+            const s = item.string;
+            if (s.len == 0 or s.len > max_glob_len) return error.CorruptPersistFile;
+        }
+
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         for (parsed.array.items) |item| {
-            if (item != .string) continue;
             const s = item.string;
-            if (s.len == 0 or s.len > max_glob_len) continue;
             var duplicate = false;
             for (self.globs.items) |g| {
                 if (std.mem.eql(u8, g, s)) {
@@ -327,7 +368,7 @@ test "P1 #12: runtime grants are checked, de-duplicated, removed and listed dete
     try testing.expect(!try scope.add("private/**")); // duplicate is a no-op
     try testing.expect(scope.allows("private/secret.txt"));
     const list = try scope.list(testing.allocator);
-    defer testing.allocator.free(list);
+    defer AssetScope.freeList(testing.allocator, list);
     try testing.expectEqual(@as(usize, 2), list.len);
     try testing.expectEqualStrings("allowed/**", list[0]);
     try testing.expectEqualStrings("private/**", list[1]);
@@ -391,7 +432,7 @@ test "M6-35: missing persist file succeeds and corrupt JSON fails without modify
 
     const corrupt_path = try std.fmt.allocPrint(testing.allocator, "{s}/corrupt.json", .{abs});
     defer testing.allocator.free(corrupt_path);
-    for ([_][]const u8{ "{bad", "123", "{}" }) |payload| {
+    for ([_][]const u8{ "{bad", "123", "{}", "[123]", "[null]", "[\"\"]", "[\"ok/**\",123]" }) |payload| {
         try tmp.dir.writeFile(testing.io, .{ .sub_path = "corrupt.json", .data = payload });
         try testing.expectError(
             error.CorruptPersistFile,
@@ -423,7 +464,7 @@ test "M6-35: special characters round-trip via serializeGlobsAlloc and restore" 
     var scope = try AssetScope.init(testing.allocator, testing.io, &.{}, full);
     defer scope.deinit();
     const restored = try scope.list(testing.allocator);
-    defer testing.allocator.free(restored);
+    defer AssetScope.freeList(testing.allocator, restored);
     try testing.expectEqual(patterns.len, restored.len);
     for (patterns, restored) |expected, actual| {
         try testing.expectEqualStrings(expected, actual);
@@ -456,7 +497,7 @@ test "M6-35: leftover .tmp.0 and colliding temp files do not block add" {
     try testing.expectEqualStrings("[\"safe/**\"]\n", saved);
 }
 
-test "M6-35: unwritable persist_path returns PersistFailed and rolls back add, remove, and clear" {
+test "M6-35: unwritable persist_path returns PersistFailed and preserves RAM == disk" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -478,7 +519,7 @@ test "M6-35: unwritable persist_path returns PersistFailed and rolls back add, r
         try testing.expect(scope.allows("keep/x"));
     }
 
-    // Colliding temp space against an existing persisted file preserves RAM == disk across rollbacks.
+    // Colliding temp space against an existing persisted file preserves RAM == disk across failures.
     const full = try std.fmt.allocPrint(testing.allocator, "{s}/rollback.json", .{abs});
     defer testing.allocator.free(full);
     var scope = try AssetScope.init(testing.allocator, testing.io, &.{}, full);
@@ -509,7 +550,7 @@ test "M6-35: unwritable persist_path returns PersistFailed and rolls back add, r
     try testing.expectError(error.PersistFailed, scope.clear());
 
     const list = try scope.list(testing.allocator);
-    defer testing.allocator.free(list);
+    defer AssetScope.freeList(testing.allocator, list);
     try testing.expectEqual(@as(usize, 2), list.len);
     try testing.expectEqualStrings("first/**", list[0]);
     try testing.expectEqualStrings("second/**", list[1]);
@@ -519,7 +560,7 @@ test "M6-35: unwritable persist_path returns PersistFailed and rolls back add, r
     try testing.expectEqualStrings("[\"first/**\",\"second/**\"]\n", on_disk);
 }
 
-test "M6-35: concurrent allows reader thread and add/remove writer leak zero bytes" {
+test "M6-35: concurrent allows/list readers and add/remove writer are UAF-free and leak zero bytes" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -536,11 +577,19 @@ test "M6-35: concurrent allows reader thread and add/remove writer leak zero byt
         ok: std.atomic.Value(bool) = .init(true),
 
         fn run(ctx: *@This()) void {
+            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            defer arena.deinit();
             while (!ctx.stop.load(.acquire)) {
                 if (!ctx.scope.allows("always/logo.png")) {
                     ctx.ok.store(false, .release);
                 }
                 _ = ctx.scope.allows("ephemeral/item.bin");
+                if (ctx.scope.list(arena.allocator())) |snap| {
+                    for (snap) |pat| {
+                        if (pat.len == 0) ctx.ok.store(false, .release);
+                    }
+                } else |_| ctx.ok.store(false, .release);
+                _ = arena.reset(.retain_capacity);
             }
         }
     };
