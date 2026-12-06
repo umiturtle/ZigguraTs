@@ -287,10 +287,10 @@ pub const ProtocolRouter = struct {
         };
     }
 
-    /// Whether `Origin` may call IPC; `null` (omitted same-origin header) is allowed, while empty,
-    /// `"null"`, `file://`, `about:`, and unlisted remote origins are rejected.
+    /// Whether `Origin` may call IPC; missing (`null`), empty, `"null"`, `file://`, `about:`,
+    /// and unlisted remote origins are rejected (fail closed).
     pub fn isAllowedOrigin(self: *const ProtocolRouter, origin_opt: ?[]const u8) bool {
-        const origin = origin_opt orelse return true;
+        const origin = origin_opt orelse return false;
         if (origin.len == 0 or std.ascii.eqlIgnoreCase(origin, "null")) return false;
         if (foundation.url.isBuiltInLocalWebViewOrigin(origin)) return true;
         for (self.config.extra_allowed_origins) |extra| {
@@ -377,7 +377,8 @@ pub const ProtocolRouter = struct {
         if (!constantTimeEql(input.invoke_key, self.config.invoke_key)) {
             return ipcForbidden("{\"code\":\"ForbiddenInvalidInvokeKey\"}");
         }
-        if (!self.isAllowedOrigin(input.origin)) {
+        const origin = input.origin orelse return ipcForbidden("{\"code\":\"ForbiddenOrigin\"}");
+        if (!self.isAllowedOrigin(origin)) {
             return ipcForbidden("{\"code\":\"ForbiddenOrigin\"}");
         }
 
@@ -392,7 +393,7 @@ pub const ProtocolRouter = struct {
         var rpc_ctx = rpc.Ctx.init(self.io, scratch)
             .withEnv(&call_ctx)
             .withRawRequest(input.body, input.headers);
-        rpc_ctx.origin = input.origin orelse "tauri://localhost";
+        rpc_ctx.origin = origin;
 
         if (self.config.acl_policy) |policy| {
             const resolver = self.config.acl_window_label orelse

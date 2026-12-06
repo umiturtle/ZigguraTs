@@ -493,6 +493,7 @@ test "P0-1: JS WebviewWindow creation goes through the runtime factory and injec
     const mock = rt.engine.headless_mock;
     const auth_hdrs = [_]webview.HeaderPair{
         .{ .name = "Tauri-Invoke-Key", .value = rt.invoke_key },
+        .{ .name = "Origin", .value = "tauri://localhost" },
     };
 
     // `new WebviewWindow('settings', { width: 640, height: 480, url: 'settings.html' })`

@@ -261,7 +261,10 @@ test "isolation mode decrypts bound-AAD envelopes, rejects plaintext and replays
         .isolation_replay = &replay,
     }, bound.handler());
 
-    const headers = [_]HeaderPair{.{ .name = "Tauri-Invoke-Key", .value = "iso-key" }};
+    const headers = [_]HeaderPair{
+        .{ .name = "Tauri-Invoke-Key", .value = "iso-key" },
+        .{ .name = "Origin", .value = "tauri://localhost" },
+    };
     const envelope = try isolation.seal(testing.allocator, key, nonce, .{
         .cmd = "greet",
         .window_id = win.toU53(),
@@ -444,8 +447,12 @@ test "handlePostMessage enforces ACL, Isolation decryption, and Origin checks id
     );
     defer testing.allocator.free(full_msg);
 
-    // Spoofed JSON `"origin"` is ignored when `handlePostMessage` runs with no native override.
+    // Missing native origin (`handlePostMessage`) fails closed even when JSON spoofs `"origin"`.
     router.handlePostMessage(rec.host(), win, full_msg);
+    try testing.expect(std.mem.indexOf(u8, lastEval(&rec), "runCallback(2,{\"code\":\"ForbiddenOrigin\"})") != null);
+
+    // Valid native origin succeeds once!
+    router.handlePostMessageWithOrigin(rec.host(), win, "tauri://localhost", full_msg);
     try testing.expect(std.mem.indexOf(u8, lastEval(&rec), "runCallback(1,\"postmsg-ok\")") != null);
 
     // 5. Replaying the same postMessage envelope is rejected!
@@ -560,7 +567,10 @@ test "ACL policy gates IPC commands by window label and fails closed without a r
         }
     };
     var label: []const u8 = "main";
-    const headers = [_]HeaderPair{.{ .name = "Tauri-Invoke-Key", .value = "k" }};
+    const headers = [_]HeaderPair{
+        .{ .name = "Tauri-Invoke-Key", .value = "k" },
+        .{ .name = "Origin", .value = "tauri://localhost" },
+    };
     const req: IncomingSchemeRequest = .{
         .window_id = win,
         .method = "POST",
@@ -748,6 +758,7 @@ test "ipc:// exposes raw body and case-insensitive request headers on rpc.Ctx" {
         .uri = "ipc://localhost/upload",
         .headers = &.{
             .{ .name = "Tauri-Invoke-Key", .value = "k" },
+            .{ .name = "Origin", .value = "tauri://localhost" },
             .{ .name = "Content-Type", .value = "application/octet-stream" },
             .{ .name = "X-Trace-ID", .value = "t-42" },
         },
@@ -761,7 +772,10 @@ test "ipc:// exposes raw body and case-insensitive request headers on rpc.Ctx" {
         .window_id = win,
         .method = "POST",
         .uri = "ipc://localhost/upload",
-        .headers = &.{.{ .name = "Tauri-Invoke-Key", .value = "k" }},
+        .headers = &.{
+            .{ .name = "Tauri-Invoke-Key", .value = "k" },
+            .{ .name = "Origin", .value = "tauri://localhost" },
+        },
         .body = "",
     });
     defer missing.body.deinit();
