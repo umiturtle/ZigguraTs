@@ -174,15 +174,18 @@ pub const PluginState = struct {
     }
 
     fn appendLog(self: *PluginState, level: []const u8, message: []const u8) PluginError!void {
-        if (self.logs.items.len >= max_log_lines) {
+        const level_copy = try self.allocator.dupe(u8, level);
+        errdefer self.allocator.free(level_copy);
+        const msg_copy = try self.allocator.dupe(u8, message);
+        errdefer self.allocator.free(msg_copy);
+        if (self.logs.items.len < max_log_lines) {
+            try self.logs.ensureUnusedCapacity(self.allocator, 1);
+        } else {
             const dropped = self.logs.orderedRemove(0);
             self.allocator.free(dropped.level);
             self.allocator.free(dropped.message);
         }
-        try self.logs.append(self.allocator, .{
-            .level = try self.allocator.dupe(u8, level),
-            .message = try self.allocator.dupe(u8, message),
-        });
+        self.logs.appendAssumeCapacity(.{ .level = level_copy, .message = msg_copy });
     }
 
     /// Writes the store as a JSON object whose values are raw (never re-encoded) JSON.
@@ -572,22 +575,29 @@ pub const NotificationCommands = struct {
         title: []const u8,
         body: []const u8 = "",
     }) PluginError!u32 {
-        if (state.notifications.items.len >= max_notifications) {
-            const dropped = state.notifications.orderedRemove(0);
-            state.allocator.free(dropped.title);
-            state.allocator.free(dropped.body);
-        }
-        const id = state.next_notification_id;
-        state.next_notification_id += 1;
-        try state.notifications.append(state.allocator, .{
-            .id = id,
-            .title = try state.allocator.dupe(u8, args.title),
-            .body = try state.allocator.dupe(u8, args.body),
-        });
+        const id: u32 = blk: {
+            const title = try state.allocator.dupe(u8, args.title);
+            errdefer state.allocator.free(title);
+            const body = try state.allocator.dupe(u8, args.body);
+            errdefer state.allocator.free(body);
+            if (state.notifications.items.len < max_notifications) {
+                try state.notifications.ensureUnusedCapacity(state.allocator, 1);
+            } else {
+                const dropped = state.notifications.orderedRemove(0);
+                state.allocator.free(dropped.title);
+                state.allocator.free(dropped.body);
+            }
+            const next_id = state.next_notification_id;
+            state.next_notification_id += 1;
+            state.notifications.appendAssumeCapacity(.{ .id = next_id, .title = title, .body = body });
+            break :blk next_id;
+        };
         // Deliver through the same `zts:event` CustomEvent path the bootstrap installs.
         if (ctx.getEnv(core.CallContext)) |call| {
             const t = std.json.Stringify.valueAlloc(ctx.scratch, args.title, .{}) catch return error.OutOfMemory;
+            defer ctx.scratch.free(t);
             const b = std.json.Stringify.valueAlloc(ctx.scratch, args.body, .{}) catch return error.OutOfMemory;
+            defer ctx.scratch.free(b);
             var aw: std.Io.Writer.Allocating = .init(ctx.scratch);
             defer aw.deinit();
             const w = &aw.writer;
@@ -597,8 +607,7 @@ pub const NotificationCommands = struct {
             w.writeAll(",body:") catch return error.OutOfMemory;
             w.writeAll(b) catch return error.OutOfMemory;
             w.writeAll("}}}));") catch return error.OutOfMemory;
-            const script = aw.toOwnedSlice() catch return error.OutOfMemory;
-            call.host.evalJs(call.window_id, script) catch {};
+            call.host.evalJs(call.window_id, aw.written()) catch {};
         }
         return id;
     }
@@ -719,77 +728,39 @@ test "P2: store, log, os, cli, process, window-state, opener, single-instance, n
     var ctx = rpc.Ctx.init(testing.io, scratch);
     var call = core.CallContext{ .host = host.host(), .window_id = win };
     ctx = ctx.withEnv(&call);
-    const invoke = struct {
-        fn go(h: *rpc.Handler, c: *rpc.Ctx, cmd: []const u8, body: []const u8) core.OutgoingResponse {
-            return h.dispatch(testing.allocator, c, cmd, body);
+    const Expect = union(enum) { ok, eq: []const u8, has: []const u8, code: u16, min_len: usize };
+    const expectBody = struct {
+        fn go(h: *rpc.Handler, c: *rpc.Ctx, cmd: []const u8, req: []const u8, want: Expect) !void {
+            var r = h.dispatch(testing.allocator, c, cmd, req);
+            defer r.deinit();
+            switch (want) {
+                .ok => try testing.expectEqual(core.IpcStatus.ok, r.status),
+                .eq => |w| try testing.expectEqualStrings(w, r.body.slice()),
+                .has => |n| try testing.expect(std.mem.indexOf(u8, r.body.slice(), n) != null),
+                .code => |w| try testing.expectEqual(w, r.http_code),
+                .min_len => |m| try testing.expect(r.body.slice().len >= m),
+            }
         }
     }.go;
 
     // store: set / get / has / keys / length / delete / clear
-    {
-        var r = invoke(&handler, &ctx, "plugin:store|set", "{\"key\":\"a\",\"value\":{\"n\":1}}");
-        defer r.deinit();
-        try testing.expectEqual(core.IpcStatus.ok, r.status);
-    }
-    {
-        var r = invoke(&handler, &ctx, "plugin:store|get", "{\"key\":\"a\"}");
-        defer r.deinit();
-        try testing.expectEqualStrings("{\"n\":1}", r.body.slice());
-    }
-    {
-        var r = invoke(&handler, &ctx, "plugin:store|keys", "{}");
-        defer r.deinit();
-        try testing.expectEqualStrings("[\"a\"]", r.body.slice());
-    }
-    {
-        var r = invoke(&handler, &ctx, "plugin:store|length", "{}");
-        defer r.deinit();
-        try testing.expectEqualStrings("1", r.body.slice());
-    }
-    {
-        var r = invoke(&handler, &ctx, "plugin:store|delete", "{\"key\":\"a\"}");
-        defer r.deinit();
-        try testing.expectEqualStrings("true", r.body.slice());
-    }
+    try expectBody(&handler, &ctx, "plugin:store|set", "{\"key\":\"a\",\"value\":{\"n\":1}}", .ok);
+    try expectBody(&handler, &ctx, "plugin:store|get", "{\"key\":\"a\"}", .{ .eq = "{\"n\":1}" });
+    try expectBody(&handler, &ctx, "plugin:store|keys", "{}", .{ .eq = "[\"a\"]" });
+    try expectBody(&handler, &ctx, "plugin:store|length", "{}", .{ .eq = "1" });
+    try expectBody(&handler, &ctx, "plugin:store|delete", "{\"key\":\"a\"}", .{ .eq = "true" });
 
     // log: bounded ring + clear
-    {
-        var r = invoke(&handler, &ctx, "plugin:log|log", "{\"level\":\"warn\",\"message\":\"hi\"}");
-        defer r.deinit();
-        try testing.expectEqual(core.IpcStatus.ok, r.status);
-    }
-    {
-        var r = invoke(&handler, &ctx, "plugin:log|logs", "{}");
-        defer r.deinit();
-        try testing.expect(std.mem.indexOf(u8, r.body.slice(), "\"hi\"") != null);
-    }
+    try expectBody(&handler, &ctx, "plugin:log|log", "{\"level\":\"warn\",\"message\":\"hi\"}", .ok);
+    try expectBody(&handler, &ctx, "plugin:log|logs", "{}", .{ .has = "\"hi\"" });
 
     // os / cli / process
-    {
-        var r = invoke(&handler, &ctx, "plugin:os|platform", "{}");
-        defer r.deinit();
-        try testing.expect(r.body.slice().len >= 5);
-    }
-    {
-        var r = invoke(&handler, &ctx, "plugin:cli|args", "{}");
-        defer r.deinit();
-        try testing.expect(std.mem.indexOf(u8, r.body.slice(), "--theme=dark") != null);
-    }
-    {
-        var r = invoke(&handler, &ctx, "plugin:cli|matches", "{\"flag\":\"--theme\"}");
-        defer r.deinit();
-        try testing.expectEqualStrings("true", r.body.slice());
-    }
-    {
-        var r = invoke(&handler, &ctx, "plugin:process|exit", "{\"code\":3}");
-        defer r.deinit();
-        try testing.expectEqual(@as(i32, 3), state.requested_exit_code.?);
-    }
-    {
-        var r = invoke(&handler, &ctx, "plugin:process|pid", "{}");
-        defer r.deinit();
-        try testing.expectEqualStrings("0", r.body.slice());
-    }
+    try expectBody(&handler, &ctx, "plugin:os|platform", "{}", .{ .min_len = 5 });
+    try expectBody(&handler, &ctx, "plugin:cli|args", "{}", .{ .has = "--theme=dark" });
+    try expectBody(&handler, &ctx, "plugin:cli|matches", "{\"flag\":\"--theme\"}", .{ .eq = "true" });
+    try expectBody(&handler, &ctx, "plugin:process|exit", "{\"code\":3}", .ok);
+    try testing.expectEqual(@as(i32, 3), state.requested_exit_code.?);
+    try expectBody(&handler, &ctx, "plugin:process|pid", "{}", .{ .eq = "0" });
     try testing.expectEqualStrings("ziggurats", OsCommands.version(&ctx, &state));
     try testing.expect(OsCommands.locale(&ctx, &state) == null);
     state.live_os_info = true;
@@ -800,65 +771,25 @@ test "P2: store, log, os, cli, process, window-state, opener, single-instance, n
     state.live_os_info = false;
 
     // window-state round-trip through the store
-    {
-        var r = invoke(&handler, &ctx, "plugin:window-state|save", "{\"value\":{\"label\":\"main\",\"width\":800,\"height\":600,\"x\":10,\"y\":20}}");
-        defer r.deinit();
-        try testing.expectEqual(core.IpcStatus.ok, r.status);
-    }
-    {
-        var r = invoke(&handler, &ctx, "plugin:window-state|restore", "{\"label\":\"main\"}");
-        defer r.deinit();
-        try testing.expect(std.mem.indexOf(u8, r.body.slice(), "\"width\":800") != null);
-    }
+    try expectBody(&handler, &ctx, "plugin:window-state|save", "{\"value\":{\"label\":\"main\",\"width\":800,\"height\":600,\"x\":10,\"y\":20}}", .ok);
+    try expectBody(&handler, &ctx, "plugin:window-state|restore", "{\"label\":\"main\"}", .{ .has = "\"width\":800" });
 
     // opener fails closed when no provider is installed; an invalid URL is rejected
-    {
-        var r = invoke(&handler, &ctx, "plugin:opener|open_url", "{\"url\":\"https://example.com\"}");
-        defer r.deinit();
-        try testing.expectEqual(@as(u16, 400), r.http_code);
-    }
-    {
-        var r = invoke(&handler, &ctx, "plugin:opener|open_url", "{\"url\":\"javascript:alert(1)\"}");
-        defer r.deinit();
-        try testing.expectEqual(@as(u16, 400), r.http_code);
-    }
+    try expectBody(&handler, &ctx, "plugin:opener|open_url", "{\"url\":\"https://example.com\"}", .{ .code = 400 });
+    try expectBody(&handler, &ctx, "plugin:opener|open_url", "{\"url\":\"javascript:alert(1)\"}", .{ .code = 400 });
 
     // single-instance (in-memory lock)
-    {
-        var r = invoke(&handler, &ctx, "plugin:single-instance|request_lock", "{}");
-        defer r.deinit();
-        try testing.expectEqualStrings("true", r.body.slice());
-    }
-    {
-        var r = invoke(&handler, &ctx, "plugin:single-instance|is_primary", "{}");
-        defer r.deinit();
-        try testing.expectEqualStrings("true", r.body.slice());
-    }
+    try expectBody(&handler, &ctx, "plugin:single-instance|request_lock", "{}", .{ .eq = "true" });
+    try expectBody(&handler, &ctx, "plugin:single-instance|is_primary", "{}", .{ .eq = "true" });
 
     // notification emits a zts:event CustomEvent and keeps a bounded ring
-    {
-        var r = invoke(&handler, &ctx, "plugin:notification|notify", "{\"title\":\"Hi\",\"body\":\"there\"}");
-        defer r.deinit();
-        try testing.expectEqual(core.IpcStatus.ok, r.status);
-        try testing.expect(std.mem.indexOf(u8, host.eval_log.items[host.eval_log.items.len - 1], "notification") != null);
-    }
-    {
-        var r = invoke(&handler, &ctx, "plugin:notification|pending", "{}");
-        defer r.deinit();
-        try testing.expect(std.mem.indexOf(u8, r.body.slice(), "\"Hi\"") != null);
-    }
+    try expectBody(&handler, &ctx, "plugin:notification|notify", "{\"title\":\"Hi\",\"body\":\"there\"}", .ok);
+    try testing.expect(std.mem.indexOf(u8, host.eval_log.items[host.eval_log.items.len - 1], "notification") != null);
+    try expectBody(&handler, &ctx, "plugin:notification|pending", "{}", .{ .has = "\"Hi\"" });
 
     // positioner: pure geometry
-    {
-        var r = invoke(&handler, &ctx, "plugin:positioner|move_window", "{\"position\":\"center\",\"monitorX\":0,\"monitorY\":0,\"monitorWidth\":1920,\"monitorHeight\":1080,\"windowWidth\":800,\"windowHeight\":600}");
-        defer r.deinit();
-        try testing.expectEqualStrings("{\"x\":560,\"y\":240}", r.body.slice());
-    }
-    {
-        var r = invoke(&handler, &ctx, "plugin:positioner|move_window", "{\"position\":\"bottom_right\",\"monitorX\":100,\"monitorY\":50,\"monitorWidth\":1920,\"monitorHeight\":1080,\"windowWidth\":800,\"windowHeight\":600}");
-        defer r.deinit();
-        try testing.expectEqualStrings("{\"x\":1220,\"y\":530}", r.body.slice());
-    }
+    try expectBody(&handler, &ctx, "plugin:positioner|move_window", "{\"position\":\"center\",\"monitorX\":0,\"monitorY\":0,\"monitorWidth\":1920,\"monitorHeight\":1080,\"windowWidth\":800,\"windowHeight\":600}", .{ .eq = "{\"x\":560,\"y\":240}" });
+    try expectBody(&handler, &ctx, "plugin:positioner|move_window", "{\"position\":\"bottom_right\",\"monitorX\":100,\"monitorY\":50,\"monitorWidth\":1920,\"monitorHeight\":1080,\"windowWidth\":800,\"windowHeight\":600}", .{ .eq = "{\"x\":1220,\"y\":530}" });
 }
 
 test "P2: store persistence and single-instance lock file are deterministic across restarts" {
@@ -903,4 +834,57 @@ test "P2: store persistence and single-instance lock file are deterministic acro
         try testing.expect(try second.requestLock());
         try second.releaseLock();
     }
+}
+
+test "P2: notification and log survive every allocation failure without leaks or ring corruption" {
+    const scenario = struct {
+        fn onEval(ud: ?*anyopaque, _: core.WindowId, script: []const u8) core.HostError!void {
+            const evals: *usize = @ptrCast(@alignCast(ud.?));
+            if (std.mem.indexOf(u8, script, "\"notification\"") == null) return error.PlatformFailure;
+            evals.* += 1;
+        }
+        fn run(alloc: Allocator) !void {
+            var state = try PluginState.init(alloc, testing.io, .{});
+            defer state.deinit();
+            var evals: usize = 0;
+            const spy_host: core.Host = .{ .userdata = &evals, .vtable = &.{ .evalJs = onEval } };
+            var call: core.CallContext = .{ .host = spy_host, .window_id = .{ .index = 0, .generation = 1 } };
+            var ctx = rpc.Ctx.init(testing.io, alloc).withEnv(&call);
+
+            for (0..max_notifications) |i| {
+                const prev_id = state.next_notification_id;
+                _ = NotificationCommands.notify(&ctx, &state, .{ .title = if (i == 0) "first" else "n", .body = "b" }) catch |err| {
+                    try testing.expectEqual(if (state.next_notification_id != prev_id) i + 1 else i, state.notifications.items.len);
+                    return err;
+                };
+            }
+            const pre_evict_id = state.next_notification_id;
+            _ = NotificationCommands.notify(&ctx, &state, .{ .title = "overflow", .body = "body" }) catch |err| {
+                try testing.expectEqual(@as(usize, max_notifications), state.notifications.items.len);
+                const want = if (state.next_notification_id == pre_evict_id) state.notifications.items[0].title else state.notifications.items[max_notifications - 1].title;
+                try testing.expectEqualStrings(if (state.next_notification_id == pre_evict_id) "first" else "overflow", want);
+                return err;
+            };
+            try testing.expectEqual(@as(usize, max_notifications), state.notifications.items.len);
+            try testing.expectEqualStrings("n", state.notifications.items[0].title);
+            try testing.expectEqualStrings("overflow", state.notifications.items[max_notifications - 1].title);
+            try testing.expectEqual(@as(usize, max_notifications + 1), evals);
+
+            for (0..max_log_lines) |j| {
+                LogCommands.log(&ctx, &state, .{ .level = "info", .message = if (j == 0) "oldest" else "entry" }) catch |err| {
+                    try testing.expectEqual(j, state.logs.items.len);
+                    return err;
+                };
+            }
+            LogCommands.log(&ctx, &state, .{ .level = "warn", .message = "newest" }) catch |err| {
+                try testing.expectEqual(@as(usize, max_log_lines), state.logs.items.len);
+                try testing.expectEqualStrings("oldest", state.logs.items[0].message);
+                return err;
+            };
+            try testing.expectEqual(@as(usize, max_log_lines), state.logs.items.len);
+            try testing.expectEqualStrings("entry", state.logs.items[0].message);
+            try testing.expectEqualStrings("newest", state.logs.items[max_log_lines - 1].message);
+        }
+    }.run;
+    try testing.checkAllAllocationFailures(testing.allocator, scenario, .{});
 }

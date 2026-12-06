@@ -221,7 +221,12 @@ pub const EventBus = struct {
             pairs: std.ArrayList(ListenerPair) = .empty,
         };
         var deliveries: std.ArrayList(TargetDelivery) = .empty;
+        defer {
+            for (deliveries.items) |*d| d.pairs.deinit(scratch);
+            deliveries.deinit(scratch);
+        }
         var native_snapshot: std.ArrayList(NativeListener) = .empty;
+        defer native_snapshot.deinit(scratch);
 
         {
             self.mu.lockUncancelable(self.io);
@@ -365,22 +370,13 @@ pub const Commands = struct {
             null;
         errdefer if (fl_copy) |p| bus.allocator.free(p);
 
-        bus.mu.lockUncancelable(bus.io);
-        const event_id = bus.next_id;
-        bus.next_id += 1;
-        bus.js_listeners.append(bus.allocator, .{
-            .event_id = event_id,
-            .window_id = call_ctx.window_id,
-            .window_label = win_label,
-            .event_name = ev_copy,
-            .handler_id = handler,
-            .filter_label = fl_copy,
-            .once = one_shot,
-        }) catch {
-            bus.mu.unlock(bus.io);
-            return error.OutOfMemory;
+        const event_id: u32 = blk: {
+            bus.mu.lockUncancelable(bus.io);
+            defer bus.mu.unlock(bus.io);
+            const id = bus.next_id;
+            bus.next_id += 1;
+            break :blk id;
         };
-        bus.mu.unlock(bus.io);
 
         // Register into the calling window's `__ztsRegisterEvent` table so `deliverEvent` resolves `handlerId`.
         var aw: std.Io.Writer.Allocating = .init(ctx.scratch);
@@ -389,6 +385,18 @@ pub const Commands = struct {
         html_escape.writeJsonString(&aw.writer, event, true) catch return error.OutOfMemory;
         aw.writer.print(",{d},{d},null);", .{ event_id, handler }) catch return error.OutOfMemory;
         try call_ctx.host.evalJs(call_ctx.window_id, aw.written());
+
+        bus.mu.lockUncancelable(bus.io);
+        defer bus.mu.unlock(bus.io);
+        try bus.js_listeners.append(bus.allocator, .{
+            .event_id = event_id,
+            .window_id = call_ctx.window_id,
+            .window_label = win_label,
+            .event_name = ev_copy,
+            .handler_id = handler,
+            .filter_label = fl_copy,
+            .once = one_shot,
+        });
 
         return event_id;
     }
@@ -499,4 +507,134 @@ test "plugin:event routes broadcast and window-targeted events, enforces charset
     var bad_resp = h.dispatch(arena.allocator(), &ctx_main, "plugin:event|listen", "{\"event\":\"bad\\nname\",\"handler\":1}");
     defer bad_resp.deinit();
     try testing.expectEqual(core.IpcStatus.err, bad_resp.status);
+}
+
+test "plugin:event subscribe leaves zero dangling listeners when Host.evalJs fails" {
+    const FailingEvalHost = struct {
+        eval_err: ?core.HostError = error.WindowNotFound,
+        eval_calls: usize = 0,
+
+        fn host(self: *@This()) core.Host {
+            return .{
+                .userdata = self,
+                .vtable = &.{ .evalJs = onEvalJs },
+            };
+        }
+
+        fn onEvalJs(ud: ?*anyopaque, _: core.WindowId, _: []const u8) core.HostError!void {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.eval_calls += 1;
+            if (self.eval_err) |err| return err;
+        }
+    };
+
+    var spy: FailingEvalHost = .{ .eval_err = error.WindowNotFound };
+    const win: core.WindowId = .{ .index = 0, .generation = 1 };
+
+    var bus = EventBus.init(testing.allocator, testing.io);
+    defer bus.deinit();
+
+    var cc: core.CallContext = .{ .host = spy.host(), .window_id = win };
+    var ctx = rpc.Ctx.init(testing.io, testing.allocator).withEnv(&cc);
+
+    try testing.expectError(error.WindowNotFound, Commands.listen(&ctx, &bus, .{
+        .event = "scene:failed",
+        .target = .{ .Window = .{ .label = "main" } },
+        .handler = 10,
+    }));
+    try testing.expectEqual(@as(usize, 0), bus.js_listeners.items.len);
+
+    spy.eval_err = error.OutOfMemory;
+    try testing.expectError(error.OutOfMemory, Commands.once(&ctx, &bus, .{
+        .event = "scene:failed_once",
+        .target = .{ .Window = .{ .label = "main" } },
+        .handler = 11,
+    }));
+    try testing.expectEqual(@as(usize, 0), bus.js_listeners.items.len);
+
+    spy.eval_err = null;
+    spy.eval_calls = 0;
+    try bus.emit(spy.host(), testing.allocator, "scene:failed", .{ .ok = true });
+    try bus.emit(spy.host(), testing.allocator, "scene:failed_once", .{ .ok = true });
+    try testing.expectEqual(@as(usize, 0), spy.eval_calls);
+}
+
+test "plugin:event survives every allocation failure without leaks or dangling listeners" {
+    const OomHost = struct {
+        alloc: Allocator,
+        eval_log: std.ArrayList([]u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            for (self.eval_log.items) |s| self.alloc.free(s);
+            self.eval_log.deinit(self.alloc);
+        }
+
+        fn host(self: *@This()) core.Host {
+            return .{
+                .userdata = self,
+                .vtable = &.{ .evalJs = onEvalJs },
+            };
+        }
+
+        fn onEvalJs(ud: ?*anyopaque, _: core.WindowId, script: []const u8) core.HostError!void {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            const copy = try self.alloc.dupe(u8, script);
+            errdefer self.alloc.free(copy);
+            try self.eval_log.append(self.alloc, copy);
+        }
+    };
+
+    const scenario = struct {
+        fn run(alloc: Allocator) !void {
+            var oom_host: OomHost = .{ .alloc = alloc };
+            defer oom_host.deinit();
+
+            const win: core.WindowId = .{ .index = 0, .generation = 1 };
+            var bus = EventBus.init(alloc, testing.io);
+            defer bus.deinit();
+            bus.window_labels = struct {
+                fn lookup(_: ?*anyopaque, a: Allocator, _: core.WindowId) Allocator.Error!?[]u8 {
+                    return try a.dupe(u8, "main");
+                }
+            }.lookup;
+
+            var native_hits: usize = 0;
+            _ = try bus.onNative("scene:changed", &native_hits, struct {
+                fn onEv(ud: ?*anyopaque, _: []const u8, _: []const u8) void {
+                    const c: *usize = @ptrCast(@alignCast(ud.?));
+                    c.* += 1;
+                }
+            }.onEv);
+
+            var cc: core.CallContext = .{ .host = oom_host.host(), .window_id = win };
+            var ctx = rpc.Ctx.init(testing.io, alloc).withEnv(&cc);
+
+            const listen_id = Commands.listen(&ctx, &bus, .{
+                .event = "scene:changed",
+                .target = .{ .Window = .{ .label = "main" } },
+                .handler = 101,
+            }) catch |err| {
+                try testing.expectEqual(@as(usize, 0), bus.js_listeners.items.len);
+                return err;
+            };
+
+            _ = Commands.once(&ctx, &bus, .{
+                .event = "scene:changed",
+                .target = .{ .Window = .{ .label = "main" } },
+                .handler = 202,
+            }) catch |err| {
+                try testing.expectEqual(@as(usize, 1), bus.js_listeners.items.len);
+                return err;
+            };
+
+            try bus.emit(oom_host.host(), alloc, "scene:changed", .{ .step = @as(u32, 1), .msg = "first" });
+            try bus.emit(oom_host.host(), alloc, "scene:changed", .{ .step = @as(u32, 2), .msg = "second" });
+            try testing.expectEqual(@as(usize, 2), native_hits);
+            try testing.expectEqual(@as(usize, 1), bus.js_listeners.items.len);
+            Commands.unlisten(&ctx, &bus, .{ .event = "scene:changed", .event_id = listen_id });
+            try testing.expectEqual(@as(usize, 0), bus.js_listeners.items.len);
+        }
+    }.run;
+
+    try testing.checkAllAllocationFailures(testing.allocator, scenario, .{});
 }

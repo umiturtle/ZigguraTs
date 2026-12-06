@@ -58,7 +58,7 @@ pub const Resources = struct {
 
 /// Returns a copy of `bytes` with an `.rsrc` section appended.
 pub fn injectAlloc(allocator: Allocator, bytes: []const u8, resources: Resources) InjectError![]u8 {
-    if (resources.isEmpty()) return allocator.dupe(u8, bytes) catch unreachable;
+    if (resources.isEmpty()) return try allocator.dupe(u8, bytes);
     if (resources.icon) |icon| {
         if (icon.images.len > ico.max_images) return error.TooManyResources;
     }
@@ -509,4 +509,29 @@ test "non-PE inputs and empty resource sets are handled" {
     const copy = try injectAlloc(alloc, pe_bytes, .{});
     defer alloc.free(copy);
     try testing.expectEqualSlices(u8, pe_bytes, copy);
+}
+
+fn peOomEmptyScenario(alloc: Allocator, pe_bytes: []const u8) !void {
+    const out = try injectAlloc(alloc, pe_bytes, .{});
+    alloc.free(out);
+}
+
+fn peOomFullScenario(alloc: Allocator, pe_bytes: []const u8, res: Resources) !void {
+    const out = try injectAlloc(alloc, pe_bytes, res);
+    alloc.free(out);
+}
+
+test "injectAlloc returns OutOfMemory cleanly on failing allocator and allocation failures" {
+    const alloc = testing.allocator;
+    const pe_bytes = try samplePe(alloc);
+    defer alloc.free(pe_bytes);
+    const res = try sampleResources(alloc);
+    defer {
+        alloc.free(res.icon.group);
+        alloc.free(res.icon.images);
+    }
+
+    try testing.expectError(error.OutOfMemory, injectAlloc(testing.failing_allocator, pe_bytes, .{}));
+    try testing.checkAllAllocationFailures(alloc, peOomEmptyScenario, .{pe_bytes});
+    try testing.checkAllAllocationFailures(alloc, peOomFullScenario, .{ pe_bytes, Resources{ .icon = res.icon, .manifest = res.manifest } });
 }
