@@ -56,9 +56,20 @@ pub const CompiledScope = struct {
 
 const max_glob_steps: usize = 65_536;
 
-/// `*` / `?` glob over the whole string (`main`, `plugin-*`, `?ain`), with optional ASCII case
-/// folding. Excessive backtracking fails closed to prevent authorization DoS.
-pub fn globMatchFold(pattern: []const u8, text: []const u8, fold_ascii: bool) bool {
+/// Three-valued evaluation result for ACL pattern matching so `deny` rules fail closed on
+/// malformed inputs or resource-limit overflows while keeping `.not_matched` distinct.
+pub const MatchResult = enum {
+    /// Target matched the pattern.
+    matched,
+    /// Pattern and target were well-formed, and the target did not match.
+    not_matched,
+    /// Parsing, URL path normalization, or glob complexity limits prevented evaluation.
+    eval_error,
+};
+
+/// Three-valued `*` / `?` glob over the whole string (`main`, `plugin-*`, `?ain`), with optional
+/// ASCII case folding. Returns `.eval_error` when backtracking exceeds `max_glob_steps`.
+pub fn globMatchFoldResult(pattern: []const u8, text: []const u8, fold_ascii: bool) MatchResult {
     var p: usize = 0;
     var t: usize = 0;
     var star: ?usize = null;
@@ -66,7 +77,7 @@ pub fn globMatchFold(pattern: []const u8, text: []const u8, fold_ascii: bool) bo
     var steps: usize = 0;
     while (t < text.len) {
         steps += 1;
-        if (steps > max_glob_steps) return false;
+        if (steps > max_glob_steps) return .eval_error;
         if (p < pattern.len and (pattern[p] == '?' or eqByte(pattern[p], text[t], fold_ascii))) {
             p += 1;
             t += 1;
@@ -79,11 +90,17 @@ pub fn globMatchFold(pattern: []const u8, text: []const u8, fold_ascii: bool) bo
             mark += 1;
             t = mark;
         } else {
-            return false;
+            return .not_matched;
         }
     }
     while (p < pattern.len and pattern[p] == '*') p += 1;
-    return p == pattern.len;
+    return if (p == pattern.len) .matched else .not_matched;
+}
+
+/// `*` / `?` glob over the whole string (`main`, `plugin-*`, `?ain`), with optional ASCII case
+/// folding. Excessive backtracking fails closed to prevent authorization DoS.
+pub fn globMatchFold(pattern: []const u8, text: []const u8, fold_ascii: bool) bool {
+    return globMatchFoldResult(pattern, text, fold_ascii) == .matched;
 }
 
 inline fn eqByte(a: u8, b: u8, fold_ascii: bool) bool {
@@ -171,13 +188,22 @@ fn parsePortSpec(raw_port: []const u8) ?PortSpec {
     return .{ .exact = n };
 }
 
-fn matchHostPattern(pat_host: []const u8, host: []const u8) bool {
-    if (std.mem.eql(u8, pat_host, "*")) return host.len > 0;
+fn matchHostPatternResult(pat_host: []const u8, host: []const u8) MatchResult {
+    if (std.mem.eql(u8, pat_host, "*")) {
+        return if (host.len > 0) .matched else .not_matched;
+    }
     if (std.mem.startsWith(u8, pat_host, "*.")) {
         const suffix = pat_host[1..]; // includes leading '.'
-        if (host.len <= suffix.len) return false;
+        if (host.len <= suffix.len) return .not_matched;
         const tail = host[host.len - suffix.len ..];
-        return std.ascii.eqlIgnoreCase(tail, suffix);
+        if (!std.ascii.eqlIgnoreCase(tail, suffix)) return .not_matched;
+        const prefix = host[0 .. host.len - suffix.len];
+        if (prefix.len == 0 or prefix[0] == '.' or prefix[prefix.len - 1] == '.' or
+            std.mem.indexOf(u8, prefix, "..") != null)
+        {
+            return .not_matched;
+        }
+        return .matched;
     }
     // Otherwise match dot-separated DNS labels individually so `*` never crosses `.`
     // (`example.com*` can never match `example.com.evil.com`).
@@ -186,49 +212,59 @@ fn matchHostPattern(pat_host: []const u8, host: []const u8) bool {
     while (true) {
         const p_opt = pat_it.next();
         const h_opt = host_it.next();
-        if (p_opt == null and h_opt == null) return true;
-        const p_lbl = p_opt orelse return false;
-        const h_lbl = h_opt orelse return false;
-        if (!globMatchFold(p_lbl, h_lbl, true)) return false;
+        if (p_opt == null and h_opt == null) return .matched;
+        const p_lbl = p_opt orelse return .not_matched;
+        const h_lbl = h_opt orelse return .not_matched;
+        switch (globMatchFoldResult(p_lbl, h_lbl, true)) {
+            .matched => {},
+            .not_matched => return .not_matched,
+            .eval_error => return .eval_error,
+        }
     }
 }
 
-/// Component-aware URL pattern matcher (`https://*.example.com`, `https://example.com/api/*`).
-/// Parses both `pattern` and `url` into `(scheme, host, port, normalized path)` before globbing so
-/// a single `*` never crosses `/`, userinfo `@` cannot spoof authorities, and `..` cannot escape
-/// path prefixes.
-pub fn urlPatternMatch(pattern: []const u8, url: []const u8) bool {
-    if (url.len == 0 or hasControlOrBackslash(url)) return false;
-    const pat = parseUrlPattern(pattern) orelse return false;
-    const parsed = url_mod.ParsedUrl.parse(url) catch return false;
+/// Three-valued component-aware URL pattern matcher (`matched` / `not_matched` / `eval_error`).
+/// Parses both `pattern` and `url` into `(scheme, host, port, normalized path)` and fails closed
+/// with `.eval_error` if parsing, path normalization (>2048B URLs, invalid `%`), pattern length
+/// limits, or host glob step limits fail.
+pub fn urlPatternMatchResult(pattern: []const u8, url: []const u8) MatchResult {
+    if (url.len == 0 or hasControlOrBackslash(url)) return .eval_error;
+    if (pattern.len > glob.MAX_PATTERN_LEN) return .eval_error;
+    const pat = parseUrlPattern(pattern) orelse return .eval_error;
+    const parsed = url_mod.ParsedUrl.parse(url) catch return .eval_error;
 
-    // Reject userinfo (`good.example.com@evil.com`) in target URL authority.
-    if (parsed.host.len == 0 or std.mem.indexOfScalar(u8, parsed.host, '@') != null) return false;
+    // Reject userinfo (`good.example.com@evil.com`) or empty host in target URL authority.
+    if (parsed.host.len == 0 or std.mem.indexOfScalar(u8, parsed.host, '@') != null) return .eval_error;
+
+    // Normalize path up front so malformed or >2048B URLs always surface `.eval_error`.
+    var norm_buf: [2048]u8 = undefined;
+    const canon_path = url_mod.decodeAndNormalizeUrlPath(&norm_buf, parsed.path) catch return .eval_error;
 
     // 1. Exact case-insensitive scheme match.
-    if (!std.ascii.eqlIgnoreCase(pat.scheme, parsed.scheme)) return false;
+    if (!std.ascii.eqlIgnoreCase(pat.scheme, parsed.scheme)) return .not_matched;
 
     // 2. Port match.
     switch (pat.port) {
         .any => {},
         .exact => |wanted| {
-            if (parsed.effectivePort() != wanted) return false;
+            if (parsed.effectivePort() != wanted) return .not_matched;
         },
         .default_only => {
-            if (parsed.effectivePort() != defaultPortForScheme(pat.scheme)) return false;
+            if (parsed.effectivePort() != defaultPortForScheme(pat.scheme)) return .not_matched;
         },
     }
 
     // 3. Host match (ASCII case-insensitive; leading `*.` matches subdomains, inline `*` stays within a DNS label).
-    if (!matchHostPattern(pat.host, parsed.host)) return false;
+    switch (matchHostPatternResult(pat.host, parsed.host)) {
+        .matched => {},
+        .not_matched => return .not_matched,
+        .eval_error => return .eval_error,
+    }
 
     // 4. Normalized path match (`*` never crosses `/`; `**` crosses segments).
-    var norm_buf: [2048]u8 = undefined;
-    const canon_path = url_mod.decodeAndNormalizeUrlPath(&norm_buf, parsed.path) catch return false;
-
     const pat_path = pat.path orelse {
         // Origin-only pattern (`https://*.example.com`) matches root `/` only.
-        return std.mem.eql(u8, canon_path, "/");
+        return if (std.mem.eql(u8, canon_path, "/")) .matched else .not_matched;
     };
     const trimmed_pat_path = if (pat_path.len > 1 and pat_path[pat_path.len - 1] == '/')
         pat_path[0 .. pat_path.len - 1]
@@ -239,7 +275,18 @@ pub fn urlPatternMatch(pattern: []const u8, url: []const u8) bool {
     else
         canon_path;
 
-    return glob.match(pat_path, canon_path) or glob.match(trimmed_pat_path, trimmed_canon);
+    if (glob.match(pat_path, canon_path) or glob.match(trimmed_pat_path, trimmed_canon)) {
+        return .matched;
+    }
+    return .not_matched;
+}
+
+/// Component-aware URL pattern matcher (`https://*.example.com`, `https://example.com/api/*`).
+/// Parses both `pattern` and `url` into `(scheme, host, port, normalized path)` before globbing so
+/// a single `*` never crosses `/`, userinfo `@` cannot spoof authorities, and `..` cannot escape
+/// path prefixes.
+pub fn urlPatternMatch(pattern: []const u8, url: []const u8) bool {
+    return urlPatternMatchResult(pattern, url) == .matched;
 }
 
 /// Parses an object-shaped permission's `allow` / `deny` arrays once at `Policy.init` time.
@@ -384,23 +431,22 @@ pub fn evaluateScope(
     return evaluateLegacyJson(ctx.scratch, raw, target, is_url, fold_ascii_override orelse default_fold_ascii);
 }
 
-fn matchPathPattern(pattern: []const u8, target: []const u8, fold_ascii: bool) bool {
-    if (pattern.len <= glob.MAX_PATTERN_LEN) {
-        return if (fold_ascii)
-            glob.matchCaseInsensitive(pattern, target)
-        else
-            glob.match(pattern, target);
-    }
-    return false;
+fn matchPathPatternResult(pattern: []const u8, target: []const u8, fold_ascii: bool) MatchResult {
+    if (pattern.len > glob.MAX_PATTERN_LEN) return .eval_error;
+    const hit = if (fold_ascii)
+        glob.matchCaseInsensitive(pattern, target)
+    else
+        glob.match(pattern, target);
+    return if (hit) .matched else .not_matched;
 }
 
-fn matchPattern(kind: PatternKind, pattern: []const u8, target: []const u8, is_url: bool, fold_ascii: bool) bool {
+fn matchPatternResult(kind: PatternKind, pattern: []const u8, target: []const u8, is_url: bool, fold_ascii: bool) MatchResult {
     if (is_url) {
-        if (kind == .path) return false;
-        return urlPatternMatch(pattern, target);
+        if (kind == .path) return .not_matched;
+        return urlPatternMatchResult(pattern, target);
     }
-    if (kind == .url) return false;
-    return matchPathPattern(pattern, target, fold_ascii);
+    if (kind == .url) return .not_matched;
+    return matchPathPatternResult(pattern, target, fold_ascii);
 }
 
 fn evaluateCompiledBlob(blob: []const u8, target: []const u8, is_url: bool, fold_ascii_override: ?bool) bool {
@@ -430,9 +476,12 @@ fn evaluateCompiledBlob(blob: []const u8, target: []const u8, is_url: bool, fold
         };
 
         if (rec_type == 0) {
-            if (matchPattern(kind, pat, target, is_url, fold_ascii)) return false;
+            switch (matchPatternResult(kind, pat, target, is_url, fold_ascii)) {
+                .matched, .eval_error => return false,
+                .not_matched => {},
+            }
         } else if (rec_type == 1) {
-            if (!matched_allow and matchPattern(kind, pat, target, is_url, fold_ascii)) {
+            if (!matched_allow and matchPatternResult(kind, pat, target, is_url, fold_ascii) == .matched) {
                 matched_allow = true;
             }
         } else {
@@ -466,7 +515,10 @@ fn evaluateLegacyJson(
             if (deny == .array) {
                 for (deny.array.items) |item| {
                     const p = extractPattern(item) orelse continue;
-                    if (matchPattern(p.kind, p.text, target, is_url, fold_ascii)) return false;
+                    switch (matchPatternResult(p.kind, p.text, target, is_url, fold_ascii)) {
+                        .matched, .eval_error => return false,
+                        .not_matched => {},
+                    }
                 }
             }
         }
@@ -475,7 +527,7 @@ fn evaluateLegacyJson(
                 for (allow.array.items) |item| {
                     const p = extractPattern(item) orelse continue;
                     saw_allow = true;
-                    if (!matched and matchPattern(p.kind, p.text, target, is_url, fold_ascii)) {
+                    if (!matched and matchPatternResult(p.kind, p.text, target, is_url, fold_ascii) == .matched) {
                         matched = true;
                     }
                 }
@@ -489,12 +541,17 @@ fn evaluateLegacyJson(
 test "urlPatternMatch parses scheme, host, port, and normalized path before globbing" {
     // Valid subdomain & single-segment path wildcards
     try testing.expect(urlPatternMatch("https://*.example.com", "https://api.example.com"));
+    try testing.expect(urlPatternMatch("https://*.example.com", "https://sub.example.com"));
     try testing.expect(urlPatternMatch("https://*.example.com", "HTTPS://API.EXAMPLE.COM:443/"));
     try testing.expect(urlPatternMatch("https://example.com/api/*", "https://example.com/api/v1"));
     try testing.expect(urlPatternMatch("https://example.com/api/**", "https://example.com/api/v1/items"));
     try testing.expect(urlPatternMatch("https://example.com:*/api/*", "https://example.com:8443/api/v1"));
 
-    // Authority smuggling, path crossing, port mismatch, and traversal MUST fail!
+    // Authority smuggling, leading/double-dot wildcards, path crossing, port mismatch, and traversal MUST fail!
+    try testing.expect(!urlPatternMatch("https://*.example.com", "https://.example.com"));
+    try testing.expect(!urlPatternMatch("https://*.example.com", "https://..example.com"));
+    try testing.expect(!urlPatternMatch("https://*.example.com", "https://.a.example.com"));
+    try testing.expect(!urlPatternMatch("https://*.example.com", "https://a..example.com"));
     try testing.expect(!urlPatternMatch("https://*.example.com", "https://evil.com/foo.example.com"));
     try testing.expect(!urlPatternMatch("https://*.example.com", "https://example.com.evil.com"));
     try testing.expect(!urlPatternMatch("https://*.example.com", "https://api.example.com@evil.com"));
@@ -504,4 +561,46 @@ test "urlPatternMatch parses scheme, host, port, and normalized path before glob
     try testing.expect(!urlPatternMatch("https://example.com/api/*", "https://example.com/api/../secret"));
     try testing.expect(!urlPatternMatch("https://example.com/api/*", "https://example.com/api/%2e%2e/secret"));
     try testing.expect(!urlPatternMatch("https://example.com*", "https://example.com.evil.com"));
+}
+
+test "3-valued MatchResult surfaces eval_error and fails closed on deny rules" {
+    // 1. globMatchFoldResult step-limit overflow -> .eval_error
+    const a300: [300]u8 = @splat('a');
+    const a1000: [1000]u8 = @splat('a');
+    const pat = "*" ++ a300 ++ "b";
+    const txt: []const u8 = &a1000;
+    try testing.expectEqual(MatchResult.eval_error, globMatchFoldResult(pat, txt, false));
+    try testing.expect(!globMatchFold(pat, txt, false));
+
+    // 2. urlPatternMatchResult returns .eval_error for >2048B URL, invalid %, oversized pattern, and bad URLs
+    const a2050: [2050]u8 = @splat('a');
+    const over_url = "https://secret.example.com/" ++ a2050;
+    try testing.expectEqual(MatchResult.eval_error, urlPatternMatchResult("https://secret.example.com/**", over_url));
+    try testing.expectEqual(MatchResult.eval_error, urlPatternMatchResult("https://secret.example.com/**", "https://secret.example.com/%ZZ"));
+    const a1024: [1024]u8 = @splat('a');
+    const over_pat = "https://secret.example.com/" ++ a1024;
+    try testing.expectEqual(MatchResult.eval_error, urlPatternMatchResult(over_pat, "https://secret.example.com/a"));
+    try testing.expectEqual(MatchResult.eval_error, urlPatternMatchResult("not-a-url-pat", "https://secret.example.com/"));
+
+    // 3. Mismatched PatternKind returns .not_matched (never .eval_error)
+    try testing.expectEqual(MatchResult.not_matched, matchPatternResult(.path, "/app/**", "https://example.com/", true, false));
+    try testing.expectEqual(MatchResult.not_matched, matchPatternResult(.url, "https://example.com/**", "/app/x", false, false));
+
+    // 4. Both compiled blob and legacy JSON fail closed when a deny URL evaluation errors!
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const deny_only_scope: CompiledScope = .{
+        .deny = &.{.{ .kind = .url, .text = "https://secret.example.com/**" }},
+    };
+    const scopes = [_]*const CompiledScope{&deny_only_scope};
+    const blob = try encodeCompiledScopes(arena.allocator(), 0, &scopes, true);
+    var blob_ctx = rpc.Ctx.init(testing.io, arena.allocator());
+    blob_ctx.acl_scope_json = blob;
+    try testing.expectEqual(@as(?bool, true), evaluateScope(&blob_ctx, "https://public.example.com/ok", true, null, false));
+    try testing.expectEqual(@as(?bool, false), evaluateScope(&blob_ctx, over_url, true, null, false));
+
+    var legacy_ctx = rpc.Ctx.init(testing.io, arena.allocator());
+    legacy_ctx.acl_scope_json = "[{\"deny\":[{\"url\":\"https://secret.example.com/**\"}]}]";
+    try testing.expectEqual(@as(?bool, true), evaluateScope(&legacy_ctx, "https://public.example.com/ok", true, null, false));
+    try testing.expectEqual(@as(?bool, false), evaluateScope(&legacy_ctx, over_url, true, null, false));
 }

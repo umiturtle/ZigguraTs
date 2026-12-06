@@ -107,6 +107,14 @@ fn tagNonceKind(tag_name: []const u8) TagNonceKind {
     return .none;
 }
 
+fn rawTextCloseTag(tag_name: []const u8) ?[]const u8 {
+    if (std.ascii.eqlIgnoreCase(tag_name, "textarea")) return "</textarea";
+    if (std.ascii.eqlIgnoreCase(tag_name, "title")) return "</title";
+    if (std.ascii.eqlIgnoreCase(tag_name, "xmp")) return "</xmp";
+    if (std.ascii.eqlIgnoreCase(tag_name, "noscript")) return "</noscript";
+    return null;
+}
+
 fn isHtmlSpace(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == 0x0C;
 }
@@ -144,8 +152,8 @@ fn skipOpenTag(input: []const u8, start: usize) usize {
 
 /// Replaces `SCRIPT_NONCE_PLACEHOLDER` and `STYLE_NONCE_PLACEHOLDER` ONLY when they appear as the
 /// exact value of a `nonce="..."` / `nonce='...'` attribute inside `<script>`, `<style>`, or
-/// `<link>` start tags. Placeholders inside comments, script/style bodies, text nodes, or other
-/// tags/attributes are never substituted, preventing nonce exfiltration.
+/// `<link>` start tags. Placeholders inside comments, script/style/rawtext/RCDATA bodies, text
+/// nodes, or other tags/attributes are never substituted, preventing nonce exfiltration.
 pub fn replaceNoncePlaceholders(
     allocator: Allocator,
     input: []const u8,
@@ -180,7 +188,7 @@ pub fn replaceNoncePlaceholders(
             continue;
         }
 
-        // Parse opening tag name (`<script`, `<style`, `<link`).
+        // Parse opening tag name (`<script`, `<style`, `<link`, or HTML5 rawtext/RCDATA tags).
         var cursor = lt + 1;
         if (cursor >= input.len or !std.ascii.isAlphabetic(input[cursor])) {
             aw.writer.writeByte('<') catch return error.OutOfMemory;
@@ -191,10 +199,19 @@ pub fn replaceNoncePlaceholders(
         while (cursor < input.len and (std.ascii.isAlphanumeric(input[cursor]) or input[cursor] == '-')) : (cursor += 1) {}
         const tag_name = input[name_start..cursor];
         const kind = tagNonceKind(tag_name);
+        const tag_delim = cursor >= input.len or isHtmlSpace(input[cursor]) or input[cursor] == '>' or input[cursor] == '/';
 
-        if (kind == .none or (cursor < input.len and !isHtmlSpace(input[cursor]) and input[cursor] != '>' and input[cursor] != '/')) {
+        if (kind == .none or !tag_delim) {
             const tag_end = skipOpenTag(input, cursor);
             aw.writer.writeAll(input[lt..tag_end]) catch return error.OutOfMemory;
+            if (tag_delim) {
+                if (rawTextCloseTag(tag_name)) |close_tag| {
+                    const close_at = findClosingRawTag(input, tag_end, close_tag) orelse input.len;
+                    aw.writer.writeAll(input[tag_end..close_at]) catch return error.OutOfMemory;
+                    i = close_at;
+                    continue;
+                }
+            }
             i = tag_end;
             continue;
         }
@@ -204,7 +221,6 @@ pub fn replaceNoncePlaceholders(
 
         // Write `<tag_name`, then scan attributes inside this start tag only.
         aw.writer.writeAll(input[lt..cursor]) catch return error.OutOfMemory;
-        var self_closing = false;
 
         while (cursor < input.len) {
             const ws_start = cursor;
@@ -221,7 +237,6 @@ pub fn replaceNoncePlaceholders(
             }
             if (input[cursor] == '/' and cursor + 1 < input.len and input[cursor + 1] == '>') {
                 aw.writer.writeAll("/>") catch return error.OutOfMemory;
-                self_closing = true;
                 cursor += 2;
                 break;
             }
@@ -278,8 +293,9 @@ pub fn replaceNoncePlaceholders(
             }
         }
 
-        // Copy raw text bodies of `<script>...</script>` and `<style>...</style>` verbatim.
-        if (!self_closing and (std.ascii.eqlIgnoreCase(tag_name, "script") or std.ascii.eqlIgnoreCase(tag_name, "style"))) {
+        // In HTML5, `<script>` and `<style>` are never self-closing (`<script />` still enters
+        // rawtext state until `</script>`); `<link>` remains a void element.
+        if (std.ascii.eqlIgnoreCase(tag_name, "script") or std.ascii.eqlIgnoreCase(tag_name, "style")) {
             const close_tag = if (std.ascii.eqlIgnoreCase(tag_name, "script")) "</script" else "</style";
             const close_at = findClosingRawTag(input, cursor, close_tag) orelse input.len;
             aw.writer.writeAll(input[cursor..close_at]) catch return error.OutOfMemory;
@@ -515,4 +531,41 @@ test "CSP replaceNoncePlaceholders scopes substitution strictly to script/style/
     try testing.expectEqualStrings(attr_smuggle, smuggle_out);
     try testing.expect(std.mem.indexOf(u8, smuggle_out, "SCR_SECRET") == null);
     try testing.expect(std.mem.indexOf(u8, smuggle_out, "STY_SECRET") == null);
+}
+
+test "CSP replaceNoncePlaceholders blocks HTML5 rawtext/RCDATA and fake self-closing script/style smuggling" {
+    const corpus =
+        \\<textarea title="a>b"><script nonce="__TAURI_SCRIPT_NONCE__"></script><style nonce="__TAURI_STYLE_NONCE__"></style></textarea>
+        \\<TeXtArEa><ScRiPt nonce="__TAURI_SCRIPT_NONCE__"></ScRiPt></tExTaReA>
+        \\<title><script nonce="__TAURI_SCRIPT_NONCE__"></script><link nonce="__TAURI_STYLE_NONCE__"></title>
+        \\<TiTlE><StYlE nonce="__TAURI_STYLE_NONCE__"></StYlE></tItLe>
+        \\<xmp><script nonce="__TAURI_SCRIPT_NONCE__"></script></xmp>
+        \\<XmP><style nonce="__TAURI_STYLE_NONCE__"></style></xMp>
+        \\<noscript><script nonce="__TAURI_SCRIPT_NONCE__"></script><style nonce="__TAURI_STYLE_NONCE__"></style></noscript>
+        \\<NoScRiPt><ScRiPt nonce="__TAURI_SCRIPT_NONCE__"></ScRiPt></nOsCrIpT>
+        \\<script /><script nonce="__TAURI_SCRIPT_NONCE__"></script>
+        \\<ScRiPt/><sCrIpT nonce="__TAURI_SCRIPT_NONCE__"></ScRiPt>
+        \\<style /><style nonce="__TAURI_STYLE_NONCE__"></style>
+        \\<StYlE/><sTyLe nonce="__TAURI_STYLE_NONCE__"></StYlE>
+    ;
+    const out = try replaceNoncePlaceholders(testing.allocator, corpus, "SCR_SECRET", "STY_SECRET");
+    defer testing.allocator.free(out);
+    try testing.expectEqualStrings(corpus, out);
+    try testing.expect(std.mem.indexOf(u8, out, "SCR_SECRET") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "STY_SECRET") == null);
+
+    // `<link>` remains void (so `<link ... />` closes immediately and a following `<script>` IS real),
+    // and valid `<script>` / `<style>` after rawtext elements still receive their nonces.
+    const mixed =
+        \\<textarea><script nonce="__TAURI_SCRIPT_NONCE__"></script></textarea>
+        \\<link rel="stylesheet" nonce="__TAURI_STYLE_NONCE__" href="/a.css" />
+        \\<script nonce="__TAURI_SCRIPT_NONCE__">boot()</script>
+        \\<style nonce="__TAURI_STYLE_NONCE__">body{}</style>
+    ;
+    const mixed_out = try replaceNoncePlaceholders(testing.allocator, mixed, "SCR_SECRET", "STY_SECRET");
+    defer testing.allocator.free(mixed_out);
+    try testing.expect(std.mem.indexOf(u8, mixed_out, "<textarea><script nonce=\"__TAURI_SCRIPT_NONCE__\"></script></textarea>") != null);
+    try testing.expect(std.mem.indexOf(u8, mixed_out, "<link rel=\"stylesheet\" nonce=\"STY_SECRET\" href=\"/a.css\" />") != null);
+    try testing.expect(std.mem.indexOf(u8, mixed_out, "<script nonce=\"SCR_SECRET\">boot()</script>") != null);
+    try testing.expect(std.mem.indexOf(u8, mixed_out, "<style nonce=\"STY_SECRET\">body{}</style>") != null);
 }

@@ -324,7 +324,7 @@ pub const ProtocolRouter = struct {
         const target = classifyUri(req.uri);
         return switch (target.kind) {
             .ipc => self.handleIpc(host, req, target.path),
-            .tauri => protocol_asset.handleTauriAssetWithInjection(self, req, target.path, null, true),
+            .tauri => protocol_asset.handleTauriAssetWithInjection(self, req, target.path, .app_bootstrap, true),
             .asset => protocol_asset.handleFilesystemAsset(self, req, target.path),
             .isolation => self.handleIsolationAsset(req, target.path),
             .unknown => .{
@@ -573,35 +573,26 @@ pub const ProtocolRouter = struct {
         }
 
         const key = self.config.isolation_key.?;
-        const injection = if (protocol_asset.mayResolveToHtml(mapped))
-            (self.renderIsolationInlineScript(scratch, key, req.window_id) orelse return .{
+        const injection_mode: protocol_asset.HtmlInjectionMode = if (protocol_asset.mayResolveToHtml(mapped))
+            .{ .explicit = self.renderIsolationInlineScript(scratch, key, req.window_id) orelse return .{
                 .status_code = 500,
                 .content_type = "text/plain",
                 .body = core.OwnedBytes.static("Isolation Script Error"),
-            })
+            } }
         else
-            null;
-        return protocol_asset.handleTauriAssetWithInjection(self, req, mapped, injection, false);
+            .none;
+        return protocol_asset.handleTauriAssetWithInjection(self, req, mapped, injection_mode, false);
     }
 
     /// Handles `window.__zts.postMessage(...)` from the page using the same Invoke-Key, Origin,
-    /// ACL, and Isolation decryption pipeline as `handleIpc`.
+    /// ACL, and Isolation decryption pipeline as `handleIpc`. Requires an explicit WebView-reported
+    /// `origin` (empty `""` fails closed with `ForbiddenOrigin`) and never trusts page-controlled
+    /// JSON `origin` fields.
     pub fn handlePostMessage(
         self: *const ProtocolRouter,
         host: core.Host,
         window_id: core.WindowId,
-        raw_message: []const u8,
-    ) void {
-        self.handlePostMessageWithOrigin(host, window_id, null, raw_message);
-    }
-
-    /// Like [`handlePostMessage`], with an explicit WebView-reported `origin` (when available from
-    /// the native bridge). Never trusts page-controlled JSON `origin` fields.
-    pub fn handlePostMessageWithOrigin(
-        self: *const ProtocolRouter,
-        host: core.Host,
-        window_id: core.WindowId,
-        origin_override: ?[]const u8,
+        origin: []const u8,
         raw_message: []const u8,
     ) void {
         var scratch_arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -626,7 +617,7 @@ pub const ProtocolRouter = struct {
         var res = self.dispatchAuthorizedIpc(host, .{
             .window_id = window_id,
             .invoke_key = env.__TAURI_INVOKE_KEY__,
-            .origin = origin_override,
+            .origin = origin,
             .cmd_name = env.cmd,
             .body = payload_json,
         });
@@ -705,4 +696,5 @@ fn isUnderIsolationPrefix(prefix: []const u8, canon: []const u8) bool {
 
 test {
     _ = @import("protocol_test.zig");
+    _ = @import("protocol_asset_test.zig");
 }

@@ -39,13 +39,23 @@ pub fn mayResolveToHtml(raw_path: []const u8) bool {
     return web.mime.isHtml(detected);
 }
 
-/// Serves an embedded `tauri://` or `isolation://` asset, rendering `js_bootstrap` lazily only when
-/// the target path can resolve to HTML.
+/// Controls `<head>` script injection for embedded `tauri://` and `isolation://` responses.
+pub const HtmlInjectionMode = union(enum) {
+    /// Never inject any `<head>` snippet (e.g. non-HTML `isolation://` subresources).
+    none,
+    /// Lazily render and inject the app's `window.__TAURI_INTERNALS__` bootstrap when enabled.
+    app_bootstrap,
+    /// Inject an explicit caller-supplied `<head>` snippet (e.g. the isolation iframe script).
+    explicit: []const u8,
+};
+
+/// Serves an embedded `tauri://` or `isolation://` asset, applying `<head>` script injection
+/// strictly according to `injection_mode`.
 pub fn handleTauriAssetWithInjection(
     router: *const protocol.ProtocolRouter,
     req: protocol.IncomingSchemeRequest,
     raw_path: []const u8,
-    explicit_injection: ?[]const u8,
+    injection_mode: HtmlInjectionMode,
     spa_fallback: bool,
 ) protocol.RoutedResponse {
     const catalog = router.config.assets orelse {
@@ -56,18 +66,21 @@ pub fn handleTauriAssetWithInjection(
         };
     };
 
-    const want_bootstrap = explicit_injection == null and router.config.inject_bootstrap_into_html;
-    const likely_html = explicit_injection != null or (want_bootstrap and mayResolveToHtml(raw_path));
+    const want_bootstrap = injection_mode == .app_bootstrap and router.config.inject_bootstrap_into_html;
+    const likely_html = switch (injection_mode) {
+        .none => false,
+        .explicit => true,
+        .app_bootstrap => want_bootstrap and mayResolveToHtml(raw_path),
+    };
 
     var scratch_arena = std.heap.ArenaAllocator.init(router.allocator);
     defer scratch_arena.deinit();
 
-    const head_inject: ?[]const u8 = if (explicit_injection) |exp|
-        exp
-    else if (likely_html)
-        renderBootstrapHeadTag(router, scratch_arena.allocator())
-    else
-        null;
+    const head_inject: ?[]const u8 = switch (injection_mode) {
+        .none => null,
+        .explicit => |exp| exp,
+        .app_bootstrap => if (likely_html) renderBootstrapHeadTag(router, scratch_arena.allocator()) else null,
+    };
 
     var resolved = catalog.resolve(router.allocator, raw_path, .{
         .range_header = req.header("Range"),
@@ -145,6 +158,14 @@ pub fn handleFilesystemAsset(
     };
 
     if (decoded.len == 0 or hasDisallowedPathChars(decoded) or containsDotOrDotDotSegment(decoded)) {
+        return .{
+            .status_code = 403,
+            .content_type = "text/plain; charset=utf-8",
+            .body = core.OwnedBytes.static("Forbidden Path Traversal"),
+        };
+    }
+
+    if (router.config.asset_root_dir != null and isAbsoluteOrDrivePath(decoded)) {
         return .{
             .status_code = 403,
             .content_type = "text/plain; charset=utf-8",
@@ -371,6 +392,13 @@ fn hasDisallowedPathChars(p: []const u8) bool {
         if (b < 0x20 or b == 0x7F) return true;
     }
     return false;
+}
+
+fn isAbsoluteOrDrivePath(p: []const u8) bool {
+    if (p.len == 0) return false;
+    if (std.fs.path.isAbsolute(p)) return true;
+    if (p[0] == '/' or p[0] == '\\') return true;
+    return p.len >= 2 and std.ascii.isAlphabetic(p[0]) and p[1] == ':';
 }
 
 fn containsDotOrDotDotSegment(p: []const u8) bool {

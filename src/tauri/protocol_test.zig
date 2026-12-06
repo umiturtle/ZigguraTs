@@ -405,7 +405,7 @@ test "handlePostMessage enforces ACL, Isolation decryption, and Origin checks id
     }, bound.handler());
 
     // 1. Disallowed native origin -> ForbiddenOrigin (even if JSON attempts to spoof `"origin":"tauri://localhost"`).
-    router.handlePostMessageWithOrigin(
+    router.handlePostMessage(
         rec.host(),
         win,
         "https://evil.example",
@@ -414,7 +414,7 @@ test "handlePostMessage enforces ACL, Isolation decryption, and Origin checks id
     try testing.expect(std.mem.indexOf(u8, lastEval(&rec), "runCallback(2,{\"code\":\"ForbiddenOrigin\"})") != null);
 
     // 2. Unauthorized window (`settings`) -> Forbidden sent to error callback (2).
-    router.handlePostMessageWithOrigin(
+    router.handlePostMessage(
         rec.host(),
         win,
         "tauri://localhost",
@@ -424,7 +424,7 @@ test "handlePostMessage enforces ACL, Isolation decryption, and Origin checks id
 
     // 3. Authorized window (`main`), but plaintext payload in isolation mode -> ForbiddenIsolationEnvelope!
     label = "main";
-    router.handlePostMessageWithOrigin(
+    router.handlePostMessage(
         rec.host(),
         win,
         "tauri://localhost",
@@ -447,16 +447,16 @@ test "handlePostMessage enforces ACL, Isolation decryption, and Origin checks id
     );
     defer testing.allocator.free(full_msg);
 
-    // Missing native origin (`handlePostMessage`) fails closed even when JSON spoofs `"origin"`.
-    router.handlePostMessage(rec.host(), win, full_msg);
+    // Empty native origin fails closed even when JSON spoofs `"origin"`.
+    router.handlePostMessage(rec.host(), win, "", full_msg);
     try testing.expect(std.mem.indexOf(u8, lastEval(&rec), "runCallback(2,{\"code\":\"ForbiddenOrigin\"})") != null);
 
     // Valid native origin succeeds once!
-    router.handlePostMessageWithOrigin(rec.host(), win, "tauri://localhost", full_msg);
+    router.handlePostMessage(rec.host(), win, "tauri://localhost", full_msg);
     try testing.expect(std.mem.indexOf(u8, lastEval(&rec), "runCallback(1,\"postmsg-ok\")") != null);
 
     // 5. Replaying the same postMessage envelope is rejected!
-    router.handlePostMessageWithOrigin(rec.host(), win, "tauri://localhost", full_msg);
+    router.handlePostMessage(rec.host(), win, "tauri://localhost", full_msg);
     try testing.expect(std.mem.indexOf(u8, lastEval(&rec), "runCallback(2,{\"code\":\"ForbiddenIsolationEnvelope\"})") != null);
 }
 

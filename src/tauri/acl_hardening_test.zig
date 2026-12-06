@@ -5,6 +5,7 @@ const testing = std.testing;
 
 const rpc = @import("zts_rpc");
 const acl = @import("acl.zig");
+const acl_scope = @import("acl_scope.zig");
 
 const Policy = acl.Policy;
 const Capability = acl.Capability;
@@ -232,4 +233,70 @@ test "destructive and privileged commands require explicit permissions and are n
     try testing.expect(capAllows("core:default", "plugin:window|set_title"));
     try testing.expect(capAllows("core:default", "plugin:webview|get_all_webviews"));
     try testing.expect(capAllows("store:default", "plugin:store|get"));
+}
+
+test "unscoped allow + deny URL fails closed on >2048B URLs, glob step-limit overflow, and leading-dot wildcards" {
+    // 1. Leading/double-dot wildcard host bypasses are rejected; genuine subdomains match.
+    try testing.expect(!acl.urlPatternMatch("https://*.example.com", "https://.example.com"));
+    try testing.expect(!acl.urlPatternMatch("https://*.example.com", "https://..example.com"));
+    try testing.expect(!acl.urlPatternMatch("https://*.example.com", "https://.a.example.com"));
+    try testing.expect(!acl.urlPatternMatch("https://*.example.com", "https://a..example.com"));
+    try testing.expect(acl.urlPatternMatch("https://*.example.com", "https://sub.example.com"));
+
+    // 2. Unscoped allow + scoped URL deny via Policy.authorizeCall (compiled blob) and legacy JSON.
+    var policy = try Policy.init(testing.allocator, .{
+        .files = &.{.{
+            .file_name = "url-deny.json",
+            .json =
+            \\[
+            \\  {"identifier":"scoped-deny","windows":["main"],"permissions":[
+            \\    {"identifier":"http:allow-fetch","deny":[{"url":"https://secret.example.com/**"}]}
+            \\  ]},
+            \\  {"identifier":"unscoped","windows":["main"],"permissions":["http:allow-fetch"]}
+            \\]
+            ,
+        }},
+    });
+    defer policy.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var ctx = rpc.Ctx.init(testing.io, arena.allocator());
+    ctx.origin = "tauri://localhost";
+    try testing.expect(policy.authorizeCall(&ctx, "plugin:http|fetch", "main"));
+
+    const a2050: [2050]u8 = @splat('a');
+    const over_url = "https://secret.example.com/" ++ a2050;
+    try testing.expect(acl.scopeAllowsUrl(&ctx, "https://public.example.com/ok"));
+    try testing.expect(!acl.scopeAllowsUrl(&ctx, "https://secret.example.com/token"));
+    try testing.expect(!acl.scopeAllowsUrl(&ctx, over_url));
+
+    var legacy_ctx = rpc.Ctx.init(testing.io, arena.allocator());
+    legacy_ctx.acl_scope_json = "[{\"deny\":[{\"url\":\"https://secret.example.com/**\"}]}]";
+    try testing.expect(!acl.scopeAllowsUrl(&legacy_ctx, over_url));
+
+    // 3. globMatchFoldResult step-limit overflow returns .eval_error and fails closed under deny.
+    const a300: [300]u8 = @splat('a');
+    const a1000: [1000]u8 = @splat('a');
+    const evil_lbl = "*" ++ a300 ++ "b";
+    const long_lbl: []const u8 = &a1000;
+    try testing.expectEqual(acl_scope.MatchResult.eval_error, acl_scope.globMatchFoldResult(evil_lbl, long_lbl, false));
+
+    const host_deny_url = "https://" ++ evil_lbl ++ ".example.com/**";
+    const target_host_url = "https://" ++ a1000 ++ ".example.com/secret";
+    var host_deny_json_buf: [1024]u8 = undefined;
+    const host_deny_json = try std.fmt.bufPrint(
+        &host_deny_json_buf,
+        "[{{\"identifier\":\"host-deny\",\"windows\":[\"main\"],\"permissions\":[{{\"identifier\":\"http:allow-fetch\",\"deny\":[{{\"url\":\"{s}\"}}]}}]}},{{\"identifier\":\"broad\",\"windows\":[\"main\"],\"permissions\":[\"http:allow-fetch\"]}}]",
+        .{host_deny_url},
+    );
+    var host_policy = try Policy.init(testing.allocator, .{
+        .files = &.{.{ .file_name = "host-deny.json", .json = host_deny_json }},
+    });
+    defer host_policy.deinit();
+
+    var hctx = rpc.Ctx.init(testing.io, arena.allocator());
+    hctx.origin = "tauri://localhost";
+    try testing.expect(host_policy.authorizeCall(&hctx, "plugin:http|fetch", "main"));
+    try testing.expect(!acl.scopeAllowsUrl(&hctx, target_host_url));
 }
