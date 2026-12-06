@@ -85,8 +85,11 @@ pub const ReplayGuard = struct {
         last_touch: u64 = 0,
     };
 
+    /// Internal spin-lock guarding concurrent replay-window updates.
     lock: std.atomic.Value(u32) = .init(0),
+    /// Monotonic access counter used for LRU eviction when all slots are occupied.
     tick: u64 = 0,
+    /// Fixed table of per-session sliding replay windows.
     slots: [capacity]Slot = @splat(.{}),
 
     /// Computes a collision-resistant 64-bit session tag from `key` and `window_id`.
