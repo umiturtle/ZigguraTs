@@ -195,6 +195,8 @@ pub const SseHub = struct {
     mu: Io.Mutex = .init,
     /// Every connected page, keyed by a handle.
     clients: foundation.HandlePool(*ClientEntry, .sse_client) = .empty,
+    /// Atomic mirror of `clients.count()` updated under `mu` for lock-free fast-path checks.
+    subscriber_count: std.atomic.Value(usize) = .init(0),
     /// Set by `closeAll`; further publishes become no-ops.
     closed: bool = false,
 
@@ -212,6 +214,7 @@ pub const SseHub = struct {
             self.allocator.destroy(entry);
         }
         self.clients.deinit(self.allocator);
+        self.subscriber_count.store(0, .release);
     }
 
     /// One attached client, handed out by `subscribe()`.
@@ -239,6 +242,7 @@ pub const SseHub = struct {
         if (self.closed) return error.Closed;
 
         const id = try self.clients.acquire(self.allocator, entry);
+        self.subscriber_count.store(self.clients.count(), .release);
         return .{ .id = id, .entry = entry };
     }
 
@@ -250,6 +254,7 @@ pub const SseHub = struct {
             defer self.mu.unlock(io);
             if (self.clients.release(id)) |entry| {
                 removed = entry;
+                self.subscriber_count.store(self.clients.count(), .release);
             } else |_| {}
         }
         if (removed) |entry| {
@@ -258,11 +263,15 @@ pub const SseHub = struct {
         }
     }
 
+    /// Returns whether at least one SSE client is currently subscribed without taking `mu`.
+    pub inline fn hasSubscribers(self: *const SseHub) bool {
+        return self.subscriber_count.load(.acquire) > 0;
+    }
+
     /// How many pages are currently connected.
-    pub fn subscriberCount(self: *SseHub, io: Io) u32 {
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        return self.clients.count();
+    pub fn subscriberCount(self: *const SseHub, io: Io) u32 {
+        _ = io;
+        return @intCast(self.subscriber_count.load(.acquire));
     }
 
     /// Enqueues an already-allocated `SharedFrame` to every connected subscriber with ZERO heap
@@ -289,7 +298,7 @@ pub const SseHub = struct {
     /// Broadcasts a pre-formatted SSE frame to every connected subscriber.
     /// Allocates one shared refcounted buffer outside `self.mu`; performs zero allocations under lock.
     pub fn broadcastRawFrame(self: *SseHub, io: Io, frame: []const u8) Allocator.Error!usize {
-        if (self.subscriberCount(io) == 0) return 0;
+        if (!self.hasSubscribers()) return 0;
         const shared = try SharedFrame.create(self.allocator, frame);
         defer shared.release(self.allocator);
         return self.broadcastSharedFrame(io, shared);
@@ -297,7 +306,7 @@ pub const SseHub = struct {
 
     /// Broadcasts a custom SSE event (`event: <event_type>\ndata: ...\n\n`).
     pub fn publishRaw(self: *SseHub, io: Io, event_type: []const u8, data: []const u8) Allocator.Error!usize {
-        if (self.subscriberCount(io) == 0) return 0;
+        if (!self.hasSubscribers()) return 0;
         const shared = try SharedFrame.createFormatted(self.allocator, event_type, data);
         defer shared.release(self.allocator);
         return self.broadcastSharedFrame(io, shared);
@@ -305,7 +314,7 @@ pub const SseHub = struct {
 
     /// Broadcasts a structured `emit` event (`event: emit\ndata: {"event":"...","payload":...}\n\n`).
     pub fn publishEmit(self: *SseHub, io: Io, event_name: []const u8, raw_json_payload: []const u8) Allocator.Error!usize {
-        if (self.subscriberCount(io) == 0) return 0;
+        if (!self.hasSubscribers()) return 0;
         var json_buf: std.ArrayList(u8) = .empty;
         defer json_buf.deinit(self.allocator);
 
@@ -322,7 +331,7 @@ pub const SseHub = struct {
 
     /// Broadcasts an `eval` JavaScript execution command (`event: eval\ndata: {"script":"..."}\n\n`).
     pub fn publishEval(self: *SseHub, io: Io, js_source: []const u8) Allocator.Error!usize {
-        if (self.subscriberCount(io) == 0) return 0;
+        if (!self.hasSubscribers()) return 0;
         var json_buf: std.ArrayList(u8) = .empty;
         defer json_buf.deinit(self.allocator);
 
@@ -337,7 +346,7 @@ pub const SseHub = struct {
 
     /// Broadcasts a window state mutation (e.g. `document.title` update) to browser tabs.
     pub fn publishWindowTitle(self: *SseHub, io: Io, title: []const u8) Allocator.Error!usize {
-        if (self.subscriberCount(io) == 0) return 0;
+        if (!self.hasSubscribers()) return 0;
         var json_buf: std.ArrayList(u8) = .empty;
         defer json_buf.deinit(self.allocator);
 
@@ -370,9 +379,11 @@ pub const SseHub = struct {
 test "SseHub shares one refcounted SharedFrame across subscribers with zero leaks" {
     var hub = SseHub.init(testing.allocator);
     defer hub.deinit();
+    try testing.expect(!hub.hasSubscribers());
 
     const sub1 = try hub.subscribe(testing.io, null);
     const sub2 = try hub.subscribe(testing.io, null);
+    try testing.expect(hub.hasSubscribers());
     try testing.expectEqual(@as(u32, 2), hub.subscriberCount(testing.io));
 
     const n = try hub.publishRaw(testing.io, "telemetry\r\nevil", "line1\r\nline2");
@@ -392,10 +403,12 @@ test "SseHub shares one refcounted SharedFrame across subscribers with zero leak
     // Unsubscribing sub2 while it still has unread queued frames MUST release all unread refs cleanly!
     try testing.expectEqual(@as(usize, 2), try hub.publishRaw(testing.io, "ping", "unread"));
     hub.unsubscribe(testing.io, sub2.id);
+    try testing.expect(hub.hasSubscribers());
     const remaining = sub1.entry.queue.tryPop(testing.io).?;
     try testing.expectEqualStrings("event: ping\ndata: unread\n\n", remaining.bytes());
     remaining.release(testing.allocator);
     hub.unsubscribe(testing.io, sub1.id);
+    try testing.expect(!hub.hasSubscribers());
     try testing.expectEqual(@as(u32, 0), hub.subscriberCount(testing.io));
 }
 

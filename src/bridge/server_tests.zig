@@ -151,13 +151,13 @@ test "BridgeServer DNS rebinding defense rejects untrusted Host on GET /, HEAD /
     try testing.expect(std.mem.indexOf(u8, resp6, "200 OK") != null);
     try testing.expect(std.mem.indexOf(u8, resp6, srv.invokeKey()) != null);
 
-    // 7. HEAD / succeeds with 200 OK and skips HTML bootstrap injection (content-length == raw HTML len).
+    // 7. HEAD / succeeds with 200 OK, matches injected GET Content-Length, and omits body.
     const head_req = try std.fmt.bufPrint(&req_buf, "HEAD / HTTP/1.1\r\nHost: localhost:{d}\r\nConnection: close\r\n\r\n", .{p});
     const resp7 = try sendRawAndReadAll(p, head_req);
     defer testing.allocator.free(resp7);
     try testing.expect(std.mem.indexOf(u8, resp7, "200 OK") != null);
     var cl_buf: [64]u8 = undefined;
-    const expected_cl = try std.fmt.bufPrint(&cl_buf, "content-length: {d}\r\n", .{static_entries[0].bytes.len});
+    const expected_cl = try std.fmt.bufPrint(&cl_buf, "content-length: {d}\r\n", .{static_entries[0].bytes.len + srv.bootstrap_html.len});
     try testing.expect(std.mem.indexOf(u8, resp7, expected_cl) != null);
     try testing.expect(std.mem.indexOf(u8, resp7, srv.invokeKey()) == null);
 }
@@ -523,4 +523,251 @@ test "ipc POST exposes raw body and case-insensitive headers on rpc.Ctx" {
     const expected = "\"trace-7|application/octet-stream|raw-bytes-123\"";
     try testing.expect(std.mem.indexOf(u8, raw, "200 OK") != null);
     try testing.expect(std.mem.indexOf(u8, raw, expected) != null);
+}
+
+fn findHeaderValue(head: []const u8, name: []const u8) ?[]const u8 {
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    _ = lines.next();
+    while (lines.next()) |line| {
+        if (line.len == 0) break;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (std.ascii.eqlIgnoreCase(line[0..colon], name)) {
+            return std.mem.trim(u8, line[colon + 1 ..], " \t");
+        }
+    }
+    return null;
+}
+
+fn expectHeadMatchesGet(
+    port: u16,
+    path: []const u8,
+    extra_headers: []const u8,
+    expected_status: []const u8,
+    expected_body_substr: ?[]const u8,
+    expected_content_range: ?[]const u8,
+) !void {
+    var req_buf: [1024]u8 = undefined;
+    const get_req = try std.fmt.bufPrint(
+        &req_buf,
+        "GET {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n{s}Connection: close\r\n\r\n",
+        .{ path, port, extra_headers },
+    );
+    const get_raw = try sendRawAndReadAll(port, get_req);
+    defer testing.allocator.free(get_raw);
+
+    const head_req = try std.fmt.bufPrint(
+        &req_buf,
+        "HEAD {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n{s}Connection: close\r\n\r\n",
+        .{ path, port, extra_headers },
+    );
+    const head_raw = try sendRawAndReadAll(port, head_req);
+    defer testing.allocator.free(head_raw);
+
+    const get_sep = std.mem.indexOf(u8, get_raw, "\r\n\r\n") orelse return error.InvalidHttpResponse;
+    const head_sep = std.mem.indexOf(u8, head_raw, "\r\n\r\n") orelse return error.InvalidHttpResponse;
+    const get_head = get_raw[0..get_sep];
+    const get_body = get_raw[get_sep + 4 ..];
+    const head_head = head_raw[0..head_sep];
+    const head_body = head_raw[head_sep + 4 ..];
+
+    try testing.expectEqual(@as(usize, 0), head_body.len);
+
+    const get_status_end = std.mem.indexOf(u8, get_head, "\r\n") orelse get_head.len;
+    const head_status_end = std.mem.indexOf(u8, head_head, "\r\n") orelse head_head.len;
+    try testing.expectEqualStrings(expected_status, get_head[0..get_status_end]);
+    try testing.expectEqualStrings(expected_status, head_head[0..head_status_end]);
+
+    const get_cl_str = findHeaderValue(get_head, "content-length") orelse return error.MissingContentLength;
+    const head_cl_str = findHeaderValue(head_head, "content-length") orelse return error.MissingContentLength;
+    try testing.expectEqualStrings(get_cl_str, head_cl_str);
+    const get_cl = try std.fmt.parseInt(usize, get_cl_str, 10);
+    try testing.expectEqual(get_cl, get_body.len);
+
+    if (expected_content_range) |cr| {
+        const get_cr = findHeaderValue(get_head, "content-range") orelse return error.MissingContentRange;
+        const head_cr = findHeaderValue(head_head, "content-range") orelse return error.MissingContentRange;
+        try testing.expectEqualStrings(cr, get_cr);
+        try testing.expectEqualStrings(cr, head_cr);
+    }
+    if (expected_body_substr) |needle| {
+        try testing.expect(std.mem.indexOf(u8, get_body, needle) != null);
+    }
+}
+
+test "BridgeServer HEAD vs GET contract matches status and Content-Length with empty HEAD body" {
+    const html_bytes = "<!doctype html><html><head><title>Contract</title></head><body>hi</body></html>";
+    const js_bytes = "export const version = 42;\n";
+    const media_bytes = "0123456789ABCDEF";
+    const static_entries: []const web.StaticAsset = &.{
+        .{ .path = "/index.html", .bytes = html_bytes },
+        .{ .path = "/assets/app.js", .bytes = js_bytes },
+        .{ .path = "/media/clip.mp4", .bytes = media_bytes },
+    };
+
+    const srv = try BridgeServer.start(testing.allocator, testing.io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .assets = .{ .entries = static_entries },
+    });
+    defer srv.stopAndDeinit();
+
+    const p = srv.port();
+    var hdr_buf: [256]u8 = undefined;
+    const cookie_hdr = try std.fmt.bufPrint(&hdr_buf, "Cookie: {s}={s}\r\n", .{ auth.cookie_name, srv.sessionToken() });
+
+    // 1. HTML with injected bootstrap script
+    try expectHeadMatchesGet(p, "/", cookie_hdr, "HTTP/1.1 200 OK", srv.invokeKey(), null);
+    // 2. Non-HTML static asset
+    try expectHeadMatchesGet(p, "/assets/app.js", cookie_hdr, "HTTP/1.1 200 OK", js_bytes, null);
+    // 3. Range 206 Partial Content + Content-Range
+    const range_hdr = try std.fmt.bufPrint(&hdr_buf, "Cookie: {s}={s}\r\nRange: bytes=4-9\r\n", .{ auth.cookie_name, srv.sessionToken() });
+    try expectHeadMatchesGet(p, "/media/clip.mp4", range_hdr, "HTTP/1.1 206 Partial Content", "456789", "bytes 4-9/16");
+    // 4. 404 fallback (missing extension resource)
+    try expectHeadMatchesGet(p, "/assets/missing.js", cookie_hdr, "HTTP/1.1 404 Not Found", "Not Found", null);
+}
+
+test "BridgeServer falls back idle_timeout_ms == 0 to read_timeout_ms on subsequent Keep-Alive requests" {
+    const static_entries: []const web.StaticAsset = &.{
+        .{ .path = "/ok.txt", .bytes = "ok" },
+    };
+    const srv = try BridgeServer.start(testing.allocator, testing.io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .assets = .{ .entries = static_entries },
+        .read_timeout_ms = 120,
+        .idle_timeout_ms = 0,
+    });
+    defer srv.stopAndDeinit();
+
+    const p = srv.port();
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(p) };
+    const conn = try addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+    defer conn.close(testing.io);
+
+    var wbuf: [256]u8 = undefined;
+    var wr = conn.writer(testing.io, &wbuf);
+    try wr.interface.print("GET /ok.txt HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: keep-alive\r\n\r\n", .{p});
+    try wr.interface.flush();
+
+    // Read complete 1st Keep-Alive response without closing socket.
+    var rbuf: [2048]u8 = undefined;
+    var rd = conn.reader(testing.io, &rbuf);
+    const status_line = try rd.interface.takeDelimiterInclusive('\n');
+    try testing.expect(std.mem.indexOf(u8, status_line, "200 OK") != null);
+
+    var content_len: ?usize = null;
+    while (true) {
+        const line = try rd.interface.takeDelimiterInclusive('\n');
+        const trimmed = std.mem.trimEnd(u8, line, "\r\n");
+        if (trimmed.len == 0) break;
+        if (std.mem.indexOfScalar(u8, trimmed, ':')) |colon| {
+            if (std.ascii.eqlIgnoreCase(trimmed[0..colon], "content-length")) {
+                content_len = try std.fmt.parseInt(usize, std.mem.trim(u8, trimmed[colon + 1 ..], " \t"), 10);
+            }
+        }
+    }
+    var body_buf: [16]u8 = undefined;
+    const cl = content_len.?;
+    try testing.expectEqual(@as(usize, 2), cl);
+    try rd.interface.readSliceAll(body_buf[0..cl]);
+    try testing.expectEqualStrings("ok", body_buf[0..cl]);
+
+    // Stall mid-header on the 2nd request -> read_timeout_ms (120ms) must close the socket.
+    try wr.interface.writeAll("GET /ok.txt HTTP/1.1\r\nHost: 127.0.0.1:");
+    try wr.interface.flush();
+
+    var sink: Io.Writer.Allocating = .init(testing.allocator);
+    defer sink.deinit();
+    _ = rd.interface.streamRemaining(&sink.writer) catch {};
+    try testing.expectEqual(@as(usize, 0), sink.written().len);
+
+    var polls: usize = 0;
+    while (srv.activeConnections() > 0 and polls < 100) : (polls += 1) {
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try testing.expectEqual(@as(usize, 0), srv.activeConnections());
+}
+
+test "BridgeServer rejects duplicate Origin and invoke-key headers on IPC and SSE with 403" {
+    const PingCmds = struct {
+        pub fn ping() []const u8 {
+            return "pong";
+        }
+    };
+    const S = rpc.Schema(.{ .root = PingCmds });
+    var router = S.bind(.{});
+
+    const srv = try BridgeServer.start(testing.allocator, testing.io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .rpc_handler = router.handler(),
+    });
+    defer srv.stopAndDeinit();
+
+    const p = srv.port();
+    var req_buf: [1024]u8 = undefined;
+
+    // Positive control: single valid Origin and single valid invoke key succeed with 200 OK.
+    const ipc_ok = try std.fmt.bufPrint(
+        &req_buf,
+        "POST /__zts_ipc__/ping HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: http://127.0.0.1:{d}\r\nCookie: {s}={s}\r\nTauri-Invoke-Key: {s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        .{ p, p, auth.cookie_name, srv.sessionToken(), srv.invokeKey() },
+    );
+    const r0 = try sendRawAndReadAll(p, ipc_ok);
+    defer testing.allocator.free(r0);
+    try testing.expect(std.mem.indexOf(u8, r0, "200 OK") != null);
+
+    const ipc_dup_origin = try std.fmt.bufPrint(
+        &req_buf,
+        "POST /__zts_ipc__/ping HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: https://evil.example\r\nOrigin: http://127.0.0.1:{d}\r\nCookie: {s}={s}\r\nTauri-Invoke-Key: {s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        .{ p, p, auth.cookie_name, srv.sessionToken(), srv.invokeKey() },
+    );
+    const r1 = try sendRawAndReadAll(p, ipc_dup_origin);
+    defer testing.allocator.free(r1);
+    try testing.expect(std.mem.indexOf(u8, r1, "403 Forbidden") != null);
+
+    const ipc_dup_same_origin = try std.fmt.bufPrint(
+        &req_buf,
+        "POST /__zts_ipc__/ping HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: http://127.0.0.1:{d}\r\nOrigin: http://127.0.0.1:{d}\r\nCookie: {s}={s}\r\nTauri-Invoke-Key: {s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        .{ p, p, p, auth.cookie_name, srv.sessionToken(), srv.invokeKey() },
+    );
+    const r1b = try sendRawAndReadAll(p, ipc_dup_same_origin);
+    defer testing.allocator.free(r1b);
+    try testing.expect(std.mem.indexOf(u8, r1b, "403 Forbidden") != null);
+
+    const ipc_dup_key_same = try std.fmt.bufPrint(
+        &req_buf,
+        "POST /__zts_ipc__/ping HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: http://127.0.0.1:{d}\r\nCookie: {s}={s}\r\nTauri-Invoke-Key: wrong\r\nTauri-Invoke-Key: {s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        .{ p, p, auth.cookie_name, srv.sessionToken(), srv.invokeKey() },
+    );
+    const r2 = try sendRawAndReadAll(p, ipc_dup_key_same);
+    defer testing.allocator.free(r2);
+    try testing.expect(std.mem.indexOf(u8, r2, "403 Forbidden") != null);
+
+    const ipc_dup_key_mixed = try std.fmt.bufPrint(
+        &req_buf,
+        "POST /__zts_ipc__/ping HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: http://127.0.0.1:{d}\r\nCookie: {s}={s}\r\nTauri-Invoke-Key: {s}\r\nX-Zts-Invoke-Key: {s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        .{ p, p, auth.cookie_name, srv.sessionToken(), srv.invokeKey(), srv.invokeKey() },
+    );
+    const r3 = try sendRawAndReadAll(p, ipc_dup_key_mixed);
+    defer testing.allocator.free(r3);
+    try testing.expect(std.mem.indexOf(u8, r3, "403 Forbidden") != null);
+
+    const sse_dup_origin = try std.fmt.bufPrint(
+        &req_buf,
+        "GET /__zts_events__?key={s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: https://evil.example\r\nOrigin: http://127.0.0.1:{d}\r\nCookie: {s}={s}\r\nConnection: close\r\n\r\n",
+        .{ srv.invokeKey(), p, p, auth.cookie_name, srv.sessionToken() },
+    );
+    const r4 = try sendRawAndReadAll(p, sse_dup_origin);
+    defer testing.allocator.free(r4);
+    try testing.expect(std.mem.indexOf(u8, r4, "403 Forbidden") != null);
+
+    const sse_dup_key = try std.fmt.bufPrint(
+        &req_buf,
+        "GET /__zts_events__?key={s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: http://127.0.0.1:{d}\r\nCookie: {s}={s}\r\nTauri-Invoke-Key: {s}\r\nX-Zts-Invoke-Key: {s}\r\nConnection: close\r\n\r\n",
+        .{ srv.invokeKey(), p, p, auth.cookie_name, srv.sessionToken(), srv.invokeKey(), srv.invokeKey() },
+    );
+    const r5 = try sendRawAndReadAll(p, sse_dup_key);
+    defer testing.allocator.free(r5);
+    try testing.expect(std.mem.indexOf(u8, r5, "403 Forbidden") != null);
 }

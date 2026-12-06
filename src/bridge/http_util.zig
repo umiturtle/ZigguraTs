@@ -1,7 +1,7 @@
 //! HTTP Request Parsing & Error Response Helpers (`src/bridge/http_util.zig`).
 //!
 //! Shared internal helpers for `BridgeServer`:
-//! - Single-pass, deduplicated header extraction with duplicate `Host` header detection.
+//! - Single-pass, deduplicated header extraction with duplicate `Host`/`Origin`/invoke-key detection.
 //! - Pre-sized `Content-Length` POST body reading (avoiding geometric arena growth) with bounded
 //!   fallback for chunked requests.
 //! - Standardized fail-closed JSON error responses (`421`, `403`, `404`, `405`, `413`, `400`).
@@ -13,11 +13,16 @@ const http = std.http;
 const testing = std.testing;
 
 const rpc = @import("zts_rpc");
+const web = @import("zts_web");
+
+const auth = @import("auth.zig");
 
 /// Parsed request headers extracted in a single pass with zero duplicate value copies.
 pub const ExtractedHeaders = struct {
     /// `Origin` header value, if present.
     origin: ?[]const u8 = null,
+    /// Set to `true` if more than one `Origin` header was sent (ambiguous origin smuggling indicator).
+    duplicate_origin: bool = false,
     /// `Host` header value, if present.
     host: ?[]const u8 = null,
     /// Set to `true` if more than one `Host` header was sent (request smuggling indicator).
@@ -26,6 +31,8 @@ pub const ExtractedHeaders = struct {
     cookie: ?[]const u8 = null,
     /// `Tauri-Invoke-Key` or `X-Zts-Invoke-Key` header value, if present.
     invoke_key: ?[]const u8 = null,
+    /// Set to `true` if more than one `Tauri-Invoke-Key` or `X-Zts-Invoke-Key` header was sent.
+    duplicate_invoke_key: bool = false,
     /// `Range` header value, if present.
     range: ?[]const u8 = null,
     /// `Accept-Encoding` header value for pre-compressed asset twins.
@@ -33,6 +40,14 @@ pub const ExtractedHeaders = struct {
     /// Every request header (populated only when `collect_all` is true for IPC routes).
     all: []const rpc.HeaderView = &.{},
 };
+
+fn recordUniqueHeader(slot: *?[]const u8, dup_flag: *bool, val: []const u8) void {
+    if (slot.* != null) {
+        dup_flag.* = true;
+    } else {
+        slot.* = val;
+    }
+}
 
 /// Extracts security/routing headers in one pass without duplicating header value slices.
 /// When `collect_all` is `false`, non-routing headers are skipped completely.
@@ -66,17 +81,13 @@ pub fn extractHeaders(
             });
         }
         if (is_origin) {
-            out.origin = val;
+            recordUniqueHeader(&out.origin, &out.duplicate_origin, val);
         } else if (is_host) {
-            if (out.host != null) {
-                out.duplicate_host = true;
-            } else {
-                out.host = val;
-            }
+            recordUniqueHeader(&out.host, &out.duplicate_host, val);
         } else if (is_cookie) {
             out.cookie = val;
         } else if (is_invoke_key) {
-            out.invoke_key = val;
+            recordUniqueHeader(&out.invoke_key, &out.duplicate_invoke_key, val);
         } else if (is_range) {
             out.range = val;
         } else if (is_accept_enc) {
@@ -174,6 +185,51 @@ pub fn respondNoRpcHandler(req: *http.Server.Request) !void {
             .{ .name = "content-type", .value = "application/json" },
             .{ .name = "tauri-response", .value = "error" },
         },
+    });
+}
+
+/// Sends a resolved static/SPA/Range asset response with session cookie issuance and range headers.
+pub fn respondAsset(
+    req: *http.Server.Request,
+    security: *const auth.SecurityState,
+    cookie_hdr: ?[]const u8,
+    asset_resp: web.AssetResponse,
+) !void {
+    var hdr_list: [7]http.Header = undefined;
+    var hdr_count: usize = 0;
+
+    hdr_list[hdr_count] = .{ .name = "content-type", .value = asset_resp.mime_type };
+    hdr_count += 1;
+    hdr_list[hdr_count] = .{ .name = "accept-ranges", .value = "bytes" };
+    hdr_count += 1;
+
+    var cookie_buf: [160]u8 = undefined;
+    if (!security.hasValidSessionCookie(cookie_hdr)) {
+        hdr_list[hdr_count] = .{
+            .name = "set-cookie",
+            .value = security.setCookieHeaderValue(&cookie_buf),
+        };
+        hdr_count += 1;
+    }
+
+    var range_buf: [64]u8 = undefined;
+    if (asset_resp.contentRangeHeader(&range_buf)) |cr_val| {
+        hdr_list[hdr_count] = .{ .name = "content-range", .value = cr_val };
+        hdr_count += 1;
+    }
+    if (asset_resp.content_encoding) |encoding| {
+        hdr_list[hdr_count] = .{ .name = "content-encoding", .value = encoding };
+        hdr_count += 1;
+    }
+    if (asset_resp.vary_accept_encoding) {
+        hdr_list[hdr_count] = .{ .name = "vary", .value = "Accept-Encoding" };
+        hdr_count += 1;
+    }
+
+    const status_enum: http.Status = @fromBackingInt(@intCast(@backingInt(asset_resp.status)));
+    try req.respond(asset_resp.body.slice(), .{
+        .status = status_enum,
+        .extra_headers = hdr_list[0..hdr_count],
     });
 }
 

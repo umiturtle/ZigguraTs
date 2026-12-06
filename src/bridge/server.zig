@@ -2,8 +2,9 @@
 //!
 //! Pure Zig (`std.Io.net` + `std.http.Server`, `link_libc = false`) live transport that serves:
 //! - `GET` / `HEAD` `/*` -> Static/dynamic assets via `zts_web.Assets` with automatic `<head>`
-//!   bootstrap `<script>` injection (skipped on `HEAD`), `HttpOnly; SameSite=Strict` session
-//!   cookie issuance, SPA fallback, and full RFC 9110 `206 Partial Content` / `416` byte ranges.
+//!   bootstrap `<script>` injection (`HEAD` omits body while preserving exact `Content-Length`),
+//!   `HttpOnly; SameSite=Strict` session cookie issuance, SPA fallback, and full RFC 9110
+//!   `206 Partial Content` / `416` byte ranges.
 //! - `POST /__zts_ipc__/<cmd>` -> Multi-layer verified (`Host` + `Origin` + `Cookie` +
 //!   `Tauri-Invoke-Key`) RPC dispatch into `zts_rpc.Handler` (JSON & raw `application/octet-stream`).
 //! - `GET /__zts_events__` -> Authenticated real-time Server-Sent Events (`emit`, `eval`, `window`, custom).
@@ -72,7 +73,8 @@ pub const Config = struct {
     max_connections: usize = default_max_connections,
     /// Maximum milliseconds allowed to read a non-SSE HTTP request head or POST body (`0` disables).
     read_timeout_ms: u32 = default_read_timeout_ms,
-    /// Maximum milliseconds a Keep-Alive socket may remain idle between requests (`0` disables).
+    /// Maximum milliseconds a Keep-Alive socket may remain idle between requests
+    /// (`0` falls back to `read_timeout_ms`).
     idle_timeout_ms: u32 = default_idle_timeout_ms,
     /// Optional domain-specific environment pointer injected into every `rpc.Ctx` (`Ctx.withEnv`).
     env_ptr: ?*anyopaque = null,
@@ -94,6 +96,17 @@ const ConnEntry = struct {
     stream: Io.net.Stream,
     /// Monotonic deadline (`Io.Clock.awake` nanoseconds) watched on Windows (`0` = no deadline).
     deadline_ns: i96 = 0,
+    /// Active watchdog disconnect operations holding a copy of `stream` outside `conn_mu`.
+    io_refs: u32 = 0,
+    /// Set once the worker begins teardown and is waiting for `io_refs == 0` before `stream.close`.
+    closing: bool = false,
+    /// Set once `stopAndDeinit()` has queued an abortive disconnect for this socket.
+    stop_notified: bool = false,
+};
+
+const DisconnectItem = struct {
+    conn_id: foundation.Handle(.bridge_conn),
+    stream: Io.net.Stream,
 };
 
 const RuntimeSnapshot = struct {
@@ -206,15 +219,13 @@ pub const BridgeServer = struct {
             self.stopped = true;
             self.stopping.store(true, .release);
 
-            // 1. Unblock all active SSE client writers AND Keep-Alive readers immediately.
+            // 1. Unblock all active SSE client writers AND Keep-Alive readers outside `conn_mu`.
             self.sse_hub.closeAll(io);
             {
                 self.conn_mu.lockUncancelable(io);
                 defer self.conn_mu.unlock(io);
-                var it = self.active_conns.iterator();
-                while (it.next()) |slot| {
-                    slot.value_ptr.stream.shutdown(io, .both) catch {};
-                }
+                var ignored: ?i96 = null;
+                while (self.disconnectBatch(.shutdown, 0, &ignored)) {}
                 self.deadline_cond.broadcast(io);
             }
 
@@ -363,10 +374,62 @@ pub const BridgeServer = struct {
         if (comptime !has_windows_watchdog) return;
         self.conn_mu.lockUncancelable(self.io);
         if (self.active_conns.getPtr(conn_id)) |entry| {
-            entry.deadline_ns = if (ts) |d| d.raw.nanoseconds else 0;
+            if (!entry.closing) {
+                entry.deadline_ns = if (ts) |d| d.raw.nanoseconds else 0;
+            }
         }
         self.deadline_cond.signal(self.io);
         self.conn_mu.unlock(self.io);
+    }
+
+    fn disconnectBatch(
+        self: *BridgeServer,
+        mode: enum { expired, shutdown },
+        now_ns: i96,
+        earliest_ns: *?i96,
+    ) bool {
+        const io = self.io;
+        var batch: [64]DisconnectItem = undefined;
+        var count: usize = 0;
+
+        var it = self.active_conns.iterator();
+        while (it.next()) |slot| {
+            const entry = slot.value_ptr;
+            if (entry.closing) continue;
+            if (mode == .expired) {
+                const d = entry.deadline_ns;
+                if (d == 0) continue;
+                if (d > now_ns) {
+                    if (earliest_ns.* == null or d < earliest_ns.*.?) earliest_ns.* = d;
+                    continue;
+                }
+            } else if (entry.stop_notified) {
+                continue;
+            }
+
+            entry.deadline_ns = 0;
+            if (mode == .shutdown) entry.stop_notified = true;
+            entry.io_refs += 1;
+            batch[count] = .{ .conn_id = slot.handle, .stream = entry.stream };
+            count += 1;
+            if (count == batch.len) break;
+        }
+        if (count == 0) return false;
+
+        self.conn_mu.unlock(io);
+        for (batch[0..count]) |item| timeout_reader.abortiveDisconnect(io, item.stream);
+        self.conn_mu.lockUncancelable(io);
+
+        var notify_done = false;
+        for (batch[0..count]) |item| {
+            if (self.active_conns.getPtr(item.conn_id)) |entry| {
+                std.debug.assert(entry.io_refs > 0);
+                entry.io_refs -= 1;
+                if (entry.closing and entry.io_refs == 0) notify_done = true;
+            }
+        }
+        if (notify_done) self.conn_done.broadcast(io);
+        return true;
     }
 
     fn deadlineWatchdogLoop(self: *BridgeServer) void {
@@ -377,31 +440,7 @@ pub const BridgeServer = struct {
         while (!self.stopping.load(.acquire)) {
             const now_ns = Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
             var earliest_ns: ?i96 = null;
-
-            var it = self.active_conns.iterator();
-            while (it.next()) |slot| {
-                const d = slot.value_ptr.deadline_ns;
-                if (d == 0) continue;
-                if (d <= now_ns) {
-                    slot.value_ptr.deadline_ns = 0;
-                    // Graceful shutdown (SEND|RECEIVE) sends FIN to the peer without aborting an
-                    // already-pending Windows AFD RECEIVE IRP when the peer stays silent; use an
-                    // abortive disconnect so netReadWindows wakes immediately with ConnectionResetByPeer.
-                    const info: std.os.windows.AFD.PARTIAL_DISCONNECT_INFO = .{
-                        .DisconnectMode = .{ .SEND = true, .RECEIVE = true, .ABORTIVE = true },
-                        .Timeout = -1,
-                    };
-                    _ = io.operate(.{ .device_io_control = .{
-                        .file = .{ .handle = slot.value_ptr.stream.socket.handle, .flags = .{ .nonblocking = false } },
-                        .code = std.os.windows.IOCTL.AFD.PARTIAL_DISCONNECT,
-                        .in = std.mem.asBytes(&info),
-                    } }) catch {
-                        slot.value_ptr.stream.shutdown(io, .both) catch {};
-                    };
-                } else if (earliest_ns == null or d < earliest_ns.?) {
-                    earliest_ns = d;
-                }
-            }
+            if (self.disconnectBatch(.expired, now_ns, &earliest_ns)) continue;
 
             if (earliest_ns) |next_ns| {
                 self.deadline_cond.waitTimeout(io, &self.conn_mu, .{
@@ -475,6 +514,15 @@ pub const BridgeServer = struct {
             {
                 self.conn_mu.lockUncancelable(self.io);
                 defer self.conn_mu.unlock(self.io);
+                if (self.active_conns.getPtr(conn_id)) |entry| {
+                    entry.deadline_ns = 0;
+                    entry.closing = true;
+                    while (true) {
+                        const cur = self.active_conns.getPtr(conn_id) orelse break;
+                        if (cur.io_refs == 0) break;
+                        self.conn_done.waitUncancelable(self.io, &self.conn_mu);
+                    }
+                }
                 _ = self.active_conns.release(conn_id) catch {};
             }
             stream.close(self.io);
@@ -500,7 +548,7 @@ pub const BridgeServer = struct {
             _ = scratch_arena.reset(.{ .retain_with_limit = keepalive_arena_retain_limit });
             const scratch = scratch_arena.allocator();
 
-            const head_timeout_ms = if (first_request) self.config.read_timeout_ms else self.config.idle_timeout_ms;
+            const head_timeout_ms = if (first_request or self.config.idle_timeout_ms == 0) self.config.read_timeout_ms else self.config.idle_timeout_ms;
             self.setConnDeadline(conn_id, net_reader.setTimeoutMs(head_timeout_ms));
 
             var req = http_server.receiveHead() catch return;
@@ -582,7 +630,9 @@ pub const BridgeServer = struct {
             try http_util.respondMethodNotAllowed(req);
             return false;
         }
-        if (!self.security.verifySseRequest(raw_target, hdrs.origin, hdrs.host, hdrs.cookie, hdrs.invoke_key)) {
+        if (hdrs.duplicate_origin or hdrs.duplicate_invoke_key or
+            !self.security.verifySseRequest(raw_target, hdrs.origin, hdrs.host, hdrs.cookie, hdrs.invoke_key))
+        {
             try http_util.respondForbidden(req);
             return false;
         }
@@ -609,7 +659,9 @@ pub const BridgeServer = struct {
         }
 
         // Multi-layer CSRF defense BEFORE allocating/reading a single byte of request body.
-        if (!self.security.verifyIpcRequest(hdrs.origin, hdrs.host, hdrs.cookie, hdrs.invoke_key)) {
+        if (hdrs.duplicate_origin or hdrs.duplicate_invoke_key or
+            !self.security.verifyIpcRequest(hdrs.origin, hdrs.host, hdrs.cookie, hdrs.invoke_key))
+        {
             try http_util.respondForbidden(req);
             return false;
         }
@@ -697,47 +749,12 @@ pub const BridgeServer = struct {
         var asset_resp = try self.config.assets.resolve(scratch, path_only, .{
             .range_header = hdrs.range,
             .spa_fallback = true,
-            .html_head_injection = if (method == .HEAD) null else self.bootstrap_html,
+            .html_head_injection = self.bootstrap_html,
             .accept_encoding = hdrs.accept_encoding,
         });
         defer asset_resp.deinit();
 
-        var hdr_list: [7]http.Header = undefined;
-        var hdr_count: usize = 0;
-
-        hdr_list[hdr_count] = .{ .name = "content-type", .value = asset_resp.mime_type };
-        hdr_count += 1;
-        hdr_list[hdr_count] = .{ .name = "accept-ranges", .value = "bytes" };
-        hdr_count += 1;
-
-        var cookie_buf: [160]u8 = undefined;
-        if (!self.security.hasValidSessionCookie(hdrs.cookie)) {
-            hdr_list[hdr_count] = .{
-                .name = "set-cookie",
-                .value = self.security.setCookieHeaderValue(&cookie_buf),
-            };
-            hdr_count += 1;
-        }
-
-        var range_buf: [64]u8 = undefined;
-        if (asset_resp.contentRangeHeader(&range_buf)) |cr_val| {
-            hdr_list[hdr_count] = .{ .name = "content-range", .value = cr_val };
-            hdr_count += 1;
-        }
-        if (asset_resp.content_encoding) |encoding| {
-            hdr_list[hdr_count] = .{ .name = "content-encoding", .value = encoding };
-            hdr_count += 1;
-        }
-        if (asset_resp.vary_accept_encoding) {
-            hdr_list[hdr_count] = .{ .name = "vary", .value = "Accept-Encoding" };
-            hdr_count += 1;
-        }
-
-        const status_enum: http.Status = @fromBackingInt(@intCast(@backingInt(asset_resp.status)));
-        try req.respond(asset_resp.body.slice(), .{
-            .status = status_enum,
-            .extra_headers = hdr_list[0..hdr_count],
-        });
+        try http_util.respondAsset(req, &self.security, hdrs.cookie, asset_resp);
         return true;
     }
 

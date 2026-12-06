@@ -8,12 +8,36 @@
 //!   deadline expiry without spawning extra threads.
 //! - On Windows, `std.Io.Threaded` returns `error.ConcurrencyUnavailable` for `.net_read`
 //!   timeouts, so `BridgeServer` pairs this reader with a zero-idle-wakeup deadline watchdog that
-//!   unblocks expired sockets via `stream.shutdown(io, .both)`.
+//!   unblocks expired sockets via `abortiveDisconnect(io, stream)`.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const testing = std.testing;
+
+/// Forces an immediate abortive disconnect (`AFD.PARTIAL_DISCONNECT` with `ABORTIVE = true` on
+/// Windows, falling back to `stream.shutdown(io, .both)`) so blocking socket reads wake
+/// immediately without holding `BridgeServer.conn_mu` across kernel I/O.
+pub fn abortiveDisconnect(io: Io, stream: Io.net.Stream) void {
+    if (comptime builtin.os.tag == .windows) {
+        // Graceful shutdown (SEND|RECEIVE) sends FIN to the peer without aborting an
+        // already-pending Windows AFD RECEIVE IRP when the peer stays silent; use an
+        // abortive disconnect so netReadWindows wakes immediately with ConnectionResetByPeer.
+        const info: std.os.windows.AFD.PARTIAL_DISCONNECT_INFO = .{
+            .DisconnectMode = .{ .SEND = true, .RECEIVE = true, .ABORTIVE = true },
+            .Timeout = -1,
+        };
+        _ = io.operate(.{ .device_io_control = .{
+            .file = .{ .handle = stream.socket.handle, .flags = .{ .nonblocking = false } },
+            .code = std.os.windows.IOCTL.AFD.PARTIAL_DISCONNECT,
+            .in = std.mem.asBytes(&info),
+        } }) catch {
+            stream.shutdown(io, .both) catch {};
+        };
+    } else {
+        stream.shutdown(io, .both) catch {};
+    }
+}
 
 /// `std.Io.Reader` adapter over `Io.net.Stream` that enforces an optional monotonic read deadline.
 pub const TimeoutStreamReader = struct {
