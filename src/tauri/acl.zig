@@ -1,4 +1,4 @@
-//! Tauri v2 **ACL** (`capabilities/*.json`) — the security half of .
+//! Tauri v2 **ACL** (`capabilities/*.json`) — capability parser and fail-closed authorizer.
 //!
 //! An existing Tauri app describes *what the frontend may call* in `capabilities/*.json`:
 //!
@@ -17,40 +17,28 @@
 //!
 //! This module parses those files and answers one question — *may `command` run in `window` from
 //! `origin`?* — with **fail-closed** semantics: an unknown command, an unknown permission
-//! identifier, or an unmatched window glob denies the call.
+//! identifier, an untrusted origin, or an unmatched window glob denies the call.
 //!
-//! ## Permission identifiers are generated from the real schema
-//!
-//! Hand-maintained permission tables rot the moment a command is added. [`tableFor`] walks the
-//! `rpc.Schema` at **comptime** and derives the upstream identifiers mechanically:
-//!
-//! | wire command | permission |
-//! |---|---|
-//! | `plugin:fs\|read_text_file` | `fs:allow-read-text-file` |
-//! | `plugin:window\|set_title` | `core:window:allow-set-title` |
-//! | `plugin:menu\|set_as_app_menu` | `core:menu:allow-set-as-app-menu` |
-//!
-//! `core:*` namespaces are the ones merged by `tauri.withCorePlugins`; everything else is a
-//! standalone plugin (`fs`, `dialog`, `clipboard-manager`, …).
-//!
-//! ## Wiring
-//!
-//! ```zig
-//! var policy = try tauri.acl.Policy.init(alloc, io, .{ .files = caps, .inline = cfg.app.security.capabilities });
-//! defer policy.deinit();
-//!
-//! var router = FullSchema.bind(.{ … }).withAuthCtx(policy.context(), tauri.acl.Policy.authorizeCtx);
-//! ```
+//! Scopes are pre-parsed once during [`Policy.init`] into [`acl_scope.CompiledScope`] so
+//! [`Policy.authorizeCall`] executes in a single pass over capabilities and [`scopeVerdict`] avoids
+//! per-request JSON DOM re-parsing.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Io = std.Io;
 const builtin = @import("builtin");
 
 const rpc = @import("zts_rpc");
-const core = @import("zts_core");
 const config_import = @import("config_import.zig");
+const acl_scope = @import("acl_scope.zig");
 
+/// Pre-parsed allow/deny scope rules attached to a permission entry.
+pub const CompiledScope = acl_scope.CompiledScope;
+/// Target domain (`any`, `path`, `url`) for a compiled scope pattern.
+pub const PatternKind = acl_scope.PatternKind;
+/// Single pre-parsed scope glob pattern.
+pub const ScopePattern = acl_scope.ScopePattern;
+
+/// Errors returned while loading or validating capability definitions.
 pub const Error = error{
     OutOfMemory,
     InvalidCapability,
@@ -64,13 +52,13 @@ pub const Error = error{
 
 /// The three desktop platforms a `capabilities/*.json` file can restrict itself to. Parsing accepts
 /// the upstream spellings (`Linux`, `macOS`, `Windows`) case-insensitively.
-pub const Platform = enum {
-    /// Linux (GTK).
-    linux,
-    /// macOS (AppKit).
-    macos,
-    /// Windows (Win32 + WebView2).
-    windows,
+pub const Platform = enum(u8) {
+    /// Linux (GTK, case-sensitive paths).
+    linux = 0,
+    /// macOS (AppKit, ASCII case-folded path scope matching).
+    macos = 1,
+    /// Windows (Win32 + WebView2, ASCII case-folded path scope matching).
+    windows = 2,
 
     /// The platform this binary was built for.
     pub fn current() Platform {
@@ -97,6 +85,11 @@ pub const Platform = enum {
             .windows => "Windows",
         };
     }
+
+    /// Whether default filesystem path scopes on this platform fold ASCII case.
+    pub fn foldsAsciiCase(self: Platform) bool {
+        return self != .linux;
+    }
 };
 
 /// One `permissions[]` entry: `"fs:allow-read-text-file"` or
@@ -104,9 +97,8 @@ pub const Platform = enum {
 pub const Permission = struct {
     /// `fs:allow-read` / `core:window:allow-close` / …
     identifier: []const u8,
-    /// Scope objects attached to this entry (`allow` / `deny` in upstream `Scopes`); kept as JSON
-    /// so `plugin:fs` can interpret them without this module knowing about paths.
-    scope_json: ?[]const u8 = null,
+    /// Pre-parsed allow/deny scope rules (`null` = unscoped permission grant).
+    compiled_scope: ?CompiledScope = null,
 };
 
 /// One `capabilities/*.json` file: which windows/webviews it applies to, which permissions it
@@ -165,8 +157,9 @@ pub const Capability = struct {
     pub fn allows(self: Capability, command: []const u8, window: []const u8, origin: []const u8) bool {
         if (!self.matchesWindow(window)) return false;
         if (!self.matchesOrigin(origin)) return false;
+        const matcher = CommandMatcher.init(command);
         for (self.permissions) |permission| {
-            if (permissionResolves(permission.identifier, command, false)) return true;
+            if (matcher.matchesAllow(permission.identifier)) return true;
         }
         return false;
     }
@@ -175,74 +168,51 @@ pub const Capability = struct {
     pub fn denies(self: Capability, command: []const u8, window: []const u8, origin: []const u8) bool {
         if (!self.matchesWindow(window)) return false;
         if (!self.matchesOrigin(origin)) return false;
+        const matcher = CommandMatcher.init(command);
         for (self.permissions) |permission| {
-            if (permissionResolves(permission.identifier, command, true)) return true;
+            if (matcher.matchesDeny(permission.identifier)) return true;
         }
         return false;
     }
 };
 
-/// `tauri://localhost` / `http(s)://tauri.localhost` / file URLs / `about:` origins count as local.
+/// Returns `true` ONLY for genuine built-in local app origins (`tauri://localhost`,
+/// `asset://localhost`, `http(s)://tauri.localhost`). Empty strings, `file://`, `about:`, `null`,
+/// userinfo (`@`), and hostile authority suffixes (`tauri.localhost.evil`) all return `false`.
 pub fn isLocalOrigin(origin: []const u8) bool {
-    // No origin at all (CLI / in-process calls) counts as local, exactly like Tauri's own IPC.
-    if (origin.len == 0) return true;
+    if (origin.len == 0) return false;
     if (matchesLocalAuthority(origin, "tauri://", "localhost")) return true;
     if (matchesLocalAuthority(origin, "asset://", "localhost")) return true;
     if (matchesLocalAuthority(origin, "http://", "tauri.localhost")) return true;
     if (matchesLocalAuthority(origin, "https://", "tauri.localhost")) return true;
-    return hasPrefixIgnoreCase(origin, "file://") or hasPrefixIgnoreCase(origin, "about:");
-}
-
-fn hasPrefixIgnoreCase(value: []const u8, prefix: []const u8) bool {
-    return value.len >= prefix.len and std.ascii.eqlIgnoreCase(value[0..prefix.len], prefix);
+    return false;
 }
 
 fn matchesLocalAuthority(origin: []const u8, scheme: []const u8, host: []const u8) bool {
     if (!(origin.len >= scheme.len and std.ascii.eqlIgnoreCase(origin[0..scheme.len], scheme))) return false;
-    const authority = origin[scheme.len..];
+    const rest = origin[scheme.len..];
+    const sep_idx = std.mem.indexOfAny(u8, rest, "/#?") orelse rest.len;
+    const authority = rest[0..sep_idx];
+    if (std.mem.indexOfScalar(u8, authority, '@') != null) return false;
     if (authority.len < host.len or !std.ascii.eqlIgnoreCase(authority[0..host.len], host)) return false;
     if (authority.len == host.len) return true;
-    return std.mem.indexOfScalar(u8, "/:#?", authority[host.len]) != null;
+    if (authority[host.len] != ':') return false;
+    const port_str = authority[host.len + 1 ..];
+    if (port_str.len == 0) return false;
+    _ = std.fmt.parseInt(u16, port_str, 10) catch return false;
+    return true;
 }
 
 /// `*` / `?` glob over the whole string (`main`, `plugin-*`, `?ain`). Excessive backtracking
-/// work fails closed so attacker-controlled labels and URL patterns cannot monopolize authorization.
+/// work fails closed so attacker-controlled labels cannot monopolize authorization.
 pub fn globMatch(pattern: []const u8, text: []const u8) bool {
-    var p: usize = 0;
-    var t: usize = 0;
-    var star: ?usize = null;
-    var mark: usize = 0;
-    var steps: usize = 0;
-    while (t < text.len) {
-        steps += 1;
-        if (steps > max_glob_steps) return false;
-        if (p < pattern.len and (pattern[p] == '?' or pattern[p] == text[t])) {
-            p += 1;
-            t += 1;
-        } else if (p < pattern.len and pattern[p] == '*') {
-            star = p;
-            mark = t;
-            p += 1;
-        } else if (star) |s| {
-            p = s + 1;
-            mark += 1;
-            t = mark;
-        } else {
-            return false;
-        }
-    }
-    while (p < pattern.len and pattern[p] == '*') p += 1;
-    return p == pattern.len;
+    return acl_scope.globMatchFold(pattern, text, false);
 }
 
-const max_glob_steps = 65_536;
-
-/// URL patterns follow the same `*` rules as `windows` (upstream uses the URLPattern standard;
-/// `https://*.example.com` is the common case and behaves identically here).
+/// Component-parsed URL pattern matcher (`https://*.example.com`, `https://example.com/api/*`).
+/// Parses scheme, host, port, and normalized path before globbing so `*` never crosses `/`.
 pub fn urlPatternMatch(pattern: []const u8, url: []const u8) bool {
-    const trimmed = std.mem.trimEnd(u8, url, "/");
-    return globMatch(pattern, trimmed) or globMatch(pattern, url) or
-        (std.mem.endsWith(u8, pattern, "*") and std.mem.startsWith(u8, trimmed, std.mem.trimEnd(u8, pattern, "*")));
+    return acl_scope.urlPatternMatch(pattern, url);
 }
 
 // ============================================================================
@@ -251,8 +221,8 @@ pub fn urlPatternMatch(pattern: []const u8, url: []const u8) bool {
 
 /// `plugin:fs|read_text_file` → `fs:allow-read-text-file`.
 ///
-/// Core namespaces (`window`, `event`, `app`, `path`, `resources`, `menu`, `tray`) live under
-/// `core:` because that is where upstream puts them.
+/// Core namespaces (`window`, `webview`, `event`, `app`, `path`, `resources`, `menu`, `tray`)
+/// live under `core:` because that is where upstream puts them.
 pub fn permissionIdFor(wire_command: []const u8, is_core: bool, deny: bool, buffer: []u8) ?[]const u8 {
     const pipe = std.mem.indexOfScalar(u8, wire_command, '|') orelse return null;
     const prefix = wire_command[0..pipe];
@@ -262,11 +232,10 @@ pub fn permissionIdFor(wire_command: []const u8, is_core: bool, deny: bool, buff
     var writer = std.Io.Writer.fixed(buffer);
     const action = if (deny) "deny-" else "allow-";
     if (is_core) {
-        writer.print("core:{s}:{s}{s}", .{ plugin, action, "" }) catch return null;
+        writer.print("core:{s}:{s}", .{ plugin, action }) catch return null;
     } else {
         writer.print("{s}:{s}", .{ plugin, action }) catch return null;
     }
-    // kebab-case the command name (`read_text_file` → `read-text-file`).
     for (name) |c| {
         const c2 = if (c == '_') '-' else c;
         writer.writeAll(&[_]u8{c2}) catch return null;
@@ -282,37 +251,67 @@ fn isCorePlugin(plugin: []const u8) bool {
     return false;
 }
 
-/// Does `identifier` grant (or deny) `command`?
-///
-/// Handles the three shapes a real capability uses: an exact `<plugin>:allow-<cmd>`, a plugin
-/// default (`<plugin>:default`, `core:default`, `core:<plugin>:default`) and an app-level
-/// permission equal to the command name.
-/// Commands that open a new window / webview must be granted explicitly, exactly like upstream
-/// `core:webview:allow-create-webview-window`. `core:default` covers getters only, so importing a
-/// plain `core:default` capability never lets a compromised frontend spawn an unbounded number of
-/// OS windows.
+/// Commands that mutate state, execute code/SQL, access the network/clipboard, terminate the app,
+/// open files/dialogs, or spawn windows/webviews must be granted explicitly and are never implied
+/// by `core:default` or `<plugin>:default`.
 fn requiresExplicitPermission(command: []const u8) bool {
     const explicit = [_][]const u8{
+        // Window & webview lifecycle / arbitrary JS execution / forged events
         "plugin:window|create",
+        "plugin:window|close",
+        "plugin:window|destroy",
+        "plugin:window|emit_window_event",
         "plugin:webview|create_webview_window",
         "plugin:webview|create_webview",
-        // P1: these can execute arbitrary JS, wipe browsing data, forge window events or widen
-        // the `asset://` scope. `core:default` / `fs:default` must never grant them implicitly.
+        "plugin:webview|close",
         "plugin:webview|eval",
         "plugin:webview|clear_all_browsing_data",
-        "plugin:window|emit_window_event",
+        // App termination & data store deletion
+        "plugin:app|exit",
+        "plugin:app|remove_data_store",
+        // Filesystem mutations & asset-scope escalation
         "plugin:fs|asset_scope_add",
         "plugin:fs|asset_scope_remove",
         "plugin:fs|asset_scope_clear",
-        // P2: spawning an external process, stopping the app, claiming a single-instance lock,
-        // clearing persisted data or pushing notifications must all be explicit grants.
+        "plugin:fs|write_file",
+        "plugin:fs|write_text_file",
+        "plugin:fs|remove",
+        "plugin:fs|rename",
+        "plugin:fs|copy_file",
+        "plugin:fs|mkdir",
+        "plugin:fs|create",
+        "plugin:fs|open",
+        "plugin:fs|truncate",
+        "plugin:fs|ftruncate",
+        "plugin:fs|write",
+        // Dialog scope-widening pickers
+        "plugin:dialog|open",
+        "plugin:dialog|save",
+        // External execution, process exit, single-instance lock, persistence & notifications
         "plugin:opener|open_url",
         "plugin:opener|open_path",
         "plugin:process|exit",
         "plugin:single-instance|request_lock",
+        "plugin:single-instance|release",
+        "plugin:store|set",
+        "plugin:store|delete",
         "plugin:store|clear",
+        "plugin:store|save",
         "plugin:log|clear",
         "plugin:notification|notify",
+        "plugin:window-state|save",
+        "plugin:window-state|clear",
+        // Binary self-update, SQL execution, outbound HTTP, and clipboard access
+        "plugin:updater|download_and_install",
+        "plugin:sql|load",
+        "plugin:sql|execute",
+        "plugin:http|fetch",
+        "plugin:http|fetch_send",
+        "plugin:clipboard-manager|read_text",
+        "plugin:clipboard-manager|write_text",
+        "plugin:clipboard-manager|write_html",
+        "plugin:clipboard-manager|write_secret",
+        "plugin:clipboard-manager|clear",
     };
     for (explicit) |c| {
         if (std.mem.eql(u8, command, c)) return true;
@@ -320,35 +319,78 @@ fn requiresExplicitPermission(command: []const u8) bool {
     return false;
 }
 
-fn permissionResolves(identifier: []const u8, command: []const u8, deny: bool) bool {
-    var buf: [160]u8 = undefined;
+/// Precomputed permission identifier match state for a single wire command, avoiding repeated
+/// string formatting inside nested `capabilities × permissions` loops.
+const CommandMatcher = struct {
+    command: []const u8,
+    is_plugin: bool,
+    is_core: bool,
+    requires_explicit: bool,
+    allow_buf: [160]u8 = undefined,
+    allow_len: usize = 0,
+    deny_buf: [160]u8 = undefined,
+    deny_len: usize = 0,
+    plugin_default_buf: [96]u8 = undefined,
+    plugin_default_len: usize = 0,
+    core_default_buf: [104]u8 = undefined,
+    core_default_len: usize = 0,
 
-    const pipe = std.mem.indexOfScalar(u8, command, '|');
-    if (pipe) |split| {
-        const prefix = command[0..split];
-        const plugin = if (std.mem.startsWith(u8, prefix, "plugin:")) prefix["plugin:".len..] else prefix;
-        const is_core = isCorePlugin(plugin);
-
-        if (permissionIdFor(command, is_core, deny, &buf)) |id| {
-            if (std.mem.eql(u8, identifier, id)) return true;
+    fn init(command: []const u8) CommandMatcher {
+        var m: CommandMatcher = .{
+            .command = command,
+            .is_plugin = false,
+            .is_core = false,
+            .requires_explicit = false,
+        };
+        if (std.mem.indexOfScalar(u8, command, '|')) |split| {
+            m.is_plugin = true;
+            const prefix = command[0..split];
+            const plugin = if (std.mem.startsWith(u8, prefix, "plugin:")) prefix["plugin:".len..] else prefix;
+            m.is_core = isCorePlugin(plugin);
+            m.requires_explicit = requiresExplicitPermission(command);
+            if (permissionIdFor(command, m.is_core, false, &m.allow_buf)) |s| m.allow_len = s.len;
+            if (permissionIdFor(command, m.is_core, true, &m.deny_buf)) |s| m.deny_len = s.len;
+            if (!m.requires_explicit) {
+                if (std.fmt.bufPrint(&m.plugin_default_buf, "{s}:default", .{plugin})) |s| {
+                    m.plugin_default_len = s.len;
+                } else |_| {}
+                if (m.is_core) {
+                    if (std.fmt.bufPrint(&m.core_default_buf, "core:{s}:default", .{plugin})) |s| {
+                        m.core_default_len = s.len;
+                    } else |_| {}
+                }
+            }
+        } else {
+            if (std.fmt.bufPrint(&m.allow_buf, "allow-{s}", .{command})) |s| m.allow_len = s.len else |_| {}
+            if (std.fmt.bufPrint(&m.deny_buf, "deny-{s}", .{command})) |s| m.deny_len = s.len else |_| {}
         }
+        return m;
+    }
 
-        // `default` sets: `<plugin>:default`, `core:default`, `core:<plugin>:default`.
-        if (!deny) {
-            if (requiresExplicitPermission(command)) return false;
-            if (std.mem.eql(u8, identifier, std.fmt.bufPrint(&buf, "{s}:default", .{plugin}) catch return false)) return true;
-            if (is_core and std.mem.eql(u8, identifier, std.fmt.bufPrint(&buf, "core:{s}:default", .{plugin}) catch return false)) return true;
-            if (is_core and std.mem.eql(u8, identifier, "core:default")) return true;
-        }
+    fn matchesDeny(self: *const CommandMatcher, identifier: []const u8) bool {
+        if (self.deny_len > 0 and std.mem.eql(u8, identifier, self.deny_buf[0..self.deny_len])) return true;
         return false;
     }
 
-    // Application commands (`""` prefix): the permission is the command name itself, optionally
-    // namespaced as `allow-<command>`.
-    if (deny) return false;
-    if (std.mem.eql(u8, identifier, command)) return true;
-    const allow_name = std.fmt.bufPrint(&buf, "allow-{s}", .{command}) catch return false;
-    return std.mem.eql(u8, identifier, allow_name);
+    fn matchesAllow(self: *const CommandMatcher, identifier: []const u8) bool {
+        if (self.is_plugin) {
+            if (self.allow_len > 0 and std.mem.eql(u8, identifier, self.allow_buf[0..self.allow_len])) return true;
+            if (self.requires_explicit) return false;
+            if (self.plugin_default_len > 0 and std.mem.eql(u8, identifier, self.plugin_default_buf[0..self.plugin_default_len])) return true;
+            if (self.is_core) {
+                if (self.core_default_len > 0 and std.mem.eql(u8, identifier, self.core_default_buf[0..self.core_default_len])) return true;
+                if (std.mem.eql(u8, identifier, "core:default")) return true;
+            }
+            return false;
+        }
+        if (std.mem.eql(u8, identifier, self.command)) return true;
+        return self.allow_len > 0 and std.mem.eql(u8, identifier, self.allow_buf[0..self.allow_len]);
+    }
+};
+
+fn permissionResolves(identifier: []const u8, command: []const u8, deny: bool) bool {
+    const matcher = CommandMatcher.init(command);
+    return if (deny) matcher.matchesDeny(identifier) else matcher.matchesAllow(identifier);
 }
 
 // ============================================================================
@@ -357,14 +399,13 @@ fn permissionResolves(identifier: []const u8, command: []const u8, deny: bool) b
 
 /// The compiled, immutable set of capabilities for one app.
 pub const Policy = struct {
-    /// Arena holding every capability and permission parsed from the config.
+    /// Arena holding every capability and pre-parsed permission scope.
     arena: std.heap.ArenaAllocator,
     /// The parsed capabilities, in declaration order.
     capabilities: []Capability,
-    /// Platform used for `platforms` filtering (injectable so tests cover all 3 OS in one run).
+    /// Platform used for `platforms` filtering and path scope case folding.
     platform: Platform,
-    /// Every permission identifier that actually resolved to a command, for diagnostics
-    /// (`unknown permissions` are reported here so a typo does not silently widen access).
+    /// Every permission identifier that actually resolved to a command, for diagnostics.
     known: []const []const u8 = &.{},
 
     /// Where capabilities come from.
@@ -375,7 +416,7 @@ pub const Policy = struct {
         inline_entries: []const config_import.Config.CapabilityEntry = &.{},
     };
 
-    /// Parses capability files plus inline entries into a policy.
+    /// Parses capability files plus inline entries into a compiled policy.
     pub fn init(backing: Allocator, source: Source) Error!Policy {
         var arena = std.heap.ArenaAllocator.init(backing);
         errdefer arena.deinit();
@@ -384,14 +425,13 @@ pub const Policy = struct {
 
     fn initIn(arena: *std.heap.ArenaAllocator, source: Source) Error!Policy {
         const a = arena.allocator();
+        const default_platform = Platform.current();
         var caps: std.ArrayListUnmanaged(Capability) = .empty;
 
-        // 1. Every capability file (3 accepted shapes: object / array / `{capabilities:[…]}`).
         for (source.files) |file| {
-            try parseCapabilityFile(a, file.json, &caps);
+            try parseCapabilityFile(a, file.json, @backingInt(default_platform), &caps);
         }
 
-        // 2. Inline capabilities from `tauri.conf.json`, plus references resolved by identifier.
         for (source.inline_entries) |entry| {
             switch (entry) {
                 .reference => |id| {
@@ -402,7 +442,7 @@ pub const Policy = struct {
                     if (!found) return error.UnknownCapability;
                 },
                 .inline_json => |value| {
-                    try parseCapabilityValue(a, value, &caps);
+                    try parseCapabilityValue(a, value, @backingInt(default_platform), &caps);
                 },
             }
         }
@@ -410,7 +450,7 @@ pub const Policy = struct {
         return .{
             .arena = arena.*,
             .capabilities = try caps.toOwnedSlice(a),
-            .platform = Platform.current(),
+            .platform = default_platform,
         };
     }
 
@@ -425,7 +465,7 @@ pub const Policy = struct {
         return self.arena.allocator();
     }
 
-    /// Overrides the platform used by `platforms` filtering (tests / cross-OS replays).
+    /// Overrides the platform used by `platforms` filtering and path scope case folding.
     pub fn withPlatform(self: *Policy, platform: Platform) void {
         self.platform = platform;
     }
@@ -436,28 +476,39 @@ pub const Policy = struct {
         // Like upstream Tauri, the internal channel-fetch command is never ACL-gated: it only
         // returns payloads the backend itself queued for an already-authorized `Channel`.
         if (std.mem.startsWith(u8, command, "plugin:__TAURI_CHANNEL__|")) return true;
+
+        const matcher = CommandMatcher.init(command);
         var allowed = false;
         for (self.capabilities) |capability| {
             if (!capability.matchesPlatform(self.platform)) continue;
-            if (capability.denies(command, window, origin)) return false;
-            if (capability.allows(command, window, origin)) allowed = true;
+            if (!capability.matchesWindow(window)) continue;
+            if (!capability.matchesOrigin(origin)) continue;
+            for (capability.permissions) |permission| {
+                if (matcher.matchesDeny(permission.identifier)) return false;
+                if (matcher.matchesAllow(permission.identifier)) allowed = true;
+            }
         }
         return allowed;
     }
 
     /// Like [`allows`] but returns the capability that granted the call (diagnostics / logging).
     pub fn grantingCapability(self: *const Policy, command: []const u8, window: []const u8, origin: []const u8) ?Capability {
+        if (command.len == 0) return null;
+        const matcher = CommandMatcher.init(command);
         var grant: ?Capability = null;
         for (self.capabilities) |capability| {
             if (!capability.matchesPlatform(self.platform)) continue;
-            if (capability.denies(command, window, origin)) return null;
-            if (grant == null and capability.allows(command, window, origin)) grant = capability;
+            if (!capability.matchesWindow(window)) continue;
+            if (!capability.matchesOrigin(origin)) continue;
+            for (capability.permissions) |permission| {
+                if (matcher.matchesDeny(permission.identifier)) return null;
+                if (grant == null and matcher.matchesAllow(permission.identifier)) grant = capability;
+            }
         }
         return grant;
     }
 
-    /// Builds a policy straight from an imported `src-tauri/` directory
-    /// (`tauri.config_import.load`), which is the one-line migration path.
+    /// Builds a policy straight from an imported `src-tauri/` directory (`tauri.config_import.load`).
     pub fn fromImported(backing: Allocator, imported: *const config_import.Imported) Error!Policy {
         return Policy.init(backing, .{
             .files = imported.capabilities,
@@ -470,53 +521,84 @@ pub const Policy = struct {
         return @ptrCast(self);
     }
 
-    /// The `AuthorizeFn` body: resolves the calling window from `core.CallContext`, and — when
-    /// the call is allowed — attaches the **scopes of the permissions that granted it** to the
-    /// request context. Commands consult those scopes through [`scopeAllowsPath`] /
-    /// [`scopeAllowsUrl`]. Without this step a capability like
-    /// `{"identifier":"fs:allow-read","allow":[{"path":"$APPDATA/**"}]}` would grant *every* path.
+    /// The `AuthorizeFn` body: resolves the calling window label and attaches the compiled scopes
+    /// of the granting permissions to `ctx` in a single pass. Headerless in-process calls (no
+    /// transport headers and no origin set) default to `"tauri://localhost"`.
     pub fn authorizeCtx(userdata: ?*anyopaque, ctx: *rpc.Ctx, command: []const u8) bool {
         const self: *Policy = @ptrCast(@alignCast(userdata orelse return false));
-        return self.authorizeCall(ctx, command, windowLabelOf(ctx));
+        const effective_origin = if (ctx.origin.len == 0 and ctx.raw_headers.len == 0)
+            "tauri://localhost"
+        else
+            ctx.origin;
+        return self.authorizeCallWithOrigin(ctx, command, windowLabelOf(ctx), effective_origin);
     }
 
-    /// Authorizes an IPC command for an already-resolved window label and attaches its scopes.
-    /// The protocol adapter uses this when native window ids are resolved outside `rpc.Ctx`.
+    /// Authorizes an IPC command for an already-resolved window label in a single pass and
+    /// attaches the compiled allow/deny scopes to `ctx.acl_scope_json`.
     pub fn authorizeCall(self: *const Policy, ctx: *rpc.Ctx, command: []const u8, window: []const u8) bool {
-        if (!self.allows(command, window, ctx.origin)) return false;
-        ctx.acl_scope_json = self.scopeJsonFor(ctx.scratch, command, window, ctx.origin) catch return false;
-        return true;
+        return self.authorizeCallWithOrigin(ctx, command, window, ctx.origin);
     }
 
-    /// Collects the `scope_json` blobs of every permission that resolved to `command`.
-    /// An **unscoped** grant wins (Tauri semantics: `CommandScope` is empty → no restriction).
-    fn scopeJsonFor(
+    fn authorizeCallWithOrigin(
         self: *const Policy,
-        scratch: Allocator,
+        ctx: *rpc.Ctx,
         command: []const u8,
         window: []const u8,
         origin: []const u8,
-    ) ![]const u8 {
-        var parts: std.ArrayListUnmanaged([]const u8) = .empty;
-        for (self.capabilities) |capability| {
+    ) bool {
+        if (command.len == 0) return false;
+        if (std.mem.startsWith(u8, command, "plugin:__TAURI_CHANNEL__|")) {
+            ctx.acl_scope_json = "";
+            return true;
+        }
+
+        const matcher = CommandMatcher.init(command);
+        var allowed = false;
+        var has_unscoped_allow = false;
+        var scope_stack: [16]*const CompiledScope = undefined;
+        var scope_stack_len: usize = 0;
+        var scope_heap: std.ArrayListUnmanaged(*const CompiledScope) = .empty;
+
+        for (self.capabilities) |*capability| {
             if (!capability.matchesPlatform(self.platform)) continue;
-            if (capability.denies(command, window, origin)) continue;
-            if (!capability.allows(command, window, origin)) continue;
-            for (capability.permissions) |permission| {
-                if (!permissionResolves(permission.identifier, command, false)) continue;
-                if (permission.scope_json == null) return "";
-                try parts.append(scratch, permission.scope_json.?);
+            if (!capability.matchesWindow(window)) continue;
+            if (!capability.matchesOrigin(origin)) continue;
+
+            for (capability.permissions) |*permission| {
+                if (matcher.matchesDeny(permission.identifier)) return false;
+                if (!matcher.matchesAllow(permission.identifier)) continue;
+
+                allowed = true;
+                if (permission.compiled_scope) |*cs| {
+                    if (scope_heap.items.len == 0 and scope_stack_len < scope_stack.len) {
+                        scope_stack[scope_stack_len] = cs;
+                        scope_stack_len += 1;
+                    } else {
+                        if (scope_heap.items.len == 0) {
+                            scope_heap.appendSlice(ctx.scratch, scope_stack[0..scope_stack_len]) catch return false;
+                        }
+                        scope_heap.append(ctx.scratch, cs) catch return false;
+                    }
+                } else {
+                    has_unscoped_allow = true;
+                }
             }
         }
-        if (parts.items.len == 0) return "";
-        var out: std.Io.Writer.Allocating = .init(scratch);
-        try out.writer.writeByte('[');
-        for (parts.items, 0..) |part, i| {
-            if (i > 0) try out.writer.writeByte(',');
-            try out.writer.writeAll(part);
-        }
-        try out.writer.writeByte(']');
-        return out.toOwnedSlice();
+
+        if (!allowed) return false;
+
+        const collected: []const *const CompiledScope = if (scope_heap.items.len > 0)
+            scope_heap.items
+        else
+            scope_stack[0..scope_stack_len];
+
+        ctx.acl_scope_json = acl_scope.encodeCompiledScopes(
+            ctx.scratch,
+            @backingInt(self.platform),
+            collected,
+            has_unscoped_allow,
+        ) catch return false;
+        return true;
     }
 };
 
@@ -524,80 +606,17 @@ pub const Policy = struct {
 // Scope enforcement (called by the owning plugins)
 // ---------------------------------------------------------------------------
 
-/// One element of `allow` / `deny` is a string glob (`"$APPDATA/**"`) or an object carrying a
-/// `path` / `url` string. Returns `null` for shapes this module cannot interpret; unknown shapes are
-/// ignored rather than silently widening access (see `scopeVerdict`).
-fn patternOf(value: std.json.Value) ?[]const u8 {
-    return switch (value) {
-        .string => |s| s,
-        .object => |object| blk: {
-            for ([_][]const u8{ "path", "url" }) |key| {
-                if (object.get(key)) |inner| {
-                    if (inner == .string) break :blk inner.string;
-                }
-            }
-            break :blk null;
-        },
-        else => null,
-    };
-}
-
-/// Capability globs are written with `/` (`**/hello.txt`). A Windows canonical path uses `\`,
-/// so both sides are normalised before matching: the same capability must grant (or deny) the
-/// same file on all three OSes.
-fn normalizeSeparators(allocator: Allocator, text: []const u8) Allocator.Error![]const u8 {
-    if (std.mem.indexOfScalar(u8, text, '\\') == null) return text;
-    const out = try allocator.dupe(u8, text);
-    for (out) |*c| {
-        if (c.* == '\\') c.* = '/';
-    }
-    return out;
-}
-
-/// Runs the allow/deny arrays attached to this call's granting permissions against `target`.
-/// `null` means "no decision" (no scopes attached); `true` means allowed; `false` means blocked.
+/// Runs the allow/deny scopes attached to `ctx` against `target`.
+/// `null` means no scope is attached; `true` means allowed; `false` means blocked.
+/// Folds ASCII case for path scopes on Windows and macOS (and when the authorizing `Policy`
+/// targets `.windows` or `.macos`).
 pub fn scopeVerdict(ctx: *const rpc.Ctx, target: []const u8, is_url: bool) ?bool {
-    if (ctx.acl_scope_json.len == 0) return null;
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, ctx.scratch, ctx.acl_scope_json, .{}) catch return false;
-    if (parsed != .array) return false;
-    const effective_target = if (is_url)
-        target
-    else
-        normalizeSeparators(ctx.scratch, target) catch return false;
+    return acl_scope.evaluateScope(ctx, target, is_url, null, Platform.current().foldsAsciiCase());
+}
 
-    var saw_allow = false;
-    var matched = false;
-    for (parsed.array.items) |entry| {
-        if (entry != .object) continue;
-        const object = entry.object;
-        if (object.get("deny")) |deny| {
-            if (deny == .array) {
-                for (deny.array.items) |item| {
-                    const pattern = patternOf(item) orelse continue;
-                    const hit = if (is_url)
-                        urlPatternMatch(pattern, effective_target)
-                    else
-                        globMatch(normalizeSeparators(ctx.scratch, pattern) catch return false, effective_target);
-                    if (hit) return false;
-                }
-            }
-        }
-        if (object.get("allow")) |allow| {
-            if (allow == .array) {
-                for (allow.array.items) |item| {
-                    const pattern = patternOf(item) orelse continue;
-                    saw_allow = true;
-                    const hit = if (is_url)
-                        urlPatternMatch(pattern, effective_target)
-                    else
-                        globMatch(normalizeSeparators(ctx.scratch, pattern) catch return false, effective_target);
-                    if (hit) matched = true;
-                }
-            }
-        }
-    }
-    if (!saw_allow) return true; // a grant with no allow list imposes no path restriction
-    return matched;
+/// Like [`scopeVerdict`], with an explicit target `platform` for cross-OS policy evaluation.
+pub fn scopeVerdictForPlatform(ctx: *const rpc.Ctx, target: []const u8, is_url: bool, platform: Platform) ?bool {
+    return acl_scope.evaluateScope(ctx, target, is_url, platform.foldsAsciiCase(), platform.foldsAsciiCase());
 }
 
 /// Whether the ACL scopes attached to `ctx` permit this filesystem path.
@@ -610,11 +629,6 @@ pub fn scopeAllowsUrl(ctx: *const rpc.Ctx, url: []const u8) bool {
     return scopeVerdict(ctx, url, true) orelse true;
 }
 
-/// The window label of the current call (`core.CallContext.window_id` → label registry), or `""`
-/// when the caller is not a desktop window (CLI / bridge without a window).
-///
-/// `CallContext` has no label registry, so commands run with the label passed by the host via
-/// `Ctx.origin`-independent `window_label` hook: see `withWindowLabel`.
 var window_label_hook: ?*const fn (*const rpc.Ctx) ?[]const u8 = null;
 
 /// Installs a label resolver used by [`Policy.authorizeCtx`] (call once at startup).
@@ -626,8 +640,6 @@ fn windowLabelOf(ctx: *const rpc.Ctx) []const u8 {
     if (window_label_hook) |resolver| {
         if (resolver(ctx)) |label| return label;
     }
-    // No resolver: fall back to the call context's window id, which the host may put in
-    // `Ctx.origin`-like form. Unknown → empty label (matches only catch-all capabilities).
     return "";
 }
 
@@ -635,31 +647,44 @@ fn windowLabelOf(ctx: *const rpc.Ctx) []const u8 {
 // Parsing
 // ============================================================================
 
-fn parseCapabilityFile(allocator: Allocator, json_text: []const u8, out: *std.ArrayListUnmanaged(Capability)) Error!void {
+fn parseCapabilityFile(
+    allocator: Allocator,
+    json_text: []const u8,
+    default_platform_id: u8,
+    out: *std.ArrayListUnmanaged(Capability),
+) Error!void {
     const value = std.json.parseFromSliceLeaky(std.json.Value, allocator, json_text, .{}) catch
         return error.InvalidCapability;
-    return parseCapabilityValue(allocator, value, out);
+    return parseCapabilityValue(allocator, value, default_platform_id, out);
 }
 
-/// `CapabilityFile`: a single capability object, an array of them, or `{ "capabilities": […] }`.
-fn parseCapabilityValue(allocator: Allocator, value: std.json.Value, out: *std.ArrayListUnmanaged(Capability)) Error!void {
+fn parseCapabilityValue(
+    allocator: Allocator,
+    value: std.json.Value,
+    default_platform_id: u8,
+    out: *std.ArrayListUnmanaged(Capability),
+) Error!void {
     switch (value) {
         .object => |object| {
             if (object.get("capabilities")) |inner| {
                 if (inner != .array) return error.InvalidCapability;
-                for (inner.array.items) |item| try out.append(allocator, try parseCapability(allocator, item));
+                for (inner.array.items) |item| {
+                    try out.append(allocator, try parseCapability(allocator, item, default_platform_id));
+                }
                 return;
             }
-            try out.append(allocator, try parseCapability(allocator, value));
+            try out.append(allocator, try parseCapability(allocator, value, default_platform_id));
         },
         .array => |array| {
-            for (array.items) |item| try out.append(allocator, try parseCapability(allocator, item));
+            for (array.items) |item| {
+                try out.append(allocator, try parseCapability(allocator, item, default_platform_id));
+            }
         },
         else => return error.InvalidCapability,
     }
 }
 
-fn parseCapability(allocator: Allocator, value: std.json.Value) Error!Capability {
+fn parseCapability(allocator: Allocator, value: std.json.Value, default_platform_id: u8) Error!Capability {
     if (value != .object) return error.InvalidCapability;
     const object = value.object;
 
@@ -700,14 +725,10 @@ fn parseCapability(allocator: Allocator, value: std.json.Value) Error!Capability
                 .object => |entry| blk: {
                     const identifier = entry.get("identifier") orelse return error.InvalidCapability;
                     if (identifier != .string) return error.InvalidCapability;
-                    // Anything besides `identifier` (`allow` / `deny` scope objects) is kept
-                    // verbatim so the owning plugin can interpret it.
-                    var buffer: std.Io.Writer.Allocating = .init(allocator);
-                    var stringify: std.json.Stringify = .{ .writer = &buffer.writer, .options = .{} };
-                    stringify.write(item) catch return error.OutOfMemory;
+                    const compiled = try acl_scope.parseCompiledScope(allocator, entry, default_platform_id);
                     break :blk .{
                         .identifier = try allocator.dupe(u8, identifier.string),
-                        .scope_json = buffer.toOwnedSlice() catch return error.OutOfMemory,
+                        .compiled_scope = compiled,
                     };
                 },
                 else => return error.InvalidCapability,
@@ -728,141 +749,7 @@ fn stringList(allocator: Allocator, value: std.json.Value) Error![]const []const
     return out;
 }
 
-// ============================================================================
-// Tests
-// ============================================================================
-
-const testing = std.testing;
-
-fn cap(allocator: Allocator, json_text: []const u8) ![]Capability {
-    var list: std.ArrayListUnmanaged(Capability) = .empty;
-    try parseCapabilityFile(allocator, json_text, &list);
-    return list.toOwnedSlice(allocator);
-}
-
-test "permission identifiers are derived from the wire command (kebab-case, core prefix)" {
-    var buf: [160]u8 = undefined;
-    try testing.expectEqualStrings(
-        "fs:allow-read-text-file",
-        permissionIdFor("plugin:fs|read_text_file", false, false, &buf).?,
-    );
-    try testing.expectEqualStrings(
-        "core:window:allow-set-title",
-        permissionIdFor("plugin:window|set_title", true, false, &buf).?,
-    );
-    try testing.expectEqualStrings(
-        "core:menu:allow-set-as-app-menu",
-        permissionIdFor("plugin:menu|set_as_app_menu", true, false, &buf).?,
-    );
-    try testing.expectEqualStrings(
-        "dialog:deny-open",
-        permissionIdFor("plugin:dialog|open", false, true, &buf).?,
-    );
-    try testing.expect(permissionIdFor("no-pipe", false, false, &buf) == null);
-}
-
-test "capability matching: window globs, platforms, local vs remote" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const caps = try cap(arena.allocator(),
-        \\{
-        \\  "identifier": "main-window",
-        \\  "windows": ["main", "plugin-*"],
-        \\  "platforms": ["linux", "macOS"],
-        \\  "permissions": ["core:default", "fs:allow-read-text-file"]
-        \\}
-    );
-    const capability = caps[0];
-    try testing.expect(capability.matchesWindow("main"));
-    try testing.expect(capability.matchesWindow("plugin-media"));
-    try testing.expect(!capability.matchesWindow("settings"));
-    try testing.expect(capability.matchesPlatform(.linux));
-    try testing.expect(capability.matchesPlatform(.macos));
-    try testing.expect(!capability.matchesPlatform(.windows));
-
-    // Local origins match `local: true`, remote origins need a matching URL pattern.
-    try testing.expect(capability.matchesOrigin("tauri://localhost"));
-    try testing.expect(!capability.matchesOrigin("https://evil.example"));
-    try testing.expect(capability.allows("plugin:fs|read_text_file", "main", "tauri://localhost"));
-    try testing.expect(capability.allows("plugin:window|set_title", "main", "tauri://localhost"));
-    try testing.expect(!capability.allows("plugin:fs|write_file", "main", "tauri://localhost"));
-    try testing.expect(!capability.allows("plugin:fs|read_text_file", "settings", "tauri://localhost"));
-}
-
-test "P0-1: window/webview creation needs an explicit capability, getters stay in core:default" {
-    var buf: [160]u8 = undefined;
-    try testing.expectEqualStrings(
-        "core:webview:allow-create-webview-window",
-        permissionIdFor("plugin:webview|create_webview_window", isCorePlugin("webview"), false, &buf).?,
-    );
-    try testing.expectEqualStrings(
-        "core:window:allow-create",
-        permissionIdFor("plugin:window|create", true, false, &buf).?,
-    );
-
-    // A plain `core:default` capability must NOT be able to create windows.
-    try testing.expect(!permissionResolves("core:default", "plugin:webview|create_webview_window", false));
-    try testing.expect(!permissionResolves("core:webview:default", "plugin:webview|create_webview_window", false));
-    try testing.expect(!permissionResolves("webview:default", "plugin:webview|create_webview_window", false));
-    try testing.expect(!permissionResolves("core:default", "plugin:window|create", false));
-    try testing.expect(!permissionResolves("core:default", "plugin:webview|create_webview", false));
-    // M6-17: the internal channel fetch is reachable without any capability, like upstream.
-    var empty_policy = try Policy.init(testing.allocator, .{});
-    defer empty_policy.deinit();
-    try testing.expect(empty_policy.allows("plugin:__TAURI_CHANNEL__|fetch", "main", "tauri://localhost"));
-    try testing.expect(!empty_policy.allows("plugin:window|close", "main", "tauri://localhost"));
-
-    // The exact upstream permission identifier does grant it; deny still wins.
-    try testing.expect(permissionResolves("core:webview:allow-create-webview-window", "plugin:webview|create_webview_window", false));
-    try testing.expect(permissionResolves("core:window:allow-create", "plugin:window|create", false));
-    try testing.expect(permissionResolves("core:webview:deny-create-webview-window", "plugin:webview|create_webview_window", true));
-
-    // Getters are unchanged: `core:default` still covers them.
-    try testing.expect(permissionResolves("core:default", "plugin:webview|get_all_webviews", false));
-    try testing.expect(permissionResolves("core:default", "plugin:window|get_all_windows", false));
-    try testing.expect(permissionResolves("core:default", "plugin:window|set_title", false));
-}
-
-test "P1: eval, browsing-data, forged events and asset-scope changes need explicit grants" {
-    const dangerous = [_][]const u8{
-        "plugin:webview|eval",
-        "plugin:webview|clear_all_browsing_data",
-        "plugin:window|emit_window_event",
-        "plugin:fs|asset_scope_add",
-        "plugin:fs|asset_scope_remove",
-        "plugin:fs|asset_scope_clear",
-    };
-    for (dangerous) |cmd| {
-        try testing.expect(!permissionResolves("core:default", cmd, false));
-        try testing.expect(!permissionResolves("fs:default", cmd, false));
-        try testing.expect(!permissionResolves("core:webview:default", cmd, false));
-    }
-    // The exact identifier still grants it; a deny identifier still overrides.
-    try testing.expect(permissionResolves("core:webview:allow-eval", "plugin:webview|eval", false));
-    try testing.expect(permissionResolves("fs:allow-asset-scope-add", "plugin:fs|asset_scope_add", false));
-    try testing.expect(permissionResolves("core:webview:deny-eval", "plugin:webview|eval", true));
-    // Ordinary getters / setters stay in `core:default`.
-    try testing.expect(permissionResolves("core:default", "plugin:webview|get_all_webviews", false));
-    try testing.expect(permissionResolves("core:default", "plugin:window|set_title", false));
-    try testing.expect(permissionResolves("core:default", "plugin:window|available_monitors", false));
-}
-
-test "P2: side-effecting optional plugins are not granted by any default set" {
-    const dangerous = [_][]const u8{
-        "plugin:opener|open_url",
-        "plugin:opener|open_path",
-        "plugin:process|exit",
-        "plugin:single-instance|request_lock",
-        "plugin:store|clear",
-        "plugin:log|clear",
-        "plugin:notification|notify",
-    };
-    for (dangerous) |cmd| {
-        try testing.expect(!permissionResolves("core:default", cmd, false));
-        try testing.expect(!permissionResolves("store:default", cmd, false));
-        try testing.expect(!permissionResolves("opener:default", cmd, false));
-    }
-    try testing.expect(permissionResolves("opener:allow-open-url", "plugin:opener|open_url", false));
-    try testing.expect(permissionResolves("store:allow-get", "plugin:store|get", false));
-    try testing.expect(permissionResolves("core:default", "plugin:window|set_title", false));
+test {
+    _ = acl_scope;
+    _ = @import("acl_hardening_test.zig");
 }

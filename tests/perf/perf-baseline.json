@@ -2,7 +2,6 @@
   "boundary-check-server-128k": "succeeded=0 limit=1 detail=128 KiB file_system_inputs message through check_server.Server (Issue #98)",
   "boundary-file-sql-1000-row-update": "elapsed_ms=219 limit=25 detail=1000-row UPDATE on INTEGER PRIMARY KEY table (Issue #94)",
   "boundary-incremental-string-import": "complete=0 limit=1 detail=ImportScanner must ignore @import in string literals (Issue #98)",
-  "boundary-range-read-amplification": "peak_alloc_bytes=1573264 limit=4096 detail=64B Range on 1 MiB file via ProtocolRouter (Issue #90)",
   "idle-wakeup-macos-cocoa": "wakeups=2 limit=1 detail=Cocoa zts_macos_step polls via dateWithTimeIntervalSinceNow (Issue #93)",
   "idle-wakeup-windows-win32": "wakeups=2 limit=1 detail=Win32 MsgWaitForMultipleObjectsEx uses finite 1000ms timeout (Issue #93)",
   "steady-bridge-keepalive": "retained_bytes=1339396 limit=65536 detail=256 KiB burst + 500 small Keep-Alive requests on open conn (Issue #91)",

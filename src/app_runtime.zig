@@ -11,6 +11,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
+const foundation = @import("zts_foundation");
 const core = @import("zts_core");
 const web = @import("zts_web");
 const rpc = @import("zts_rpc");
@@ -98,6 +99,8 @@ pub const DesktopRuntime = struct {
     freeze_prototype: bool = false,
     /// Optional observer used by `zts_runtime_native` (and similar wrappers) to track windows.
     window_observer: WindowObserver = .{},
+    /// Last recorded origin (`"scheme://host[:port]"`) per live `WindowId.toU53()`, freed on close/destroy.
+    window_origins: std.AutoHashMapUnmanaged(u64, []u8) = .empty,
 
     /// Builds the engine, plugins and router, and wires the callbacks between them.
     pub fn create(allocator: Allocator, io: Io, cfg: DesktopConfig) !*DesktopRuntime {
@@ -122,6 +125,7 @@ pub const DesktopRuntime = struct {
             .router = undefined,
             .freeze_prototype = cfg.freeze_prototype,
             .window_observer = .{},
+            .window_origins = .empty,
         };
         self.host_adapter = webview_host.WebviewHost.init(&self.engine);
         self.invoke_key = cfg.invoke_key_override orelse self.invoke_key_storage[0..];
@@ -171,6 +175,9 @@ pub const DesktopRuntime = struct {
         self.engine.setWindowStateHandler(null);
         self.engine.deinit();
         self.plugins.destroy();
+        var orig_it = self.window_origins.valueIterator();
+        while (orig_it.next()) |val| alloc.free(val.*);
+        self.window_origins.deinit(alloc);
         alloc.destroy(self);
     }
 
@@ -237,6 +244,18 @@ pub const DesktopRuntime = struct {
             .init_scripts = &scripts,
         });
         try self.plugins.windows.registerWindow(win_id, spec);
+        errdefer self.plugins.windows.unregisterWindow(win_id);
+
+        var orig_buf: [512]u8 = undefined;
+        const origin_slice = formatOrigin(&orig_buf, spec.initial_url);
+        const owned_origin = try self.allocator.dupe(u8, origin_slice);
+        errdefer self.allocator.free(owned_origin);
+        const gop = try self.window_origins.getOrPut(self.allocator, win_id.toU53());
+        if (gop.found_existing) {
+            self.allocator.free(gop.value_ptr.*);
+        }
+        gop.value_ptr.* = owned_origin;
+
         if (self.window_observer.onOpen) |on_open| on_open(self.window_observer.ctx, win_id, spec);
         return win_id;
     }
@@ -265,6 +284,9 @@ pub const DesktopRuntime = struct {
     fn onWindowClosed(ud: ?*anyopaque, win_id: webview.WindowId) void {
         const self: *DesktopRuntime = @ptrCast(@alignCast(ud.?));
         if (self.window_observer.onClose) |on_close| on_close(self.window_observer.ctx, win_id);
+        if (self.window_origins.fetchRemove(win_id.toU53())) |kv| {
+            self.allocator.free(kv.value);
+        }
         self.plugins.webviews.unregisterWindow(win_id);
         self.plugins.windows.unregisterWindow(win_id);
     }
@@ -329,7 +351,15 @@ pub const DesktopRuntime = struct {
 
     fn onJsMessage(ud: ?*anyopaque, win_id: webview.WindowId, message: []const u8) void {
         const self: *DesktopRuntime = @ptrCast(@alignCast(ud.?));
-        self.router.handlePostMessage(self.host(), win_id, message);
+        var origin_buf: [512]u8 = undefined;
+        const origin: []const u8 = switch (self.engine) {
+            .headless_mock => |m| if (comptime webview.has_headless_mock) blk: {
+                const win = m.windows.getPtr(win_id) orelse break :blk "";
+                break :blk formatOrigin(&origin_buf, win.current_url);
+            } else "",
+            else => self.window_origins.get(win_id.toU53()) orelse "",
+        };
+        self.router.handlePostMessage(self.host(), win_id, origin, message);
     }
 
     /// bridge `zts_webview`'s OS event into `WindowRegistry` without making
@@ -493,6 +523,7 @@ test "P0-1: JS WebviewWindow creation goes through the runtime factory and injec
     const mock = rt.engine.headless_mock;
     const auth_hdrs = [_]webview.HeaderPair{
         .{ .name = "Tauri-Invoke-Key", .value = rt.invoke_key },
+        .{ .name = "Origin", .value = "tauri://localhost" },
     };
 
     // `new WebviewWindow('settings', { width: 640, height: 480, url: 'settings.html' })`
@@ -638,4 +669,124 @@ test "M5-22 ③: tauri.conf.json creation options reach the backend instead of b
     try testing.expect(w.creation.user_agent_hash != 0);
     try testing.expect(w.creation.tabbing_identifier_hash != 0);
     try testing.expect(w.creation.window_effects_hash != 0);
+}
+
+fn formatOrigin(buf: *[512]u8, raw_url: []const u8) []const u8 {
+    if (raw_url.len == 0) return "";
+    const parsed = foundation.url.ParsedUrl.parse(raw_url) catch return "";
+    if (parsed.host.len == 0 or std.mem.indexOfScalar(u8, parsed.host, '@') != null) return "";
+    if (parsed.port) |port| {
+        return std.fmt.bufPrint(buf, "{s}://{s}:{d}", .{ parsed.scheme, parsed.host, port }) catch "";
+    }
+    return std.fmt.bufPrint(buf, "{s}://{s}", .{ parsed.scheme, parsed.host }) catch "";
+}
+
+test "DesktopRuntime postMessage tracks live window origin and fails closed for blank or hostile pages" {
+    const Cmds = struct {
+        pub fn ping() []const u8 {
+            return "pong";
+        }
+        pub fn local_only() []const u8 {
+            return "secret";
+        }
+    };
+    const Schema = tauri.withCorePlugins(rpc.Schema(.{ .root = Cmds }));
+
+    var policy = try tauri.acl.Policy.init(testing.allocator, .{
+        .files = &.{.{
+            .file_name = "acl.json",
+            .json =
+            \\[
+            \\  {"identifier":"local-cap","windows":["*"],"local":true,"permissions":["allow-ping","allow-local_only"]},
+            \\  {"identifier":"remote-cap","windows":["*"],"local":false,"remote":{"urls":["https://remote.example:8443"]},"permissions":["allow-ping"]}
+            \\]
+            ,
+        }},
+    });
+    defer policy.deinit();
+
+    const rt = try DesktopRuntime.create(testing.allocator, testing.io, .{
+        .backend = .headless_mock,
+        .invoke_key_override = "runtime-pm-key",
+        .extra_allowed_origins = &.{"https://remote.example:8443"},
+        .acl_policy = &policy,
+    });
+    defer rt.destroy();
+
+    var bound = Schema.bind(.{
+        .tauri_window = &rt.plugins.windows,
+        .tauri_webview = &rt.plugins.webviews,
+        .tauri_event = &rt.plugins.events,
+        .tauri_path = &rt.plugins.paths,
+        .tauri_app = &rt.plugins.app_state,
+        .tauri_resources = &rt.plugins.resources,
+        .tauri_menu = &rt.plugins.menu_state,
+        .tauri_tray = &rt.plugins.tray_state,
+        .tauri_image = &rt.plugins.image,
+        .tauri_channel = &rt.plugins.channel_queue,
+    });
+    rt.setRpcHandler(bound.handler());
+
+    const mock = rt.engine.headless_mock;
+    const ping_msg =
+        \\{"cmd":"ping","callback":1,"error":2,"__TAURI_INVOKE_KEY__":"runtime-pm-key","origin":"tauri://localhost","payload":{}}
+    ;
+    const local_msg =
+        \\{"cmd":"local_only","callback":1,"error":2,"__TAURI_INVOKE_KEY__":"runtime-pm-key","payload":{}}
+    ;
+
+    // 1. Local window (`tauri://localhost/index.html`) + valid invoke key -> `runCallback(1, ...)` succeeds.
+    const local_win = try rt.openWindow(.{ .label = "main", .initial_url = "tauri://localhost/index.html" });
+    try mock.simulateScriptMessage(local_win, ping_msg);
+    const local_evals = mock.windows.getPtr(local_win).?.evaluated_scripts.items;
+    try testing.expectEqualStrings("window.__TAURI_INTERNALS__.runCallback(1,\"pong\");", local_evals[local_evals.len - 1]);
+
+    // 2. Blank window (`initial_url = ""`) fails closed even with valid invoke key and spoofed JSON `"origin"`.
+    const blank_win = try rt.openWindow(.{ .label = "blank", .initial_url = "" });
+    try mock.simulateScriptMessage(blank_win, ping_msg);
+    const blank_evals = mock.windows.getPtr(blank_win).?.evaluated_scripts.items;
+    try testing.expectEqualStrings(
+        "window.__TAURI_INTERNALS__.runCallback(2,{\"code\":\"ForbiddenOrigin\"});",
+        blank_evals[blank_evals.len - 1],
+    );
+
+    // 3. Navigated remote window (`https://evil.example/`) fails closed despite valid invoke key and spoofed JSON.
+    try rt.host().navigate(local_win, "https://evil.example/");
+    try mock.simulateScriptMessage(local_win, ping_msg);
+    const evil_evals = mock.windows.getPtr(local_win).?.evaluated_scripts.items;
+    try testing.expectEqualStrings(
+        "window.__TAURI_INTERNALS__.runCallback(2,{\"code\":\"ForbiddenOrigin\"});",
+        evil_evals[evil_evals.len - 1],
+    );
+
+    // 4. Allowed remote origin (`extra_allowed_origins` + `remote.urls`) runs permitted commands, blocks local-only.
+    const remote_win = try rt.openWindow(.{ .label = "remote", .initial_url = "https://remote.example:8443/app?v=1" });
+    try mock.simulateScriptMessage(remote_win, ping_msg);
+    {
+        const evals = mock.windows.getPtr(remote_win).?.evaluated_scripts.items;
+        try testing.expectEqualStrings("window.__TAURI_INTERNALS__.runCallback(1,\"pong\");", evals[evals.len - 1]);
+    }
+
+    try mock.simulateScriptMessage(remote_win, local_msg);
+    {
+        const evals = mock.windows.getPtr(remote_win).?.evaluated_scripts.items;
+        try testing.expectEqualStrings(
+            "window.__TAURI_INTERNALS__.runCallback(2,{\"code\":\"Forbidden\"});",
+            evals[evals.len - 1],
+        );
+    }
+
+    // 5. `loadHtml` with base URI updates HeadlessMock origin immediately; closing frees `window_origins`.
+    try mock.loadHtml(remote_win, "<h1>evil</h1>", "https://evil.example/frame");
+    try mock.simulateScriptMessage(remote_win, ping_msg);
+    {
+        const evals = mock.windows.getPtr(remote_win).?.evaluated_scripts.items;
+        try testing.expectEqualStrings(
+            "window.__TAURI_INTERNALS__.runCallback(2,{\"code\":\"ForbiddenOrigin\"});",
+            evals[evals.len - 1],
+        );
+    }
+
+    // Closing one window exercises `onWindowClosed` cleanup; `defer rt.destroy()` exercises teardown cleanup.
+    try rt.host().closeWindow(remote_win);
 }

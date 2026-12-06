@@ -1,8 +1,8 @@
 //! Tauri v2 Wire-Compatible JavaScript Bootstrap Generator (`src/tauri/js_bootstrap.zig`).
 //!
-//! Produces a self-contained (~2.8 KiB) initialization script injected at `AT_DOCUMENT_START`
+//! Produces a self-contained initialization script injected at `AT_DOCUMENT_START`
 //! (via `WebKitUserContentManager` / `WKUserScript` / `AddScriptToExecuteOnDocumentCreated`)
-//! so **unmodified official `@tauri-apps/api` v2 packages** (`core`, `event`, `window`,
+//! so unmodified official `@tauri-apps/api` v2 packages (`core`, `event`, `window`,
 //! `webview`, `dpi`, `path`, `app`) run natively at full speed:
 //!
 //! 1. `window.isTauri = true`
@@ -12,8 +12,8 @@
 //!    - `ipc` & `postMessage` (Custom Protocol `POST ipc://...` with automatic fallback to `window.__ztsPostMessage`)
 //!    - `metadata.{currentWindow, currentWebview}` & `plugins.path.{sep, delimiter}`
 //! 3. `window.__TAURI_EVENT_PLUGIN_INTERNALS__.unregisterListener` + `window.__ztsRegisterEvent` / `window.__ztsDeliverEvent`
-//! 4. Cross-platform frameless drag delegation for BOTH `[data-tauri-drag-region]` (`""`, `"true"`, `"deep"`, `"false"`,
-//!    interactive element exclusion, double-click `internal_toggle_maximize`) AND CSS `-webkit-app-region: drag`.
+//! 4. Cross-platform frameless drag delegation for `[data-tauri-drag-region]` and CSS `-webkit-app-region: drag`
+//!    with guarded `getComputedStyle` access to avoid layout thrashing on normal clicks.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -132,14 +132,15 @@ pub fn renderInlineHtmlTagAlloc(allocator: Allocator, opts: BootstrapOptions) Al
 const bootstrap_body_js =
     \\const TO_IPC = "__TAURI_TO_IPC_KEY__";
     \\const callbacks = new Map();
+    \\const _uidBuf = new Uint32Array(1);
+    \\const _td = typeof TextDecoder !== "undefined" ? new TextDecoder() : null;
     \\let fallbackSeq = 1;
     \\function uid() {
     \\  if (typeof crypto !== "undefined" && crypto.getRandomValues) {
-    \\    const buf = new Uint32Array(1);
     \\    let id = 0;
     \\    do {
-    \\      crypto.getRandomValues(buf);
-    \\      id = buf[0] >>> 0;
+    \\      crypto.getRandomValues(_uidBuf);
+    \\      id = _uidBuf[0] >>> 0;
     \\    } while (id === 0 || callbacks.has(id));
     \\    return id;
     \\  }
@@ -189,13 +190,11 @@ const bootstrap_body_js =
     \\  });
     \\  return { contentType: "application/json", data };
     \\}
-    \\function isolationHook(message) {
-    \\  if (typeof window.__TAURI_ISOLATION_HOOK__ !== "function") return message;
-    \\  const out = window.__TAURI_ISOLATION_HOOK__(message);
-    \\  return out && typeof out === "object" ? out : message;
-    \\}
     \\let isolationFrame = null;
+    \\let isolationPort = null;
     \\let isolationFrameReady = null;
+    \\let isolationReqId = 1;
+    \\const pendingIsolation = new Map();
     \\if (ISOLATION && typeof document !== "undefined") {
     \\  isolationFrameReady = new Promise((resolve, reject) => {
     \\    isolationFrame = document.createElement("iframe");
@@ -203,27 +202,43 @@ const bootstrap_body_js =
     \\    isolationFrame.src = schemeUrl("isolation");
     \\    isolationFrame.setAttribute("sandbox", "allow-scripts");
     \\    isolationFrame.style.display = "none";
-    \\    isolationFrame.onload = resolve;
+    \\    isolationFrame.onload = () => {
+    \\      try {
+    \\        const channel = new MessageChannel();
+    \\        isolationPort = channel.port1;
+    \\        isolationPort.onmessage = (event) => {
+    \\          const res = event.data;
+    \\          if (res && res.type === "ready") {
+    \\            resolve(isolationPort);
+    \\            return;
+    \\          }
+    \\          if (!res || typeof res.id !== "number") return;
+    \\          const pending = pendingIsolation.get(res.id);
+    \\          if (!pending) return;
+    \\          pendingIsolation.delete(res.id);
+    \\          if (typeof res.payload === "string") pending.resolve(res.payload);
+    \\          else pending.reject(new Error(res.error || "IsolationEncryptionFailed"));
+    \\        };
+    \\        isolationPort.onmessageerror = () => {
+    \\          for (const [, p] of pendingIsolation) p.reject(new Error("IsolationEncryptionFailed"));
+    \\          pendingIsolation.clear();
+    \\        };
+    \\        isolationFrame.contentWindow.postMessage({ type: "init" }, "*", [channel.port2]);
+    \\      } catch (_) {
+    \\        reject(new Error("IsolationFrameUnavailable"));
+    \\      }
+    \\    };
     \\    isolationFrame.onerror = () => reject(new Error("IsolationFrameUnavailable"));
     \\    (document.documentElement || document).appendChild(isolationFrame);
     \\  });
     \\}
-    \\async function isolationEncrypt(data) {
+    \\async function isolationEncrypt(cmd, data) {
     \\  if (!isolationFrameReady) throw new Error("IsolationFrameUnavailable");
-    \\  await isolationFrameReady;
+    \\  const port = await isolationFrameReady;
     \\  return new Promise((resolve, reject) => {
-    \\    const channel = new MessageChannel();
-    \\    channel.port1.onmessage = (event) => {
-    \\      const result = event.data;
-    \\      channel.port1.close();
-    \\      if (!result || typeof result.payload !== "string") {
-    \\        reject(new Error("IsolationEncryptionFailed"));
-    \\        return;
-    \\      }
-    \\      resolve(result.payload);
-    \\    };
-    \\    channel.port1.onmessageerror = () => reject(new Error("IsolationEncryptionFailed"));
-    \\    isolationFrame.contentWindow.postMessage({ data }, "*", [channel.port2]);
+    \\    const id = isolationReqId++;
+    \\    pendingIsolation.set(id, { resolve, reject });
+    \\    port.postMessage({ id, cmd, data });
     \\  });
     \\}
     \\let customProtocolFailed = false;
@@ -240,10 +255,9 @@ const bootstrap_body_js =
     \\  }
     \\}
     \\function sendIpcMessage(message) {
-    \\  const msg = isolationHook(message);
-    \\  const { cmd, callback, error, options } = msg;
+    \\  const { cmd, callback, error, options } = message;
     \\  if (!customProtocolFailed) {
-    \\    const { contentType, data } = processIpcPayload(msg.payload);
+    \\    const { contentType, data } = processIpcPayload(message.payload);
     \\    const headers = new Headers((options && options.headers) || {});
     \\    headers.set("Content-Type", contentType);
     \\    headers.set("Tauri-Callback", String(callback));
@@ -270,7 +284,7 @@ const bootstrap_body_js =
     \\        }
     \\      );
     \\    if (ISOLATION) {
-    \\      isolationEncrypt(data).then(post, () => {
+    \\      isolationEncrypt(cmd, data).then(post, () => {
     \\        runCallback(error, { code: "IsolationEncryptionFailed" });
     \\      });
     \\    } else {
@@ -285,7 +299,7 @@ const bootstrap_body_js =
     \\      cmd,
     \\      callback,
     \\      error,
-    \\      payload: msg.payload,
+    \\      payload: message.payload,
     \\      __TAURI_INVOKE_KEY__: KEY
     \\    });
     \\  }
@@ -315,7 +329,7 @@ const bootstrap_body_js =
     \\      : ArrayBuffer.isView(buf)
     \\        ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
     \\        : new Uint8Array(buf || []);
-    \\    const message = kind === "json" ? JSON.parse(new TextDecoder().decode(bytes)) : bytes;
+    \\    const message = kind === "json" ? JSON.parse(_td ? _td.decode(bytes) : new TextDecoder().decode(bytes)) : bytes;
     \\    runCallback(channelId, { index, message });
     \\  });
     \\}
@@ -394,12 +408,38 @@ const bootstrap_body_js =
     \\    ROLES.has(el.getAttribute("role"))
     \\  );
     \\}
+    \\let _appRegionCss = false;
+    \\let _appRegionSheetCount = -1;
+    \\function docUsesAppRegionCss() {
+    \\  const sheets = document.styleSheets;
+    \\  const len = sheets ? sheets.length : 0;
+    \\  if (len === _appRegionSheetCount) return _appRegionCss;
+    \\  _appRegionSheetCount = len;
+    \\  _appRegionCss = false;
+    \\  for (let i = 0; i < len; i++) {
+    \\    let rules;
+    \\    try { rules = sheets[i].cssRules; } catch (_) { continue; }
+    \\    if (!rules) continue;
+    \\    for (let j = 0; j < rules.length; j++) {
+    \\      const txt = rules[j].cssText;
+    \\      if (txt && txt.indexOf("app-region") !== -1) {
+    \\        _appRegionCss = true;
+    \\        return true;
+    \\      }
+    \\    }
+    \\  }
+    \\  return false;
+    \\}
     \\function isDragTarget(path) {
+    \\  const checkCss = typeof getComputedStyle === "function" && docUsesAppRegionCss();
     \\  for (const el of path) {
     \\    if (!(el instanceof HTMLElement)) continue;
     \\    const attr = el.getAttribute(ATTR);
     \\    if (attr === "false") return false;
-    \\    if (typeof getComputedStyle === "function") {
+    \\    const inlineReg = el.style ? el.style.webkitAppRegion : "";
+    \\    if (inlineReg === "no-drag") return false;
+    \\    if (inlineReg === "drag" && !isClickable(el)) return true;
+    \\    if (checkCss) {
     \\      const reg = getComputedStyle(el).webkitAppRegion;
     \\      if (reg === "no-drag") return false;
     \\      if (reg === "drag" && !isClickable(el)) return true;
@@ -482,16 +522,21 @@ test "isolation iframe URL uses isolation://localhost/ on POSIX and http://isola
     }
 }
 
-test "channelFetch invokes plugin:__TAURI_CHANNEL__|fetch" {
+test "channelFetch invokes plugin:__TAURI_CHANNEL__|fetch and reuses hoisted _td and _uidBuf" {
     const script = try renderScriptAlloc(testing.allocator, .{ .invoke_key = "k" });
     defer testing.allocator.free(script);
+    try testing.expect(std.mem.indexOf(u8, script, "const _uidBuf = new Uint32Array(1);") != null);
+    try testing.expect(std.mem.indexOf(u8, script, "const _td = typeof TextDecoder") != null);
     try testing.expect(std.mem.indexOf(u8, script, "function channelFetch(channelId, index, fetchId, kind)") != null);
     try testing.expect(std.mem.indexOf(u8, script, "\"plugin:__TAURI_CHANNEL__|fetch\"") != null);
     try testing.expect(std.mem.indexOf(u8, script, "\"Tauri-Channel-Id\"") != null);
     try testing.expect(std.mem.indexOf(u8, script, "  channelFetch,\n") != null);
+    // `getComputedStyle` is guarded behind stylesheet detection to prevent layout thrashing on clicks.
+    try testing.expect(std.mem.indexOf(u8, script, "docUsesAppRegionCss()") != null);
+    try testing.expect(std.mem.indexOf(u8, script, "if (checkCss)") != null);
 }
 
-test "isolation bootstrap mounts a sandboxed iframe and keeps the key and WebCrypto out of the app realm" {
+test "isolation bootstrap mounts a sandboxed iframe with persistent MessagePort and keeps key/hook out of app realm" {
     const key_hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
     const script = try renderScriptAlloc(testing.allocator, .{
         .invoke_key = "invoke-secret",
@@ -503,16 +548,20 @@ test "isolation bootstrap mounts a sandboxed iframe and keeps the key and WebCry
     try testing.expect(std.mem.indexOf(u8, script, "id = \"__tauri_isolation__\"") != null);
     try testing.expect(std.mem.indexOf(u8, script, "isolationFrame.src = schemeUrl(\"isolation\");") != null);
     try testing.expect(std.mem.indexOf(u8, script, "setAttribute(\"sandbox\", \"allow-scripts\")") != null);
-    try testing.expect(std.mem.indexOf(u8, script, "new MessageChannel()") != null);
-    try testing.expect(std.mem.indexOf(u8, script, "contentWindow.postMessage") != null);
-    try testing.expect(std.mem.indexOf(u8, script, "__TAURI_ISOLATION_HOOK__") != null);
+    // Single persistent MessageChannel created in onload, reused via port.postMessage per call.
+    const ch_idx = std.mem.indexOf(u8, script, "new MessageChannel()").?;
+    const enc_idx = std.mem.indexOf(u8, script, "async function isolationEncrypt(cmd, data)").?;
+    try testing.expect(ch_idx < enc_idx);
+    try testing.expect(std.mem.indexOfPos(u8, script, enc_idx, "new MessageChannel()") == null);
+    try testing.expect(std.mem.indexOfPos(u8, script, enc_idx, "port.postMessage({ id, cmd, data });") != null);
+    // Neither WebCrypto, the AES key, nor the isolation hook lives in the untrusted app page.
     try testing.expect(std.mem.indexOf(u8, script, "crypto.subtle") == null);
     try testing.expect(std.mem.indexOf(u8, script, key_hex) == null);
+    try testing.expect(std.mem.indexOf(u8, script, "__TAURI_ISOLATION_HOOK__") == null);
     try testing.expect(std.mem.indexOf(u8, script, "IsolationTransportUnavailable") != null);
 
     const plain = try renderScriptAlloc(testing.allocator, .{ .invoke_key = "invoke-secret" });
     defer testing.allocator.free(plain);
     try testing.expect(std.mem.indexOf(u8, plain, "ISOLATION=false") != null);
-    // The shared bootstrap contains the isolated branch, but its false guard must keep it inert.
     try testing.expect(std.mem.indexOf(u8, plain, "if (ISOLATION && typeof document") != null);
 }
