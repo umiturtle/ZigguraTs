@@ -26,13 +26,13 @@
 ## 2. 現在の進捗チェックポイント（Context Reset 復元用）
 
 - **完了したこと**:
-  - `src/tauri/fs/scope.zig` (794行): `defaultCaseInsensitive` / `pathEqlCase` / `allowsPathCase` (Windows + macOS APFS)、O(K+D) `canonicalizeNormalizedAlloc`、`insertOrUpgradeRoot` 重複排除、`PinnedParent`（`canonical` 保持 + Windows `winPathMatches` / `verifyWinDirHandle` / `verifyWinFileFinalPath` で capability ACL 回避防止 + dangling symlink 0バイト残留ノート + POSIX `.NOFOLLOW` `opts.permissions.toMode()` 反映とコメント追記）、TOCTOU/APFS/dedup/loop/`winPathMatches` 単体テスト追加。
+  - `src/tauri/fs/scope.zig` (799行): `defaultCaseInsensitive` / `pathEqlCase` / `allowsPathCase` (Windows + macOS APFS)、O(K+D) `canonicalizeNormalizedAlloc`、`insertOrUpgradeRoot` 重複排除、`PinnedParent`（`canonical` 保持 + Windows `winPathMatches` / `verifyWinDirHandle` / `verifyWinFileFinalPath` で capability ACL 回避防止 + dangling symlink 0バイト残留ノート + POSIX `.NOFOLLOW` `opts.permissions.toMode()` 反映とコメント追記）、`createDirPathPinned` の未作成親ディレクトリに対する `self.allowsCanonical(comp_prefix)` 検査追加、TOCTOU/APFS/dedup/loop/`winPathMatches`/スコープ外親ディレクトリ拒否単体テスト追加。
   - `src/tauri/fs/commands.zig` (1127行、旧1148行): `FileHandle.path` / `allocator` / `appendMode` 削除、全 `plugin:fs|*` コマンドを FD-pinned 経路へ統一、`read_dir` の `hasRecursiveRootCovering` 高速化、`dirSize` の非再帰ルート配下 `.file` スコープ検査 + `std.math.add` オーバーフロー保護、`Commands.open()` の `insertFileHandle` 前 `pos` 解決 + `errdefer file.close` による `rid` リーク防止、各種テスト追加。
   - `src/tauri/asset_scope.zig` (619行): `serializeGlobsAlloc` / `serializeGlobsFilteredAlloc`、`add`/`remove` の先行永続化（persist-before-mutate: `mu` 解放で `writeAtomic` 実行し成功後のみ確定）、`clear` で `persist_mu` 保持下メモリクリア、`list` の文字列 deep-copy + `freeList`、`restore` の非文字列/長さ不正要素を `CorruptPersistFile` 拒否（事前バリデーション時は `mu` 非ロック）、並行 `allows`+`list` テスト追加。
   - `src/tauri/path.zig` (669行): `resolveBaseAlloc` 遅延単一解決、`resolveWithStyle` O(K) 逆順絶対パス走査 + 単一バッファ正規化、3 件のテスト追加。
-  - PR #110 指摘事項 9 件（High #1〜#3, Medium #4〜#6, Low #7〜#9）対応完了。`x86_64-windows-gnu` および `aarch64-macos` クロスコンパイル検査（`--test-no-exec`）、`scripts/gate.sh`（`ALL GATES PASSED`）、`python3 scripts/check-os-boundary.py --strict`（`OK os-boundary findings=0 known=0`）すべて通過。
+  - PR #110 指摘事項（High #1〜#3, Medium #4〜#6, Low #7〜#9 および `createDirPathPinned` スコープ外親作成防止）対応完了。`x86_64-windows-gnu` および `aarch64-macos` クロスコンパイル検査（`--test-no-exec`）、`scripts/gate.sh`（`ALL GATES PASSED`）、`python3 scripts/check-os-boundary.py --strict`（`OK os-boundary findings=0 known=0`）すべて通過。
 - **作業中・直前の状態**:
-  - PR #110 指摘対応コミットを作成し、独立クロスレビュー（`zts-reviewer`）再実施後に Push / PR コメント / 3 OS CI 監視へ進む。
+  - `createDirPathPinned` 修正コミットを作成し、独立クロスレビュー（`zts-reviewer`）再実施後に Push / PR コメント / 3 OS CI 監視へ進む。
 
 ---
 

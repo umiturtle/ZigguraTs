@@ -609,8 +609,10 @@ pub const Scope = struct {
         var it = ComponentIter{ .style = self.style, .rest = parts.rest };
         while (it.next()) |comp| {
             if (std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) return error.InvalidPath;
+            const comp_prefix = canonical[0..compEndOffset(canonical, comp)];
             const next = openDirComponentNoFollow(cur, io, comp, false) catch |err| switch (err) {
                 error.FileNotFound => blk: {
+                    if (!self.allowsCanonical(comp_prefix)) return error.OutOfScope;
                     if (builtin.os.tag == .windows) try verifyWinDirHandle(self, io, cur, parent_prefix, null);
                     cur.createDir(io, comp, .default_dir) catch |cerr| switch (cerr) {
                         error.PathAlreadyExists => {},
@@ -620,7 +622,6 @@ pub const Scope = struct {
                 },
                 else => return err,
             };
-            const comp_prefix = canonical[0..compEndOffset(canonical, comp)];
             errdefer next.close(io);
             try verifyWinDirHandle(self, io, next, comp_prefix, null);
             cur.close(io);
@@ -791,4 +792,8 @@ test "PinnedParent: rejects parent/leaf symlink TOCTOU and preserves FileNotFoun
     try testing.expectError(error.SymLinkLoop, scope.openPinnedParent(io, resolved));
     try testing.expectError(error.FileNotFound, scope.openPinnedParent(io, try scope.resolveAlloc(io, aa, "missing/x.txt", root_spec)));
     try testing.expectError(error.NotDir, scope.openPinnedParent(io, try scope.resolveAlloc(io, aa, "regular/x.txt", root_spec)));
+    var uncreated = try Scope.init(testing.allocator, .posix, &.{.{ .path = try jpath(aa, .posix, &.{ root_path, "missing_parent", "scoped" }) }});
+    defer uncreated.deinit();
+    try testing.expectError(error.OutOfScope, uncreated.createDirPathPinned(io, try jpath(aa, .posix, &.{ root_path, "missing_parent", "scoped", "sub" })));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "missing_parent", .{ .follow_symlinks = false }));
 }
