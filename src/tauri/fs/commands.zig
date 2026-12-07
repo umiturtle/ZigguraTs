@@ -80,8 +80,11 @@ fn mapIoError(err: anyerror) FsError {
         error.ReadOnlyFileSystem => error.ReadOnlyFileSystem,
         error.NameTooLong => error.NameTooLong,
         error.SymLinkLoop => error.SymLinkLoop,
+        error.OutOfScope => error.OutOfScope,
+        error.InvalidPath, error.BadPathName => error.InvalidPath,
+        error.CannotVerify => error.CannotVerify,
         error.OutOfMemory => error.OutOfMemory,
-        error.FileTooBig => error.FileTooLarge,
+        error.FileTooBig, error.FileTooLarge => error.FileTooLarge,
         error.OperationAborted, error.Canceled => error.IoFailure,
         else => error.IoFailure,
     };
@@ -262,25 +265,16 @@ pub fn toFileInfo(stat: Io.File.Stat) FileInfo {
 
 /// An open file, stored in the shared [`resources.ResourceTable`].
 pub const FileHandle = struct {
-    /// Allocator that owns `path`.
-    allocator: Allocator,
     /// IO reactor used for reads, writes and the final close.
     io: Io,
     /// The open OS file. Closed by `deinit()`.
     file: Io.File,
     /// Logical cursor, advanced by `read`/`write` and repositioned by `seek`.
     pos: u64 = 0,
-    /// Canonical absolute path (owned), for diagnostics and `rename`-free re-resolution.
-    path: []u8,
 
-    /// Closes the file and frees the path.
+    /// Closes the file.
     pub fn deinit(self: *FileHandle) void {
         self.file.close(self.io);
-        self.allocator.free(self.path);
-    }
-
-    fn appendMode(self: *FileHandle, io: Io) FsError!void {
-        self.pos = self.file.length(io) catch |err| return mapIoError(err);
     }
 };
 
@@ -351,20 +345,27 @@ pub const FsState = struct {
         return self.scope.resolveAlloc(self.io, scratch, anchored, self.paths.cwd) catch |err| return mapResolveError(err);
     }
 
-    fn openHandle(self: *FsState, canonical: []const u8, mode: Io.Dir.OpenFileOptions) FsError!u53 {
-        const file = Io.Dir.cwd().openFile(self.io, canonical, mode) catch |err| return mapIoError(err);
+    const max_dir_depth: usize = 64;
+
+    fn openPinned(self: *const FsState, canonical: []const u8) FsError!scope_mod.PinnedParent {
+        return self.scope.openPinnedParent(self.io, canonical) catch |err| return mapIoError(err);
+    }
+
+    fn openFilePinned(self: *const FsState, canonical: []const u8, opts: Io.Dir.OpenFileOptions) FsError!Io.File {
+        var parent = try self.openPinned(canonical);
+        defer parent.close(self.io);
+        return parent.openFileNoFollow(self.io, opts) catch |err| return mapIoError(err);
+    }
+
+    fn createFilePinned(self: *const FsState, canonical: []const u8, opts: Io.Dir.CreateFileOptions) FsError!Io.File {
+        var parent = try self.openPinned(canonical);
+        defer parent.close(self.io);
+        return parent.createFileNoFollow(self.io, opts) catch |err| return mapIoError(err);
+    }
+
+    fn insertFileHandle(self: *FsState, file: Io.File, pos: u64) FsError!u53 {
         errdefer file.close(self.io);
-
-        const owned_path = try self.allocator.dupe(u8, canonical);
-        errdefer self.allocator.free(owned_path);
-
-        const handle = self.resources.insertOwned(FileHandle, .{
-            .allocator = self.allocator,
-            .io = self.io,
-            .file = file,
-            .path = owned_path,
-        }) catch |err| return mapIoError(err);
-        return handle;
+        return self.resources.insertOwned(FileHandle, .{ .io = self.io, .file = file, .pos = pos }) catch |err| return mapIoError(err);
     }
 
     fn getHandle(self: *FsState, rid: u53) FsError!*FileHandle {
@@ -372,7 +373,7 @@ pub const FsState = struct {
     }
 
     fn readAlloc(self: *FsState, allocator: Allocator, canonical: []const u8, limit: usize) FsError![]u8 {
-        const file = Io.Dir.cwd().openFile(self.io, canonical, .{ .mode = .read_only, .allow_directory = false }) catch |err| return mapIoError(err);
+        const file = try self.openFilePinned(canonical, .{ .mode = .read_only, .allow_directory = false });
         defer file.close(self.io);
 
         const stat = file.stat(self.io) catch |err| return mapIoError(err);
@@ -395,22 +396,24 @@ pub const FsState = struct {
 
     fn writeAll(self: *FsState, canonical: []const u8, data: []const u8, opts: WriteOptions) FsError!void {
         if (data.len > self.max_io_bytes) return error.FileTooLarge;
+        var parent = try self.openPinned(canonical);
+        defer parent.close(self.io);
 
         var file: Io.File = undefined;
         if (opts.append and !opts.create_new) {
-            file = Io.Dir.cwd().openFile(self.io, canonical, .{ .mode = .read_write, .allow_directory = false }) catch |err| switch (err) {
+            file = parent.openFileNoFollow(self.io, .{ .mode = .read_write, .allow_directory = false }) catch |err| switch (err) {
                 error.FileNotFound => blk: {
                     if (!opts.create) return error.NotFound;
-                    break :blk Io.Dir.cwd().createFile(self.io, canonical, .{ .read = true, .truncate = false }) catch |e| return mapIoError(e);
+                    break :blk parent.createFileNoFollow(self.io, .{ .read = true, .truncate = false }) catch |e| return mapIoError(e);
                 },
                 else => return mapIoError(err),
             };
         } else if (opts.create_new) {
-            file = Io.Dir.cwd().createFile(self.io, canonical, .{ .read = true, .truncate = false, .exclusive = true }) catch |err| return mapIoError(err);
+            file = parent.createFileNoFollow(self.io, .{ .read = true, .truncate = false, .exclusive = true }) catch |err| return mapIoError(err);
         } else if (opts.create) {
-            file = Io.Dir.cwd().createFile(self.io, canonical, .{ .read = true, .truncate = true }) catch |err| return mapIoError(err);
+            file = parent.createFileNoFollow(self.io, .{ .read = true, .truncate = true }) catch |err| return mapIoError(err);
         } else {
-            file = Io.Dir.cwd().openFile(self.io, canonical, .{ .mode = .read_write, .allow_directory = false }) catch |err| return mapIoError(err);
+            file = parent.openFileNoFollow(self.io, .{ .mode = .read_write, .allow_directory = false }) catch |err| return mapIoError(err);
         }
         defer file.close(self.io);
 
@@ -420,25 +423,62 @@ pub const FsState = struct {
     }
 
     fn dirSize(self: *FsState, canonical: []const u8, budget: *usize) FsError!u64 {
-        const dir = Io.Dir.cwd().openDir(self.io, canonical, .{ .iterate = true }) catch |err| return mapIoError(err);
-        defer dir.close(self.io);
+        const DirFrame = struct { dir: Io.Dir, it: Io.Dir.Iterator, path_len: usize };
+        const all_allowed = self.scope.hasRecursiveRootCovering(canonical);
+        var path_buf: std.ArrayList(u8) = .empty;
+        defer path_buf.deinit(self.allocator);
+        if (!all_allowed) try path_buf.appendSlice(self.allocator, canonical);
+
+        var stack: [max_dir_depth]DirFrame = undefined;
+        var sp: usize = 0;
+        defer while (sp > 0) {
+            sp -= 1;
+            stack[sp].dir.close(self.io);
+        };
+
+        const root_dir = self.scope.openPinnedDir(self.io, canonical, true) catch |err| return mapIoError(err);
+        stack[0] = .{ .dir = root_dir, .it = root_dir.iterate(), .path_len = canonical.len };
+        sp = 1;
 
         var total: u64 = 0;
-        var it = dir.iterate();
-        while (it.next(self.io) catch |err| return mapIoError(err)) |entry| {
+        while (sp > 0) {
+            const top = &stack[sp - 1];
+            const entry = (top.it.next(self.io) catch |err| return mapIoError(err)) orelse {
+                sp -= 1;
+                top.dir.close(self.io);
+                if (!all_allowed) path_buf.items.len = top.path_len;
+                continue;
+            };
             if (budget.* == 0) return error.FileTooLarge;
             budget.* -= 1;
-            const child = path.joinWithStyle(self.allocator, self.scope.style, &.{ canonical, entry.name }) catch |e| return mapIoError(e);
-            defer self.allocator.free(child);
-            // Never follow a symlink while sizing: it would leak the size of an out-of-scope target.
-            const st = Io.Dir.cwd().statFile(self.io, child, .{ .follow_symlinks = false }) catch |err| return mapIoError(err);
-            switch (st.kind) {
-                .file => total += st.size,
-                .directory => {
-                    if (!self.scope.allowsCanonical(child)) continue;
-                    total += try self.dirSize(child, budget);
-                },
-                else => {},
+            if (entry.kind == .sym_link) continue;
+
+            const st = top.dir.statFile(self.io, entry.name, .{ .follow_symlinks = false }) catch |err| return mapIoError(err);
+            if (st.kind != .file and st.kind != .directory) continue;
+
+            var saved_len: usize = 0;
+            if (!all_allowed) {
+                saved_len = path_buf.items.len;
+                if (path_buf.items.len > 0 and path_buf.items[path_buf.items.len - 1] != self.scope.style.sep()) {
+                    try path_buf.append(self.allocator, self.scope.style.sep());
+                }
+                try path_buf.appendSlice(self.allocator, entry.name);
+                if (!self.scope.allowsCanonical(path_buf.items)) {
+                    path_buf.items.len = saved_len;
+                    continue;
+                }
+            }
+            if (st.kind == .file) {
+                if (!all_allowed) path_buf.items.len = saved_len;
+                total = std.math.add(u64, total, st.size) catch return error.FileTooLarge;
+            } else {
+                errdefer if (!all_allowed) {
+                    path_buf.items.len = saved_len;
+                };
+                if (sp >= max_dir_depth) return error.FileTooLarge;
+                const sub = scope_mod.openDirComponentNoFollow(top.dir, self.io, entry.name, true) catch |err| return mapIoError(err);
+                stack[sp] = .{ .dir = sub, .it = sub.iterate(), .path_len = saved_len };
+                sp += 1;
             }
         }
         return total;
@@ -452,10 +492,6 @@ fn resolveScoped(ctx: *rpc.Ctx, state: *FsState, raw: []const u8, base_dir: ?u8)
     const target = try state.resolve(ctx.scratch, raw, base_dir);
     if (!acl.scopeAllowsPath(ctx, target)) return error.OutOfScope;
     return target;
-}
-
-fn joinInRoot(state: *FsState, scratch: Allocator, dir: []const u8, name: []const u8) FsError![]const u8 {
-    return path.joinWithStyle(scratch, state.scope.style, &.{ dir, name }) catch |e| return mapIoError(e);
 }
 
 /// `plugin:fs|*` RPC command namespace (`Schema` key: `.fs`).
@@ -475,7 +511,7 @@ pub const Commands = struct {
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.InvalidGlob => error.InvalidGlob,
-            error.PersistFailed => error.PersistFailed,
+            error.PersistFailed, error.CorruptPersistFile => error.PersistFailed,
         };
     }
 
@@ -508,32 +544,44 @@ pub const Commands = struct {
     /// `plugin:fs|exists` — whether the path exists.
     pub fn exists(ctx: *rpc.Ctx, state: *FsState, args: struct { path: []const u8, options: ?BaseOptions = null }) FsError!bool {
         const target = try resolveScoped(ctx, state, args.path, (args.options orelse BaseOptions{}).base_dir);
-        const st = Io.Dir.cwd().statFile(state.io, target, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        var parent = state.scope.openPinnedParent(state.io, target) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => return false,
             else => return mapIoError(err),
         };
-        _ = st;
+        defer parent.close(state.io);
+        _ = parent.statFileNoFollow(state.io) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return false,
+            else => return mapIoError(err),
+        };
         return true;
     }
 
     /// `plugin:fs|stat` — metadata, following symlinks.
     pub fn stat(ctx: *rpc.Ctx, state: *FsState, args: struct { path: []const u8, options: ?BaseOptions = null }) FsError!FileInfo {
         const target = try resolveScoped(ctx, state, args.path, (args.options orelse BaseOptions{}).base_dir);
-        const st = Io.Dir.cwd().statFile(state.io, target, .{ .follow_symlinks = true }) catch |err| return mapIoError(err);
+        var parent = try state.openPinned(target);
+        defer parent.close(state.io);
+        const st = parent.statFileNoFollow(state.io) catch |err| return mapIoError(err);
+        if (st.kind == .sym_link) return error.SymLinkLoop;
         return toFileInfo(st);
     }
 
     /// `plugin:fs|lstat` — metadata of the link itself.
     pub fn lstat(ctx: *rpc.Ctx, state: *FsState, args: struct { path: []const u8, options: ?BaseOptions = null }) FsError!FileInfo {
         const target = try resolveScoped(ctx, state, args.path, (args.options orelse BaseOptions{}).base_dir);
-        const st = Io.Dir.cwd().statFile(state.io, target, .{ .follow_symlinks = false }) catch |err| return mapIoError(err);
+        var parent = try state.openPinned(target);
+        defer parent.close(state.io);
+        const st = parent.statFileNoFollow(state.io) catch |err| return mapIoError(err);
         return toFileInfo(st);
     }
 
     /// `plugin:fs|size` — length in bytes.
     pub fn size(ctx: *rpc.Ctx, state: *FsState, args: struct { path: []const u8, options: ?BaseOptions = null }) FsError!rpc.SafeInt {
         const target = try resolveScoped(ctx, state, args.path, (args.options orelse BaseOptions{}).base_dir);
-        const st = Io.Dir.cwd().statFile(state.io, target, .{ .follow_symlinks = true }) catch |err| return mapIoError(err);
+        var parent = try state.openPinned(target);
+        defer parent.close(state.io);
+        const st = parent.statFileNoFollow(state.io) catch |err| return mapIoError(err);
+        if (st.kind == .sym_link) return error.SymLinkLoop;
         if (st.kind != .directory) return safeU64(st.size);
 
         var budget: usize = 65_536;
@@ -575,9 +623,12 @@ pub const Commands = struct {
         const opts = args.options orelse MkdirOptions{};
         const target = try resolveScoped(ctx, state, args.path, opts.base_dir);
         if (opts.recursive) {
-            Io.Dir.cwd().createDirPath(state.io, target) catch |err| return mapIoError(err);
+            state.scope.createDirPathPinned(state.io, target) catch |err| return mapIoError(err);
         } else {
-            Io.Dir.cwd().createDir(state.io, target, .default_dir) catch |err| return mapIoError(err);
+            var parent = try state.openPinned(target);
+            defer parent.close(state.io);
+            if (parent.is_root) return error.AlreadyExists;
+            parent.dir.createDir(state.io, parent.leaf, .default_dir) catch |err| return mapIoError(err);
         }
     }
 
@@ -585,16 +636,19 @@ pub const Commands = struct {
     pub fn remove(ctx: *rpc.Ctx, state: *FsState, args: struct { path: []const u8, options: ?RemoveOptions = null }) FsError!void {
         const opts = args.options orelse RemoveOptions{};
         const target = try resolveScoped(ctx, state, args.path, opts.base_dir);
-        const st = Io.Dir.cwd().statFile(state.io, target, .{ .follow_symlinks = false }) catch |err| return mapIoError(err);
+        var parent = try state.openPinned(target);
+        defer parent.close(state.io);
+        if (parent.is_root) return error.AccessDenied;
+        const st = parent.statFileNoFollow(state.io) catch |err| return mapIoError(err);
         switch (st.kind) {
             .directory => {
                 if (opts.recursive) {
-                    Io.Dir.cwd().deleteTree(state.io, target) catch |err| return mapIoError(err);
+                    parent.dir.deleteTree(state.io, parent.leaf) catch |err| return mapIoError(err);
                 } else {
-                    Io.Dir.cwd().deleteDir(state.io, target) catch |err| return mapIoError(err);
+                    parent.dir.deleteDir(state.io, parent.leaf) catch |err| return mapIoError(err);
                 }
             },
-            else => Io.Dir.cwd().deleteFile(state.io, target) catch |err| return mapIoError(err),
+            else => parent.dir.deleteFile(state.io, parent.leaf) catch |err| return mapIoError(err),
         }
     }
 
@@ -603,7 +657,12 @@ pub const Commands = struct {
         const opts = args.options orelse RenameOptions{};
         const from = try resolveScoped(ctx, state, args.old_path, opts.old_path_base_dir);
         const to = try resolveScoped(ctx, state, args.new_path, opts.new_path_base_dir);
-        Io.Dir.cwd().rename(from, Io.Dir.cwd(), to, state.io) catch |err| return mapIoError(err);
+        var from_parent = try state.openPinned(from);
+        defer from_parent.close(state.io);
+        var to_parent = try state.openPinned(to);
+        defer to_parent.close(state.io);
+        if (from_parent.is_root or to_parent.is_root) return error.AccessDenied;
+        from_parent.dir.rename(from_parent.leaf, to_parent.dir, to_parent.leaf, state.io) catch |err| return mapIoError(err);
     }
 
     /// `plugin:fs|copy_file` — copies one file to another path.
@@ -612,9 +671,9 @@ pub const Commands = struct {
         const from = try resolveScoped(ctx, state, args.from_path, opts.from_path_base_dir);
         const to = try resolveScoped(ctx, state, args.to_path, opts.to_path_base_dir);
 
-        const src = Io.Dir.cwd().openFile(state.io, from, .{ .mode = .read_only, .allow_directory = false }) catch |err| return mapIoError(err);
+        const src = try state.openFilePinned(from, .{ .mode = .read_only, .allow_directory = false });
         defer src.close(state.io);
-        const dst = Io.Dir.cwd().createFile(state.io, to, .{ .truncate = true }) catch |err| return mapIoError(err);
+        const dst = try state.createFilePinned(to, .{ .truncate = true });
         defer dst.close(state.io);
 
         var buf: [64 * 1024]u8 = undefined;
@@ -632,8 +691,9 @@ pub const Commands = struct {
         const opts = args.options orelse ReadDirOptions{};
         const target = try resolveScoped(ctx, state, args.path, opts.base_dir);
 
-        const dir = Io.Dir.cwd().openDir(state.io, target, .{ .iterate = true }) catch |err| return mapIoError(err);
+        var dir = state.scope.openPinnedDir(state.io, target, true) catch |err| return mapIoError(err);
         defer dir.close(state.io);
+        const all_allowed = state.scope.hasRecursiveRootCovering(target);
 
         var out: std.ArrayList(DirEntry) = .empty;
         errdefer out.deinit(ctx.scratch);
@@ -641,15 +701,15 @@ pub const Commands = struct {
         var it = dir.iterate();
         while (it.next(state.io) catch |err| return mapIoError(err)) |entry| {
             // Report the link itself, never what it points at (a link may leave the scope).
-            const is_symlink = entry.kind == .sym_link;
-            const child = path.joinWithStyle(ctx.scratch, state.scope.style, &.{ target, entry.name }) catch |e| return mapIoError(e);
-            const in_scope = state.scope.allowsCanonical(child);
-            if (!in_scope) continue;
+            if (!all_allowed) {
+                const child = path.joinWithStyle(ctx.scratch, state.scope.style, &.{ target, entry.name }) catch |e| return mapIoError(e);
+                if (!state.scope.allowsCanonical(child)) continue;
+            }
             try out.append(ctx.scratch, .{
                 .name = try ctx.scratch.dupe(u8, entry.name),
                 .is_directory = entry.kind == .directory,
                 .is_file = entry.kind == .file,
-                .is_symlink = is_symlink,
+                .is_symlink = entry.kind == .sym_link,
             });
         }
         return out.toOwnedSlice(ctx.scratch);
@@ -660,7 +720,7 @@ pub const Commands = struct {
     /// `plugin:fs|create` — creates a file and returns its resource handle.
     pub fn create(ctx: *rpc.Ctx, state: *FsState, args: struct { path: []const u8, options: ?BaseOptions = null }) FsError!u53 {
         const target = try resolveScoped(ctx, state, args.path, (args.options orelse BaseOptions{}).base_dir);
-        return state.openHandle(target, .{ .mode = .read_write, .allow_directory = false });
+        return state.insertFileHandle(try state.createFilePinned(target, .{ .read = true, .truncate = true }), 0);
     }
 
     /// `plugin:fs|open` — opens a file with the requested modes and returns its handle.
@@ -670,35 +730,24 @@ pub const Commands = struct {
     }) FsError!u53 {
         const opts = args.options orelse OpenOptions{};
         const target = try resolveScoped(ctx, state, args.path, opts.base_dir);
-
         const mode: Io.Dir.OpenFileOptions.Mode = if (opts.write or opts.append or opts.truncate)
             (if (opts.read) .read_write else .write_only)
         else
             .read_only;
 
-        if (opts.create_new or opts.create) {
-            const file = Io.Dir.cwd().createFile(state.io, target, .{
+        const file = if (opts.create_new or opts.create)
+            try state.createFilePinned(target, .{
                 .read = opts.read,
                 .truncate = opts.truncate,
                 .exclusive = opts.create_new,
-            }) catch |err| return mapIoError(err);
+            })
+        else
+            try state.openFilePinned(target, .{ .mode = mode, .allow_directory = false });
+        const pos: u64 = if (opts.append) blk: {
             errdefer file.close(state.io);
-            const owned_path = try state.allocator.dupe(u8, target);
-            errdefer state.allocator.free(owned_path);
-            return state.resources.insertOwned(FileHandle, .{
-                .allocator = state.allocator,
-                .io = state.io,
-                .file = file,
-                .path = owned_path,
-            }) catch |err| return mapIoError(err);
-        }
-
-        const rid = try state.openHandle(target, .{ .mode = mode, .allow_directory = false });
-        if (opts.append) {
-            const h = try state.getHandle(rid);
-            try h.appendMode(state.io);
-        }
-        return rid;
+            break :blk file.length(state.io) catch |err| return mapIoError(err);
+        } else 0;
+        return state.insertFileHandle(file, pos);
     }
 
     /// `plugin:fs|read` — reads `len` bytes from the handle's cursor.
@@ -753,9 +802,9 @@ pub const Commands = struct {
     /// `plugin:fs|truncate` — resizes a file by path.
     pub fn truncate(ctx: *rpc.Ctx, state: *FsState, args: struct { path: []const u8, len: rpc.SafeInt, options: ?BaseOptions = null }) FsError!void {
         const target = try resolveScoped(ctx, state, args.path, (args.options orelse BaseOptions{}).base_dir);
-        const file = Io.Dir.cwd().openFile(state.io, target, .{ .mode = .read_write, .allow_directory = false }) catch |err| return mapIoError(err);
-        defer file.close(state.io);
         if (args.len.get() < 0) return error.NegativeOffset;
+        const file = try state.openFilePinned(target, .{ .mode = .read_write, .allow_directory = false });
+        defer file.close(state.io);
         file.setLength(state.io, @intCast(args.len.get())) catch |err| return mapIoError(err);
     }
 
@@ -854,9 +903,34 @@ const TestFixture = struct {
         }
     };
 
+    fn execOk(self: *TestFixture, command: []const u8, payload: []const u8) !void {
+        var r = try self.invoke(command, payload);
+        defer r.deinit();
+        try r.expectOk();
+    }
+
+    fn execBody(self: *TestFixture, command: []const u8, payload: []const u8, expected: []const u8) !void {
+        var r = try self.invoke(command, payload);
+        defer r.deinit();
+        try r.expectOk();
+        try testing.expectEqualStrings(expected, r.body());
+    }
+
+    fn execContains(self: *TestFixture, command: []const u8, payload: []const u8, needle: []const u8) !void {
+        var r = try self.invoke(command, payload);
+        defer r.deinit();
+        try r.expectOk();
+        try testing.expect(std.mem.indexOf(u8, r.body(), needle) != null);
+    }
+
+    fn execCode(self: *TestFixture, command: []const u8, payload: []const u8, code: []const u8) !void {
+        var r = try self.invoke(command, payload);
+        defer r.deinit();
+        try r.expectCode(code);
+    }
+
     fn makeSymlink(self: *TestFixture, target: []const u8, link_path: []const u8) !bool {
         self.tmp.dir.symLink(testing.io, target, link_path, .{}) catch |err| switch (err) {
-            // Windows requires Developer Mode / SeCreateSymbolicLinkPrivilege.
             error.AccessDenied, error.PermissionDenied => return false,
             else => return err,
         };
@@ -868,124 +942,42 @@ test "plugin:fs round-trips text, binary, metadata, and directory listings" {
     var f = try TestFixture.create();
     defer f.destroy();
 
+    try f.execBody("plugin:fs|write_text_file", "{\"path\":\"hello.txt\",\"data\":\"こんにちは world\"}", "null");
+    try f.execBody("plugin:fs|read_text_file", "{\"path\":\"hello.txt\"}", "\"こんにちは world\"");
+    // Binary writes travel as Base64 (`rpc.Bytes`); a top-level `Bytes` result emits raw bytes.
+    try f.execOk("plugin:fs|write_file", "{\"path\":\"bin.dat\",\"data\":\"aGkA\"}");
     {
-        var r = try f.invoke("plugin:fs|write_text_file", "{\"path\":\"hello.txt\",\"data\":\"こんにちは world\"}");
-        defer r.deinit();
-        try r.expectOk();
-        try testing.expectEqualStrings("null", r.body());
-    }
-
-    {
-        var r = try f.invoke("plugin:fs|read_text_file", "{\"path\":\"hello.txt\"}");
-        defer r.deinit();
-        try r.expectOk();
-        try testing.expectEqualStrings("\"こんにちは world\"", r.body());
-    }
-
-    {
-        // Binary writes travel as Base64 (`rpc.Bytes`).
-        var r = try f.invoke("plugin:fs|write_file", "{\"path\":\"bin.dat\",\"data\":\"aGkA\"}");
-        defer r.deinit();
-        try r.expectOk();
-    }
-    {
-        // A top-level `Bytes` result is emitted as a raw body (Tauri `ipc::Response` parity),
-        // not as a JSON string.
         var r = try f.invoke("plugin:fs|read_file", "{\"path\":\"bin.dat\"}");
         defer r.deinit();
         try r.expectOctetStream("hi\x00");
     }
 
-    {
-        var r = try f.invoke("plugin:fs|exists", "{\"path\":\"hello.txt\"}");
-        defer r.deinit();
-        try r.expectOk();
-        try testing.expectEqualStrings("true", r.body());
-    }
-    {
-        var r = try f.invoke("plugin:fs|exists", "{\"path\":\"nope.txt\"}");
-        defer r.deinit();
-        try r.expectOk();
-        try testing.expectEqualStrings("false", r.body());
-    }
+    try f.execBody("plugin:fs|exists", "{\"path\":\"hello.txt\"}", "true");
+    try f.execBody("plugin:fs|exists", "{\"path\":\"nope.txt\"}", "false");
+    try f.execContains("plugin:fs|stat", "{\"path\":\"hello.txt\"}", "\"isFile\":true");
+    try f.execContains("plugin:fs|stat", "{\"path\":\"hello.txt\"}", "\"size\":21");
+    // Upstream's `fileAttribues` typo is preserved verbatim.
+    try f.execContains("plugin:fs|stat", "{\"path\":\"hello.txt\"}", "\"fileAttribues\":");
+    try f.execOk("plugin:fs|mkdir", "{\"path\":\"sub\",\"options\":{\"recursive\":true}}");
+    try f.execContains("plugin:fs|read_dir", "{\"path\":\".\"}", "{\"name\":\"hello.txt\",\"isDirectory\":false,\"isFile\":true,\"isSymlink\":false}");
+    try f.execContains("plugin:fs|read_dir", "{\"path\":\".\"}", "\"name\":\"sub\",\"isDirectory\":true");
 
-    {
-        var r = try f.invoke("plugin:fs|stat", "{\"path\":\"hello.txt\"}");
-        defer r.deinit();
-        try r.expectOk();
-        try testing.expect(std.mem.indexOf(u8, r.body(), "\"isFile\":true") != null);
-        try testing.expect(std.mem.indexOf(u8, r.body(), "\"size\":21") != null);
-        // Upstream's `fileAttribues` typo is preserved verbatim.
-        try testing.expect(std.mem.indexOf(u8, r.body(), "\"fileAttribues\":") != null);
-    }
-
-    {
-        var r = try f.invoke("plugin:fs|mkdir", "{\"path\":\"sub\",\"options\":{\"recursive\":true}}");
-        defer r.deinit();
-        try r.expectOk();
-    }
-    {
-        var r = try f.invoke("plugin:fs|read_dir", "{\"path\":\".\"}");
-        defer r.deinit();
-        try r.expectOk();
-        const body = r.body();
-        try testing.expect(std.mem.indexOf(u8, body, "{\"name\":\"hello.txt\",\"isDirectory\":false,\"isFile\":true,\"isSymlink\":false}") != null);
-        try testing.expect(std.mem.indexOf(u8, body, "\"name\":\"sub\",\"isDirectory\":true") != null);
-    }
-
-    {
-        var r = try f.invoke("plugin:fs|copy_file", "{\"fromPath\":\"hello.txt\",\"toPath\":\"copy.txt\"}");
-        defer r.deinit();
-        try r.expectOk();
-    }
-    {
-        var r = try f.invoke("plugin:fs|rename", "{\"oldPath\":\"copy.txt\",\"newPath\":\"moved.txt\"}");
-        defer r.deinit();
-        try r.expectOk();
-    }
-    {
-        var r = try f.invoke("plugin:fs|size", "{\"path\":\"moved.txt\"}");
-        defer r.deinit();
-        try r.expectOk();
-        try testing.expectEqualStrings("21", r.body());
-    }
-    {
-        var r = try f.invoke("plugin:fs|remove", "{\"path\":\"sub\",\"options\":{\"recursive\":true}}");
-        defer r.deinit();
-        try r.expectOk();
-    }
-    {
-        var r = try f.invoke("plugin:fs|exists", "{\"path\":\"sub\"}");
-        defer r.deinit();
-        try r.expectOk();
-        try testing.expectEqualStrings("false", r.body());
-    }
+    try f.execOk("plugin:fs|copy_file", "{\"fromPath\":\"hello.txt\",\"toPath\":\"copy.txt\"}");
+    try f.execOk("plugin:fs|rename", "{\"oldPath\":\"copy.txt\",\"newPath\":\"moved.txt\"}");
+    try f.execBody("plugin:fs|size", "{\"path\":\"moved.txt\"}", "21");
+    try f.execOk("plugin:fs|remove", "{\"path\":\"sub\",\"options\":{\"recursive\":true}}");
+    try f.execBody("plugin:fs|exists", "{\"path\":\"sub\"}", "false");
 }
 
 test "plugin:fs denies `..` traversal, out-of-scope absolute paths, and symlink escapes" {
     var f = try TestFixture.create();
     defer f.destroy();
 
-    {
-        var r = try f.invoke("plugin:fs|read_text_file", "{\"path\":\"../../../etc/passwd\"}");
-        defer r.deinit();
-        try r.expectCode("OutOfScope");
-    }
-    {
-        // An absolute path outside the scope on every OS (`/tmp` is not absolute on Windows).
-        // Forward slashes keep the JSON payload escape-free; Windows accepts them as separators.
-        const outside = if (path.PathStyle.current() == .windows)
-            "C:/Windows/zts-escape.txt"
-        else
-            "/tmp/zts-escape.txt";
-        var payload_buf: [256]u8 = undefined;
-        const payload = try std.fmt.bufPrint(&payload_buf, "{{\"path\":\"{s}\",\"data\":\"x\"}}", .{outside});
-        var r = try f.invoke("plugin:fs|write_text_file", payload);
-        defer r.deinit();
-        try r.expectCode("OutOfScope");
-    }
+    try f.execCode("plugin:fs|read_text_file", "{\"path\":\"../../../etc/passwd\"}", "OutOfScope");
+    const outside = if (path.PathStyle.current() == .windows) "C:/Windows/zts-escape.txt" else "/tmp/zts-escape.txt";
+    var payload_buf: [256]u8 = undefined;
+    try f.execCode("plugin:fs|write_text_file", try std.fmt.bufPrint(&payload_buf, "{{\"path\":\"{s}\",\"data\":\"x\"}}", .{outside}), "OutOfScope");
 
-    // <tmp>/outside/secret.txt + <tmp>/link -> ../outside : reading through the link must fail.
     try f.tmp.dir.createDir(testing.io, "outside", .default_dir);
     {
         const file = try f.tmp.dir.createFile(testing.io, "outside/secret.txt", .{});
@@ -993,15 +985,8 @@ test "plugin:fs denies `..` traversal, out-of-scope absolute paths, and symlink 
         try file.writeStreamingAll(testing.io, "top secret");
     }
     if (try f.makeSymlink("../outside", "link")) {
-        var r = try f.invoke("plugin:fs|read_text_file", "{\"path\":\"link/secret.txt\"}");
-        defer r.deinit();
-        try r.expectCode("OutOfScope");
-
-        // The link itself is reported by `read_dir`, but only because its own path is in scope.
-        var listing = try f.invoke("plugin:fs|read_dir", "{\"path\":\".\"}");
-        defer listing.deinit();
-        try listing.expectOk();
-        try testing.expect(std.mem.indexOf(u8, listing.body(), "\"name\":\"link\"") != null);
+        try f.execCode("plugin:fs|read_text_file", "{\"path\":\"link/secret.txt\"}", "OutOfScope");
+        try f.execContains("plugin:fs|read_dir", "{\"path\":\".\"}", "\"name\":\"link\"");
     }
 }
 
@@ -1009,81 +994,34 @@ test "plugin:fs stream handles: open, write, seek, read, ftruncate, fstat, close
     const f = try TestFixture.create();
     defer f.destroy();
 
-    var open_payload: [128]u8 = undefined;
+    var buf: [128]u8 = undefined;
     var rid: u53 = 0;
     {
-        const payload = try std.fmt.bufPrint(&open_payload, "{{\"path\":\"stream.txt\",\"options\":{{\"read\":true,\"write\":true,\"create\":true,\"truncate\":true}}}}", .{});
-        var r = try f.invoke("plugin:fs|open", payload);
+        var r = try f.invoke("plugin:fs|open", "{\"path\":\"stream.txt\",\"options\":{\"read\":true,\"write\":true,\"create\":true,\"truncate\":true}}");
         defer r.deinit();
         try r.expectOk();
         rid = try std.fmt.parseInt(u53, r.body(), 10);
     }
 
+    try f.execBody("plugin:fs|write", try std.fmt.bufPrint(&buf, "{{\"rid\":{d},\"data\":\"aGVsbG8=\"}}", .{rid}), "5");
+    try f.execBody("plugin:fs|seek", try std.fmt.bufPrint(&buf, "{{\"rid\":{d},\"offset\":0,\"whence\":0}}", .{rid}), "0");
     {
-        const payload = try std.fmt.bufPrint(&open_payload, "{{\"rid\":{d},\"data\":\"aGVsbG8=\"}}", .{rid}); // "hello"
-        var r = try f.invoke("plugin:fs|write", payload);
-        defer r.deinit();
-        try r.expectOk();
-        try testing.expectEqualStrings("5", r.body());
-    }
-    {
-        // Seek back to the start, then to offset 1 relative to Current.
-        const p1 = try std.fmt.bufPrint(&open_payload, "{{\"rid\":{d},\"offset\":0,\"whence\":0}}", .{rid});
-        var r1 = try f.invoke("plugin:fs|seek", p1);
-        defer r1.deinit();
-        try r1.expectOk();
-        try testing.expectEqualStrings("0", r1.body());
-    }
-    {
-        const payload = try std.fmt.bufPrint(&open_payload, "{{\"rid\":{d},\"len\":3}}", .{rid});
-        var r = try f.invoke("plugin:fs|read", payload);
+        var r = try f.invoke("plugin:fs|read", try std.fmt.bufPrint(&buf, "{{\"rid\":{d},\"len\":3}}", .{rid}));
         defer r.deinit();
         try r.expectOctetStream("hel");
     }
-    {
-        const payload = try std.fmt.bufPrint(&open_payload, "{{\"rid\":{d}}}", .{rid});
-        var r = try f.invoke("plugin:fs|fstat", payload);
-        defer r.deinit();
-        try r.expectOk();
-        try testing.expect(std.mem.indexOf(u8, r.body(), "\"size\":5") != null);
-    }
-    {
-        const payload = try std.fmt.bufPrint(&open_payload, "{{\"rid\":{d},\"len\":2}}", .{rid});
-        var r = try f.invoke("plugin:fs|ftruncate", payload);
-        defer r.deinit();
-        try r.expectOk();
-    }
-    {
-        var r = try f.invoke("plugin:fs|read_text_file", "{\"path\":\"stream.txt\"}");
-        defer r.deinit();
-        try r.expectOk();
-        try testing.expectEqualStrings("\"he\"", r.body());
-    }
-    {
-        const payload = try std.fmt.bufPrint(&open_payload, "{{\"rid\":{d}}}", .{rid});
-        var r = try f.invoke("plugin:resources|close", payload);
-        defer r.deinit();
-        try r.expectOk();
-    }
-    {
-        // A closed handle is a bad rid, not UB.
-        const payload = try std.fmt.bufPrint(&open_payload, "{{\"rid\":{d},\"len\":1}}", .{rid});
-        var r = try f.invoke("plugin:fs|read", payload);
-        defer r.deinit();
-        try r.expectCode("BadResourceId");
-    }
+    try f.execContains("plugin:fs|fstat", try std.fmt.bufPrint(&buf, "{{\"rid\":{d}}}", .{rid}), "\"size\":5");
+    try f.execOk("plugin:fs|ftruncate", try std.fmt.bufPrint(&buf, "{{\"rid\":{d},\"len\":2}}", .{rid}));
+    try f.execBody("plugin:fs|read_text_file", "{\"path\":\"stream.txt\"}", "\"he\"");
+    try f.execOk("plugin:resources|close", try std.fmt.bufPrint(&buf, "{{\"rid\":{d}}}", .{rid}));
+    try f.execCode("plugin:fs|read", try std.fmt.bufPrint(&buf, "{{\"rid\":{d},\"len\":1}}", .{rid}), "BadResourceId");
 }
 
 test "P0-2: a capability scope is enforced end to end by plugin:fs" {
     var f = try TestFixture.create();
     defer f.destroy();
 
-    {
-        var r = try f.invoke("plugin:fs|write_text_file", "{\"path\":\"hello.txt\",\"data\":\"scoped\"}");
-        defer r.deinit();
-        try r.expectOk();
-    }
-
+    try f.execOk("plugin:fs|write_text_file", "{\"path\":\"hello.txt\",\"data\":\"scoped\"}");
     const scope =
         \\ [{"identifier":"fs:allow-read-text-file","allow":[{"path":"**/hello.txt"}]}]
     ;
@@ -1105,44 +1043,85 @@ test "P0-2: a capability scope is enforced end to end by plugin:fs" {
 test "P1 #12: plugin:fs asset_scope_* commands update and persist dialog grants" {
     var scope = try asset_scope.AssetScope.init(testing.allocator, testing.io, &.{"initial/**"}, null);
     defer scope.deinit();
-
-    const FsSchema = rpc.Schema(.{ .fs = Commands });
     var f = try TestFixture.create();
     defer f.destroy();
-    var bound = FsSchema.bind(.{ .fs = &f.state });
-    var handler = bound.handler();
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    var ctx = rpc.Ctx.init(testing.io, arena.allocator());
 
-    // Without an attached scope the commands fail closed.
     {
-        var r = handler.dispatch(testing.allocator, &ctx, "plugin:fs|asset_scope_add", "{\"glob\":\"x/**\"}");
+        var r = try f.invoke("plugin:fs|asset_scope_add", "{\"glob\":\"x/**\"}");
         defer r.deinit();
-        try testing.expectEqual(@as(u16, 400), r.http_code);
+        try testing.expectEqual(@as(u16, 400), r.resp.http_code);
     }
-
     _ = f.state.withAssetScope(&scope);
-    {
-        var r = handler.dispatch(testing.allocator, &ctx, "plugin:fs|asset_scope_add", "{\"glob\":\"picked/**\"}");
-        defer r.deinit();
-        try testing.expectEqualStrings("true", r.body.slice());
-    }
+    try f.execBody("plugin:fs|asset_scope_add", "{\"glob\":\"picked/**\"}", "true");
     try testing.expect(scope.allows("picked/photo.jpg"));
-    {
-        var r = handler.dispatch(testing.allocator, &ctx, "plugin:fs|asset_scope_list", "{}");
-        defer r.deinit();
-        try testing.expectEqualStrings("[\"initial/**\",\"picked/**\"]", r.body.slice());
-    }
-    {
-        var r = handler.dispatch(testing.allocator, &ctx, "plugin:fs|asset_scope_remove", "{\"glob\":\"picked/**\"}");
-        defer r.deinit();
-        try testing.expectEqualStrings("true", r.body.slice());
-    }
+    try f.execBody("plugin:fs|asset_scope_list", "{}", "[\"initial/**\",\"picked/**\"]");
+    try f.execBody("plugin:fs|asset_scope_remove", "{\"glob\":\"picked/**\"}", "true");
     try testing.expect(!scope.allows("picked/photo.jpg"));
     {
-        var r = handler.dispatch(testing.allocator, &ctx, "plugin:fs|asset_scope_add", "{\"glob\":\"\"}");
+        var r = try f.invoke("plugin:fs|asset_scope_add", "{\"glob\":\"\"}");
         defer r.deinit();
-        try testing.expectEqual(@as(u16, 400), r.http_code);
+        try testing.expectEqual(@as(u16, 400), r.resp.http_code);
+    }
+}
+
+test "plugin:fs dirSize depth cap (> 64 nested dirs) fails with FileTooLarge and zero leaks" {
+    var f = try TestFixture.create();
+    defer f.destroy();
+
+    var cur = try f.tmp.dir.openDir(testing.io, ".", .{ .iterate = false });
+    defer cur.close(testing.io);
+    var depth: usize = 0;
+    while (depth < 66) : (depth += 1) {
+        try cur.createDir(testing.io, "d", .default_dir);
+        const next = try cur.openDir(testing.io, "d", .{ .iterate = false });
+        cur.close(testing.io);
+        cur = next;
+    }
+    try f.execCode("plugin:fs|size", "{\"path\":\".\"}", "FileTooLarge");
+}
+
+test "plugin:fs read_dir fast-path vs non-recursive root, pinned ops, and symlink TOCTOU" {
+    var f = try TestFixture.create();
+    defer f.destroy();
+
+    try f.execOk("plugin:fs|mkdir", "{\"path\":\"a/b/c\",\"options\":{\"recursive\":true}}");
+    try f.execOk("plugin:fs|write_text_file", "{\"path\":\"a/b/c/src.txt\",\"data\":\"abcdef\"}");
+    try f.execOk("plugin:fs|copy_file", "{\"fromPath\":\"a/b/c/src.txt\",\"toPath\":\"a/b/dup.txt\"}");
+    try f.execOk("plugin:fs|rename", "{\"oldPath\":\"a/b/dup.txt\",\"newPath\":\"a/moved.txt\"}");
+    try f.execOk("plugin:fs|truncate", "{\"path\":\"a/moved.txt\",\"len\":3}");
+    try f.execBody("plugin:fs|read_text_file", "{\"path\":\"a/moved.txt\"}", "\"abc\"");
+    try f.execOk("plugin:fs|remove", "{\"path\":\"a/b\",\"options\":{\"recursive\":true}}");
+    try f.execOk("plugin:fs|remove", "{\"path\":\"a/moved.txt\"}");
+
+    // Non-recursive root admits only itself, so read_dir filters out children via !all_allowed.
+    const a_abs = try path.joinWithStyle(testing.allocator, path.PathStyle.current(), &.{ f.root, "a" });
+    defer testing.allocator.free(a_abs);
+    const nr_scope = try Scope.initCanonical(testing.allocator, testing.io, path.PathStyle.current(), &.{.{ .path = a_abs, .recursive = false }});
+    var nr_state = FsState.init(testing.allocator, testing.io, nr_scope, &f.resources, &f.paths);
+    defer nr_state.deinit();
+    try f.tmp.dir.createDirPath(testing.io, "a/child_dir");
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "a/child.txt", .data = "secret" });
+    f.resetScratch();
+    var ctx = rpc.Ctx.init(testing.io, f.arena.allocator());
+    try testing.expectEqual(@as(usize, 0), (try Commands.read_dir(&ctx, &nr_state, .{ .path = a_abs })).len);
+    try testing.expectEqual(@as(i64, 0), (try Commands.size(&ctx, &nr_state, .{ .path = a_abs })).get());
+    try testing.expectEqual(@as(i64, 6), (try Commands.size(&ctx, &f.state, .{ .path = a_abs })).get());
+
+    if (path.PathStyle.current() == .posix) {
+        try f.tmp.dir.createDirPath(testing.io, "outside");
+        try f.tmp.dir.createDirPath(testing.io, "pinned");
+        {
+            const file = try f.tmp.dir.createFile(testing.io, "pinned/leaf.txt", .{});
+            file.close(testing.io);
+        }
+        const target = try f.state.resolve(f.arena.allocator(), "pinned/leaf.txt", null);
+        try f.tmp.dir.deleteFile(testing.io, "pinned/leaf.txt");
+        if (try f.makeSymlink("../outside/secret.txt", "pinned/leaf.txt")) {
+            try testing.expectError(error.SymLinkLoop, f.state.openFilePinned(target, .{}));
+            try testing.expectError(error.SymLinkLoop, f.state.createFilePinned(target, .{ .truncate = true }));
+            try f.tmp.dir.deleteTree(testing.io, "pinned");
+            try testing.expect(try f.makeSymlink("outside", "pinned"));
+            try testing.expectError(error.SymLinkLoop, f.state.openPinned(target));
+        }
     }
 }
