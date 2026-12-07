@@ -537,13 +537,11 @@ pub const OpenerCommands = struct {
 
     /// Opens a filesystem path through the installed provider.
     pub fn open_path(ctx: *rpc.Ctx, state: *PluginState, args: struct { path: []const u8 }) PluginError!void {
-        const raw = args.path;
-        if (raw.len == 0 or opener_os.hasControlChar(raw) or raw[0] == '-' or opener_os.isUncPath(raw) or opener_os.hasUriScheme(raw)) return error.InvalidValue;
         const style = path_mod.PathStyle.current();
-        if (style == .windows and raw[0] == '/') return error.InvalidValue;
-        const normalized = try path_mod.normalizeWithStyle(ctx.scratch, style, raw);
+        if (opener_os.isUnsafeOpenPath(style, args.path)) return error.InvalidValue;
+        const normalized = try path_mod.normalizeWithStyle(ctx.scratch, style, args.path);
         defer ctx.scratch.free(normalized);
-        if (normalized.len == 0 or normalized[0] == '-' or std.mem.eql(u8, normalized, "..") or std.mem.startsWith(u8, normalized, "../") or std.mem.startsWith(u8, normalized, "..\\")) return error.InvalidValue;
+        if (opener_os.isUnsafeOpenPath(style, normalized)) return error.InvalidValue;
         if (!acl.scopeAllowsPath(ctx, normalized)) return error.OutOfScope;
         try open(state, normalized);
     }
