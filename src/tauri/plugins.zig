@@ -33,8 +33,11 @@ const testing = std.testing;
 
 const core = @import("zts_core");
 const rpc = @import("zts_rpc");
+const acl = @import("acl.zig");
 const monitor = @import("monitor.zig");
+const opener_os = @import("opener_os.zig");
 const os_info = @import("os_info.zig");
+const path_mod = @import("path.zig");
 
 pub const PluginError = error{
     OutOfMemory,
@@ -42,6 +45,8 @@ pub const PluginError = error{
     Unsupported,
     /// An enum / numeric argument was outside the documented range.
     InvalidValue,
+    /// The target URL or path fell outside the granted ACL scope.
+    OutOfScope,
     /// The store / lock file could not be written.
     PersistFailed,
 };
@@ -523,16 +528,22 @@ pub const OpenerCommands = struct {
     }
 
     /// Opens an `http(s)` / `mailto` URL through the installed provider.
-    pub fn open_url(_: *rpc.Ctx, state: *PluginState, args: struct { url: []const u8 }) PluginError!void {
-        if (!std.mem.startsWith(u8, args.url, "https://") and !std.mem.startsWith(u8, args.url, "http://") and !std.mem.startsWith(u8, args.url, "mailto:")) {
-            return error.InvalidValue;
-        }
+    pub fn open_url(ctx: *rpc.Ctx, state: *PluginState, args: struct { url: []const u8 }) PluginError!void {
+        const prefix_len: usize = if (std.mem.startsWith(u8, args.url, "https://")) 8 else if (std.mem.startsWith(u8, args.url, "http://") or std.mem.startsWith(u8, args.url, "mailto:")) 7 else return error.InvalidValue;
+        if (args.url.len <= prefix_len or opener_os.hasControlChar(args.url)) return error.InvalidValue;
+        if (!acl.scopeAllowsUrl(ctx, args.url)) return error.OutOfScope;
         try open(state, args.url);
     }
 
     /// Opens a filesystem path through the installed provider.
-    pub fn open_path(_: *rpc.Ctx, state: *PluginState, args: struct { path: []const u8 }) PluginError!void {
-        try open(state, args.path);
+    pub fn open_path(ctx: *rpc.Ctx, state: *PluginState, args: struct { path: []const u8 }) PluginError!void {
+        const style = path_mod.PathStyle.current();
+        if (opener_os.isUnsafeOpenPath(style, args.path)) return error.InvalidValue;
+        const normalized = try path_mod.normalizeWithStyle(ctx.scratch, style, args.path);
+        defer ctx.scratch.free(normalized);
+        if (opener_os.isUnsafeOpenPath(style, normalized)) return error.InvalidValue;
+        if (!acl.scopeAllowsPath(ctx, normalized)) return error.OutOfScope;
+        try open(state, normalized);
     }
 };
 

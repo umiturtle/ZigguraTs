@@ -2,6 +2,10 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const core = @import("zts_core");
+const rpc = @import("zts_rpc");
+const acl = @import("acl.zig");
+const path_mod = @import("path.zig");
 const plugins = @import("plugins.zig");
 const testing = std.testing;
 
@@ -24,35 +28,67 @@ pub const Command = struct {
 /// Errors returned when a target cannot be safely passed to the OS opener.
 pub const BuildError = error{InvalidTarget};
 
+/// Returns `true` when `target` begins with two forward or back slashes (blocking UNC paths,
+/// Windows device namespaces, and scheme-relative paths such as `\\host\share`, `\\?\...`,
+/// `\\.\...`, `//host/share`, `\/host\share`, and `/\host\share`).
+pub fn isUncPath(target: []const u8) bool {
+    return target.len >= 2 and (target[0] == '\\' or target[0] == '/') and (target[1] == '\\' or target[1] == '/');
+}
+
+/// Returns `true` when `target` starts with an RFC 3986 URI scheme of length `>= 2`
+/// (`[A-Za-z][A-Za-z0-9+.-]+:`). Single-letter Windows drive prefixes like `C:\Users` or
+/// `D:/foo` return `false`, whereas `http:`, `https:`, `file:`, `smb:`, `javascript:`, and
+/// `ms-msdt:` return `true`.
+pub fn hasUriScheme(target: []const u8) bool {
+    if (target.len < 3 or !std.ascii.isAlphabetic(target[0])) return false;
+    for (target[1..], 1..) |c, i| {
+        if (c == ':') return i >= 2;
+        if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '.' and c != '-') return false;
+    }
+    return false;
+}
+
+/// Returns `true` when `target` contains NUL, C0 control characters (`< 0x20`), or DEL (`0x7f`).
+pub fn hasControlChar(target: []const u8) bool {
+    for (target) |c| {
+        if (c == 0 or c < 0x20 or c == 0x7f) return true;
+    }
+    return false;
+}
+
+/// Returns `true` when `p` must be rejected by `plugin:opener|open_path` (both before and after
+/// normalization): empty, control chars, leading `-`, UNC/device prefixes, URI schemes,
+/// climbing `..` paths, or Windows leading `/` and drive-relative (`C:..`) paths.
+pub fn isUnsafeOpenPath(style: path_mod.PathStyle, p: []const u8) bool {
+    if (p.len == 0 or hasControlChar(p) or p[0] == '-' or isUncPath(p) or hasUriScheme(p)) return true;
+    if (std.mem.eql(u8, p, "..") or std.mem.startsWith(u8, p, "../") or std.mem.startsWith(u8, p, "..\\")) return true;
+    if (style == .windows) {
+        if (p[0] == '/') return true;
+        if (p.len >= 2 and std.ascii.isAlphabetic(p[0]) and p[1] == ':' and (p.len < 3 or (p[2] != '\\' and p[2] != '/'))) return true;
+    }
+    return false;
+}
+
 /// Builds shell-handler argv without spawning a process; available on every host OS.
 pub fn buildCommand(target_os: TargetOs, target: []const u8) BuildError!Command {
-    if (target.len == 0) return error.InvalidTarget;
-    for (target) |c| {
-        if (c == 0 or c == '\r' or c == '\n' or c < 0x20 or c == 0x7f) return error.InvalidTarget;
-        if (target_os == .windows and std.mem.indexOfScalar(u8, "&|<>^%!\"", c) != null) return error.InvalidTarget;
-    }
-    const is_url = std.mem.indexOfScalar(u8, target, ':') != null;
-    if (target_os != .windows and target[0] == '-' and !is_url) return error.InvalidTarget;
-    if (target_os == .windows and target[0] == '/' and !is_url) return error.InvalidTarget;
+    if (target.len == 0 or isUncPath(target) or hasControlChar(target)) return error.InvalidTarget;
     var cmd: Command = .{};
     switch (target_os) {
         .linux => {
-            cmd.argv[0..3].* = .{ "xdg-open", if (target[0] == '-' and is_url) "--" else target, "" };
-            cmd.len = if (target[0] == '-' and is_url) 3 else 2;
-            if (cmd.len == 3) cmd.argv[2] = target;
+            if (target[0] == '-') return error.InvalidTarget;
+            cmd.argv[0..2].* = .{ "xdg-open", target };
+            cmd.len = 2;
         },
         .macos => {
-            cmd.argv[0] = "open";
-            if (target[0] == '-' and is_url) {
-                cmd.argv[1] = "--";
-                cmd.argv[2] = target;
-                cmd.len = 3;
-            } else {
-                cmd.argv[1] = target;
-                cmd.len = 2;
-            }
+            if (target[0] == '-') return error.InvalidTarget;
+            cmd.argv[0..2].* = .{ "open", target };
+            cmd.len = 2;
         },
         .windows => {
+            if (target[0] == '/') return error.InvalidTarget;
+            for (target) |c| {
+                if (std.mem.indexOfScalar(u8, "&|<>^%!\"", c) != null) return error.InvalidTarget;
+            }
             cmd.argv[0..5].* = .{ "cmd", "/c", "start", "", target };
             cmd.len = 5;
         },
@@ -91,22 +127,405 @@ pub const OsOpener = struct {
     }
 };
 
+const OpenerTestSchema = rpc.Schema(.{ .opener = plugins.OpenerCommands });
+
+const SpyOpener = struct {
+    calls: usize = 0,
+    last_buf: [512]u8 = undefined,
+    last_len: usize = 0,
+
+    fn provider(self: *SpyOpener) plugins.OpenerProvider {
+        return .{ .ctx = self, .open = onOpen };
+    }
+
+    fn onOpen(ud: ?*anyopaque, target: []const u8) void {
+        const self: *SpyOpener = @ptrCast(@alignCast(ud.?));
+        self.calls += 1;
+        const n = @min(target.len, self.last_buf.len);
+        @memcpy(self.last_buf[0..n], target[0..n]);
+        self.last_len = n;
+    }
+
+    fn lastTarget(self: *const SpyOpener) []const u8 {
+        return self.last_buf[0..self.last_len];
+    }
+};
+
+fn dispatchOpenerJson(
+    handler: *rpc.Handler,
+    scratch: Allocator,
+    cmd: []const u8,
+    args: anytype,
+    want_http: u16,
+    want_code: ?[]const u8,
+) !void {
+    const payload = try std.json.Stringify.valueAlloc(scratch, args, .{});
+    defer scratch.free(payload);
+    var ctx = rpc.Ctx.init(testing.io, scratch);
+    ctx.origin = "tauri://localhost";
+    var resp = handler.dispatch(testing.allocator, &ctx, cmd, payload);
+    defer resp.deinit();
+    try testing.expectEqual(want_http, resp.http_code);
+    if (want_code) |code| {
+        try testing.expectEqual(core.IpcStatus.err, resp.status);
+        var buf: [96]u8 = undefined;
+        const expected = try std.fmt.bufPrint(&buf, "{{\"code\":\"{s}\"}}", .{code});
+        try testing.expectEqualStrings(expected, resp.body.slice());
+    } else {
+        try testing.expectEqual(core.IpcStatus.ok, resp.status);
+    }
+}
+
+test "isUncPath and hasUriScheme distinguish UNC/scheme prefixes from Windows drives" {
+    const unc_cases = [_][]const u8{
+        "\\\\host\\share",
+        "\\\\?\\UNC\\host\\share",
+        "\\\\.\\pipe\\x",
+        "//host/share",
+        "\\/host\\share",
+        "/\\host\\share",
+        "\\\\",
+        "//",
+    };
+    for (unc_cases) |c| try testing.expect(isUncPath(c));
+
+    const non_unc = [_][]const u8{ "", "/", "\\", "/tmp/a", "C:\\Users", "https://example.com", "a//b" };
+    for (non_unc) |c| try testing.expect(!isUncPath(c));
+
+    const scheme_cases = [_][]const u8{
+        "http://example.com",
+        "https://example.com",
+        "http:",
+        "https:",
+        "file:///etc/passwd",
+        "smb://evil/share",
+        "javascript:alert(1)",
+        "ms-msdt:/id",
+        "mailto:user@example.com",
+        "a+b.c-1:foo",
+        "ab:",
+    };
+    for (scheme_cases) |c| try testing.expect(hasUriScheme(c));
+
+    const non_scheme = [_][]const u8{
+        "",
+        "a:",
+        "C:\\Users",
+        "D:/foo",
+        "c:rel",
+        "/tmp/notes:2026.txt",
+        "1a:foo",
+        ":foo",
+        "a_b:foo",
+        "http",
+        "foo/bar:baz",
+    };
+    for (non_scheme) |c| try testing.expect(!hasUriScheme(c));
+}
+
 test "portable opener argv and injection rejection" {
-    const linux = try buildCommand(.linux, "https://example.test/a");
-    try testing.expectEqualStrings("xdg-open", linux.slice()[0]);
-    try testing.expectEqualStrings("https://example.test/a", linux.slice()[1]);
-    const mac = try buildCommand(.macos, "/tmp/a b");
-    try testing.expectEqualStrings("open", mac.slice()[0]);
-    try testing.expectEqualStrings("/tmp/a b", mac.slice()[1]);
-    const win = try buildCommand(.windows, "https://example.test/");
-    try testing.expectEqualStrings("cmd", win.slice()[0]);
-    try testing.expectEqualStrings("start", win.slice()[2]);
-    try testing.expectEqualStrings("https://example.test/", win.slice()[4]);
-    try testing.expectError(error.InvalidTarget, buildCommand(.linux, ""));
-    try testing.expectError(error.InvalidTarget, buildCommand(.macos, "-rf"));
-    try testing.expectError(error.InvalidTarget, buildCommand(.linux, "file\n://x"));
-    try testing.expectError(error.InvalidTarget, buildCommand(.windows, "https://x/?a&b"));
-    try testing.expectError(error.InvalidTarget, buildCommand(.windows, "C:\\bad%path"));
-    try testing.expectError(error.InvalidTarget, buildCommand(.windows, "x\x00y"));
-    try testing.expectError(error.InvalidTarget, buildCommand(.windows, "/D\\tmp"));
+    // Windows accepts safe drive paths and URLs.
+    const win_drive = try buildCommand(.windows, "C:\\Users\\app\\doc.pdf");
+    try testing.expectEqual(@as(usize, 5), win_drive.len);
+    try testing.expectEqualStrings("cmd", win_drive.slice()[0]);
+    try testing.expectEqualStrings("/c", win_drive.slice()[1]);
+    try testing.expectEqualStrings("start", win_drive.slice()[2]);
+    try testing.expectEqualStrings("", win_drive.slice()[3]);
+    try testing.expectEqualStrings("C:\\Users\\app\\doc.pdf", win_drive.slice()[4]);
+
+    const win_url = try buildCommand(.windows, "https://example.test/");
+    try testing.expectEqual(@as(usize, 5), win_url.len);
+    try testing.expectEqualStrings("https://example.test/", win_url.slice()[4]);
+
+    // Windows rejects slash-prefixed options (including with colons), UNC/device paths, empty, ctrl, cmd metachars.
+    const win_rejected = [_][]const u8{
+        "",
+        "/D:C:\\Windows",
+        "/WAIT:1",
+        "/B:foo",
+        "/D\\tmp",
+        "\\\\host\\share\\a.exe",
+        "\\\\?\\UNC\\host\\share",
+        "\\\\.\\pipe\\x",
+        "\\/host\\share",
+        "//host/share",
+        "/\\host\\share",
+        "x\x00y",
+        "a\rb",
+        "a\nb",
+        "a\x1fb",
+        "a\x7fb",
+        "https://x/?a&b",
+        "a|b",
+        "a<b",
+        "a>b",
+        "a^b",
+        "C:\\bad%path",
+        "a!b",
+        "a\"b",
+    };
+    for (win_rejected) |bad| {
+        try testing.expectError(error.InvalidTarget, buildCommand(.windows, bad));
+    }
+
+    // Linux & macOS accept safe paths/URLs and never emit `--`.
+    const linux_url = try buildCommand(.linux, "https://example.test/a");
+    try testing.expectEqual(@as(usize, 2), linux_url.len);
+    try testing.expectEqualStrings("xdg-open", linux_url.slice()[0]);
+    try testing.expectEqualStrings("https://example.test/a", linux_url.slice()[1]);
+
+    const linux_colon = try buildCommand(.linux, "/tmp/notes:2026.txt");
+    try testing.expectEqual(@as(usize, 2), linux_colon.len);
+    try testing.expectEqualStrings("xdg-open", linux_colon.slice()[0]);
+    try testing.expectEqualStrings("/tmp/notes:2026.txt", linux_colon.slice()[1]);
+
+    const mac_space = try buildCommand(.macos, "/tmp/a b");
+    try testing.expectEqual(@as(usize, 2), mac_space.len);
+    try testing.expectEqualStrings("open", mac_space.slice()[0]);
+    try testing.expectEqualStrings("/tmp/a b", mac_space.slice()[1]);
+
+    const mac_url = try buildCommand(.macos, "https://example.test/a");
+    try testing.expectEqual(@as(usize, 2), mac_url.len);
+    try testing.expectEqualStrings("open", mac_url.slice()[0]);
+    try testing.expectEqualStrings("https://example.test/a", mac_url.slice()[1]);
+
+    // Linux & macOS reject leading `-` (even with `:`), UNC paths, empty, and control chars.
+    const posix_rejected = [_][]const u8{
+        "",
+        "-a:foo",
+        "--help",
+        "--help:1",
+        "-rf",
+        "//host/share",
+        "\\\\host\\share",
+        "\\/host\\share",
+        "/\\host\\share",
+        "file\n://x",
+        "x\x00y",
+        "x\ry",
+        "x\x7fy",
+    };
+    for (posix_rejected) |bad| {
+        try testing.expectError(error.InvalidTarget, buildCommand(.linux, bad));
+        try testing.expectError(error.InvalidTarget, buildCommand(.macos, bad));
+    }
+}
+
+test "plugin:opener|open_url enforces ACL scopes, deny rules, and URL validation" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+
+    var spy: SpyOpener = .{};
+    var state = try plugins.PluginState.init(testing.allocator, testing.io, .{ .opener = spy.provider() });
+    defer state.deinit();
+
+    // 1. Scoped allow + deny.
+    var scoped_policy = try acl.Policy.init(testing.allocator, .{
+        .files = &.{.{
+            .file_name = "opener-url.json",
+            .json =
+            \\{"identifier":"opener-url","permissions":[
+            \\  {"identifier":"opener:allow-open-url",
+            \\   "allow":[{"url":"https://allowed.example/**"},{"url":"http://allowed.example/**"}],
+            \\   "deny":[{"url":"https://allowed.example/admin/**"}]}
+            \\]}
+            ,
+        }},
+    });
+    defer scoped_policy.deinit();
+
+    var bound = OpenerTestSchema.bind(.{ .opener = &state }).withAuthCtx(scoped_policy.context(), acl.Policy.authorizeCtx);
+    var handler = bound.handler();
+
+    try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_url", .{ .url = "https://allowed.example/docs" }, 200, null);
+    try testing.expectEqual(@as(usize, 1), spy.calls);
+    try testing.expectEqualStrings("https://allowed.example/docs", spy.lastTarget());
+
+    try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_url", .{ .url = "http://allowed.example/info" }, 200, null);
+    try testing.expectEqual(@as(usize, 2), spy.calls);
+    try testing.expectEqualStrings("http://allowed.example/info", spy.lastTarget());
+
+    try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_url", .{ .url = "https://evil.example/x" }, 400, "OutOfScope");
+    try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_url", .{ .url = "https://allowed.example/admin/panel" }, 400, "OutOfScope");
+    try testing.expectEqual(@as(usize, 2), spy.calls);
+
+    const invalid_urls = [_][]const u8{
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "https://",
+        "http://",
+        "mailto:",
+        "https://allowed.example\r\n",
+        "https://allowed.example\x00",
+        "https://allowed.example\x7f",
+    };
+    for (invalid_urls) |bad| {
+        try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_url", .{ .url = bad }, 400, "InvalidValue");
+    }
+    try testing.expectEqual(@as(usize, 2), spy.calls);
+
+    // 2. Wildcard allow + deny blocks denied URLs without invoking provider.
+    var wildcard_policy = try acl.Policy.init(testing.allocator, .{
+        .files = &.{.{
+            .file_name = "opener-wild.json",
+            .json =
+            \\{"identifier":"opener-wild","permissions":[
+            \\  {"identifier":"opener:allow-open-url",
+            \\   "allow":[{"url":"https://*/**"}],
+            \\   "deny":[{"url":"https://blocked.example/**"}]}
+            \\]}
+            ,
+        }},
+    });
+    defer wildcard_policy.deinit();
+
+    var wild_bound = OpenerTestSchema.bind(.{ .opener = &state }).withAuthCtx(wildcard_policy.context(), acl.Policy.authorizeCtx);
+    var wild_handler = wild_bound.handler();
+    try dispatchOpenerJson(&wild_handler, scratch, "plugin:opener|open_url", .{ .url = "https://partner.example/ok" }, 200, null);
+    try testing.expectEqual(@as(usize, 3), spy.calls);
+    try dispatchOpenerJson(&wild_handler, scratch, "plugin:opener|open_url", .{ .url = "https://blocked.example/secret" }, 400, "OutOfScope");
+    try testing.expectEqual(@as(usize, 3), spy.calls);
+
+    // 3. Unscoped grant permits mailto: with a non-empty body and fails on missing permission.
+    var unscoped_policy = try acl.Policy.init(testing.allocator, .{
+        .files = &.{.{
+            .file_name = "opener-mailto.json",
+            .json = "{\"identifier\":\"unscoped\",\"permissions\":[\"opener:allow-open-url\"]}",
+        }},
+    });
+    defer unscoped_policy.deinit();
+    var unscoped_bound = OpenerTestSchema.bind(.{ .opener = &state }).withAuthCtx(unscoped_policy.context(), acl.Policy.authorizeCtx);
+    var unscoped_handler = unscoped_bound.handler();
+    try dispatchOpenerJson(&unscoped_handler, scratch, "plugin:opener|open_url", .{ .url = "mailto:team@example.com" }, 200, null);
+    try testing.expectEqual(@as(usize, 4), spy.calls);
+
+    var empty_policy = try acl.Policy.init(testing.allocator, .{
+        .files = &.{.{
+            .file_name = "no-opener.json",
+            .json = "{\"identifier\":\"none\",\"permissions\":[\"opener:default\"]}",
+        }},
+    });
+    defer empty_policy.deinit();
+    var denied_bound = OpenerTestSchema.bind(.{ .opener = &state }).withAuthCtx(empty_policy.context(), acl.Policy.authorizeCtx);
+    var denied_handler = denied_bound.handler();
+    try dispatchOpenerJson(&denied_handler, scratch, "plugin:opener|open_url", .{ .url = "https://allowed.example/docs" }, 403, "Forbidden");
+    try testing.expectEqual(@as(usize, 4), spy.calls);
+}
+
+test "plugin:opener|open_path enforces normalization, UNC/scheme rejection, and ACL scopes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+
+    var spy: SpyOpener = .{};
+    var state = try plugins.PluginState.init(testing.allocator, testing.io, .{ .opener = spy.provider() });
+    defer state.deinit();
+
+    var policy = try acl.Policy.init(testing.allocator, .{
+        .files = &.{.{
+            .file_name = "opener-path.json",
+            .json =
+            \\{"identifier":"opener-path","permissions":[
+            \\  {"identifier":"opener:allow-open-path",
+            \\   "allow":[{"path":"/app/**"},{"path":"C:/Users/app/**"}],
+            \\   "deny":[{"path":"/app/secret/**"},{"path":"C:/Users/app/secret/**"}]}
+            \\]}
+            ,
+        }},
+    });
+    defer policy.deinit();
+
+    var bound = OpenerTestSchema.bind(.{ .opener = &state }).withAuthCtx(policy.context(), acl.Policy.authorizeCtx);
+    var handler = bound.handler();
+
+    if (path_mod.PathStyle.current() == .windows) {
+        try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_path", .{ .path = "C:\\Users\\app\\docs\\..\\note.txt" }, 200, null);
+        try testing.expectEqual(@as(usize, 1), spy.calls);
+        try testing.expectEqualStrings("C:\\Users\\app\\note.txt", spy.lastTarget());
+
+        try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_path", .{ .path = "C:\\Users\\app\\..\\..\\Windows\\win.ini" }, 400, "OutOfScope");
+        try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_path", .{ .path = "C:\\Users\\app\\secret\\key.txt" }, 400, "OutOfScope");
+        try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_path", .{ .path = "/D:C:\\Windows" }, 400, "InvalidValue");
+    } else {
+        try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_path", .{ .path = "/app/docs/./sub/../guide.txt" }, 200, null);
+        try testing.expectEqual(@as(usize, 1), spy.calls);
+        try testing.expectEqualStrings("/app/docs/guide.txt", spy.lastTarget());
+
+        try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_path", .{ .path = "/app/docs/../../etc/passwd" }, 400, "OutOfScope");
+        try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_path", .{ .path = "/app/secret/key.txt" }, 400, "OutOfScope");
+        try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_path", .{ .path = "/D:C:\\Windows" }, 400, "OutOfScope");
+
+        // Windows drive path is permitted when ACL allows it (never misclassified as a URI scheme).
+        try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_path", .{ .path = "C:\\Users\\app\\note.txt" }, 200, null);
+        try testing.expectEqual(@as(usize, 2), spy.calls);
+        try testing.expectEqualStrings("C:\\Users\\app\\note.txt", spy.lastTarget());
+    }
+
+    const calls_before_invalid = spy.calls;
+    const invalid_paths = [_][]const u8{
+        "",
+        "-rf",
+        "./-rf",
+        "\\\\evil\\share\\x",
+        "//evil/share/x",
+        "\\/evil\\share",
+        "/\\evil\\share",
+        "file:///etc/passwd",
+        "a/../file:///etc/passwd",
+        "smb://evil/share",
+        "./smb://evil/share",
+        "ms-msdt:/id",
+        "./ms-msdt:/id",
+        "./javascript:alert(1)",
+        "a/../javascript:alert(1)",
+        "../secret.txt",
+        "..\\secret.txt",
+        "..",
+        "foo/../..",
+        "a\nb",
+        "a\x00b",
+        "a\x7fb",
+    };
+    const os_specific_invalid: []const []const u8 = if (path_mod.PathStyle.current() == .windows)
+        &.{ "C:..\\secret.txt", "C:..", "a\\..\\C:..\\secret.txt", "./C:secret.txt" }
+    else
+        &.{ "./\\\\evil\\share", "a/../\\\\evil\\share" };
+
+    var unscoped_bound = OpenerTestSchema.bind(.{ .opener = &state });
+    var unscoped_handler = unscoped_bound.handler();
+    for (&[_]*rpc.Handler{ &handler, &unscoped_handler }) |h_ptr| {
+        for (invalid_paths) |bad| {
+            try dispatchOpenerJson(h_ptr, scratch, "plugin:opener|open_path", .{ .path = bad }, 400, "InvalidValue");
+        }
+        for (os_specific_invalid) |bad| {
+            try dispatchOpenerJson(h_ptr, scratch, "plugin:opener|open_path", .{ .path = bad }, 400, "InvalidValue");
+        }
+    }
+    try testing.expectEqual(calls_before_invalid, spy.calls);
+
+    // Host-independent post-normalization smuggling & Windows drive-relative checks for both OS styles.
+    try testing.expect(isUnsafeOpenPath(.windows, "C:..\\secret.txt"));
+    try testing.expect(isUnsafeOpenPath(.windows, "C:.."));
+    try testing.expect(isUnsafeOpenPath(.windows, "C:rel"));
+    try testing.expect(!isUnsafeOpenPath(.windows, "C:\\Users\\app\\note.txt"));
+    try testing.expect(!isUnsafeOpenPath(.windows, "C:/Users/app/note.txt"));
+    try testing.expect(isUnsafeOpenPath(.posix, try path_mod.normalizeWithStyle(scratch, .posix, "./\\\\evil\\share")));
+    try testing.expect(isUnsafeOpenPath(.windows, try path_mod.normalizeWithStyle(scratch, .windows, "a\\..\\C:..\\secret.txt")));
+    try testing.expect(isUnsafeOpenPath(.windows, try path_mod.normalizeWithStyle(scratch, .windows, "./C:secret.txt")));
+
+    // Windows case-folded deny rule blocks case variants without invoking provider.
+    policy.withPlatform(.windows);
+    try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_path", .{ .path = "C:\\Users\\app\\SECRET\\key.txt" }, 400, "OutOfScope");
+    try testing.expectEqual(calls_before_invalid, spy.calls);
+
+    // Direct call with `testing.allocator` as `ctx.scratch` leaks 0 bytes.
+    var direct_ctx = rpc.Ctx.init(testing.io, testing.allocator);
+    direct_ctx.acl_scope_json = "[{\"allow\":[{\"path\":\"/app/**\"}]}]";
+    if (path_mod.PathStyle.current() != .windows) {
+        try plugins.OpenerCommands.open_path(&direct_ctx, &state, .{ .path = "/app/docs/./direct.txt" });
+        try testing.expectEqual(calls_before_invalid + 1, spy.calls);
+        try testing.expectEqualStrings("/app/docs/direct.txt", spy.lastTarget());
+        try testing.expectError(error.OutOfScope, plugins.OpenerCommands.open_path(&direct_ctx, &state, .{ .path = "/app/docs/../../etc/passwd" }));
+    }
 }
