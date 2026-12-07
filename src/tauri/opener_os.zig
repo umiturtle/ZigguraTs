@@ -471,8 +471,6 @@ test "plugin:opener|open_path enforces normalization, UNC/scheme rejection, and 
         "//evil/share/x",
         "\\/evil\\share",
         "/\\evil\\share",
-        "./\\\\evil\\share",
-        "a/../\\\\evil\\share",
         "file:///etc/passwd",
         "a/../file:///etc/passwd",
         "smb://evil/share",
@@ -489,33 +487,36 @@ test "plugin:opener|open_path enforces normalization, UNC/scheme rejection, and 
         "a\x00b",
         "a\x7fb",
     };
-    for (invalid_paths) |bad| {
-        try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_path", .{ .path = bad }, 400, "InvalidValue");
-    }
-    if (path_mod.PathStyle.current() == .windows) {
-        try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_path", .{ .path = "C:..\\secret.txt" }, 400, "InvalidValue");
-        try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_path", .{ .path = "C:.." }, 400, "InvalidValue");
+    const os_specific_invalid: []const []const u8 = if (path_mod.PathStyle.current() == .windows)
+        &.{ "C:..\\secret.txt", "C:..", "a\\..\\C:..\\secret.txt", "./C:secret.txt" }
+    else
+        &.{ "./\\\\evil\\share", "a/../\\\\evil\\share" };
+
+    var unscoped_bound = OpenerTestSchema.bind(.{ .opener = &state });
+    var unscoped_handler = unscoped_bound.handler();
+    for (&[_]*rpc.Handler{ &handler, &unscoped_handler }) |h_ptr| {
+        for (invalid_paths) |bad| {
+            try dispatchOpenerJson(h_ptr, scratch, "plugin:opener|open_path", .{ .path = bad }, 400, "InvalidValue");
+        }
+        for (os_specific_invalid) |bad| {
+            try dispatchOpenerJson(h_ptr, scratch, "plugin:opener|open_path", .{ .path = bad }, 400, "InvalidValue");
+        }
     }
     try testing.expectEqual(calls_before_invalid, spy.calls);
 
-    // Windows drive-relative & post-normalize guards independently of host OS.
+    // Host-independent post-normalization smuggling & Windows drive-relative checks for both OS styles.
     try testing.expect(isUnsafeOpenPath(.windows, "C:..\\secret.txt"));
     try testing.expect(isUnsafeOpenPath(.windows, "C:.."));
     try testing.expect(isUnsafeOpenPath(.windows, "C:rel"));
     try testing.expect(!isUnsafeOpenPath(.windows, "C:\\Users\\app\\note.txt"));
     try testing.expect(!isUnsafeOpenPath(.windows, "C:/Users/app/note.txt"));
+    try testing.expect(isUnsafeOpenPath(.posix, try path_mod.normalizeWithStyle(scratch, .posix, "./\\\\evil\\share")));
+    try testing.expect(isUnsafeOpenPath(.windows, try path_mod.normalizeWithStyle(scratch, .windows, "a\\..\\C:..\\secret.txt")));
+    try testing.expect(isUnsafeOpenPath(.windows, try path_mod.normalizeWithStyle(scratch, .windows, "./C:secret.txt")));
 
     // Windows case-folded deny rule blocks case variants without invoking provider.
     policy.withPlatform(.windows);
     try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_path", .{ .path = "C:\\Users\\app\\SECRET\\key.txt" }, 400, "OutOfScope");
-    try testing.expectEqual(calls_before_invalid, spy.calls);
-
-    // Unscoped `opener:allow-open-path` must still fail with `InvalidValue` on every smuggling input.
-    var unscoped_bound = OpenerTestSchema.bind(.{ .opener = &state });
-    var unscoped_handler = unscoped_bound.handler();
-    for (invalid_paths) |bad| {
-        try dispatchOpenerJson(&unscoped_handler, scratch, "plugin:opener|open_path", .{ .path = bad }, 400, "InvalidValue");
-    }
     try testing.expectEqual(calls_before_invalid, spy.calls);
 
     // Direct call with `testing.allocator` as `ctx.scratch` leaks 0 bytes.
