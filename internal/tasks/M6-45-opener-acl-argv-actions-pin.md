@@ -4,10 +4,10 @@
 - **Issue**: #105
 - **Branch**: `feature/m6-45-opener-acl-argv-actions-pin`
 - **Author**: Antigravity (Opener ACL/Argv Worker + Actions SHA Pinning Worker)
-- **Reviewer**: Antigravity Independent Reviewer Subagent (`zts-reviewer`)
+- **Reviewer**: Antigravity Independent Reviewer Subagent (`zts-reviewer`, `9455ad22`)
 - **Scope**: `src/tauri/opener_os.zig`, `src/tauri/plugins.zig`, `.github/workflows/ci.yml`, `.github/workflows/pages.yml`, `.github/workflows/release.yml`, `internal/tasks/M6-45-opener-acl-argv-actions-pin.md`
 - **Upstream Reference**: `vendor/tauri-plugins-workspace/plugins/opener/`
-- **Next Step**: Complete independent `zts-reviewer` cross-review (`VERDICT: PASS`), record sign-off, push branch, open PR `--base develop` (`Closes #105`), and confirm 3-OS GitHub Actions CI green.
+- **Next Step**: Push `feature/m6-45-opener-acl-argv-actions-pin`, open PR `--base develop` (`Closes #105`), and confirm 3-OS GitHub Actions CI green.
 
 ---
 
@@ -17,7 +17,8 @@
 - [x] **`OsOpener` OS コマンド引数・UNC/リパース対策 (`src/tauri/opener_os.zig`)**: `isUncPath` / `hasUriScheme` / `hasControlChar` / `isUnsafeOpenPath` を公開し、`buildCommand` で Windows の `/` 先頭無条件拒否（`/D:C:\Windows` 等を完全遮断）、POSIX の `-` 先頭無条件拒否、Linux `xdg-open` の `--` 削除（常に 2 引数）を実装し、`buildCommand` および scoped/unscoped RPC エンドツーエンドのセキュリティテストを追加（`530 <= 800` 行）。
 - [x] **GitHub Actions コミット SHA ピン留め (`.github/workflows/{ci,pages,release}.yml`)**: すべての外部 `uses:`（計 45 箇所: `ci.yml` 29、`pages.yml` 6、`release.yml` 10）を 40 桁コミット SHA + `# vN` コメントへ固定。
 - [x] `AGORA_ROOT=/home/antigravity/umiturtle/Agora bash scripts/gate.sh` (`ALL GATES PASSED`), `python3 scripts/check-os-boundary.py --strict`, および Windows/macOS cross-target `--test-no-exec` 通過確認済み。
-- [ ] 独立クロスレビュー (`zts-reviewer`, `Author != Reviewer`) で `VERDICT: PASS` を取得し、3-OS GitHub Actions CI が通過すること。
+- [x] 独立クロスレビュー (`zts-reviewer`, `Author != Reviewer`) で `VERDICT: PASS` を取得。
+- [ ] 3-OS GitHub Actions CI green.
 
 ---
 
@@ -28,5 +29,6 @@
   - `src/tauri/plugins.zig` (901行、ベースライン 906 行以下): `PluginError` に `OutOfScope` 追加、`OpenerCommands.open_url` に空本体・制御文字拒否 + `acl.scopeAllowsUrl` 強制、`OpenerCommands.open_path` に正規化前後双方での `opener_os.isUnsafeOpenPath` チェック + `path.normalizeWithStyle` 正規化 + `acl.scopeAllowsPath` 強制を実装。
   - `.github/workflows/ci.yml` (29件), `.github/workflows/pages.yml` (6件), `.github/workflows/release.yml` (10件) の全 45 `uses:` を 40 桁 SHA + `# vN` へピン留め（`YAML.safe_load_file` および全行正規表現検証パス）。
   - `AGORA_ROOT=/home/antigravity/umiturtle/Agora bash scripts/gate.sh` (`ALL GATES PASSED`, `zts_tauri` 198/198 pass, 0 leaks)、`python3 scripts/check-os-boundary.py --strict` (`OK os-boundary findings=0 known=0`)、Windows/macOS `--test-no-exec` 通過。
+  - 独立クロスレビュー (`zts-reviewer`, `9455ad22`) がコミット `8f9d652`（`origin/develop...HEAD` 全差分）を再検証し `VERDICT: PASS`。
 - **作業中・直前の状態**:
-  - `zts-reviewer` (`9455ad22`) 指摘の正規化後密輸・`C:..` 修正をコミットし、独立クロスレビュー再承認後に Push / PR 作成へ進む。
+  - Push して PR (`--base develop`, `Closes #105`) を作成し、ピン留めした SHA を含む 3 OS GitHub Actions CI を検証する。
