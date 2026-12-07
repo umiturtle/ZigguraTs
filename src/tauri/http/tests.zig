@@ -283,3 +283,224 @@ test "http dispatches through rpc.Schema with camelCase clientConfig" {
     try testing.expect(std.mem.indexOf(u8, r3.body.slice(), "PrivateAddressBlocked") != null);
     // r2 left a body open; deinit closes it.
 }
+
+test "M6-44: closeBody during in-flight readBody defers close until read finishes without UAF" {
+    const BarrierBody = struct {
+        allocator: std.mem.Allocator,
+        entered: *std.atomic.Value(bool),
+        release: *std.atomic.Value(bool),
+        close_count: *std.atomic.Value(usize),
+        magic: u64 = 0xCAFE_BABE_1234_5678,
+        payload: [5]u8 = "hello".*,
+
+        const vtable: http.Body.VTable = .{ .read = read, .close = close };
+
+        fn asBody(self: *@This()) http.Body {
+            return .{ .ctx = self, .vtable = &vtable };
+        }
+
+        fn read(ctx: ?*anyopaque, buf: []u8) http.TransportError!usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.entered.store(true, .release);
+            while (!self.release.load(.acquire)) {
+                std.Thread.yield() catch {};
+            }
+            if (self.magic != 0xCAFE_BABE_1234_5678) @panic("UAF detected in BarrierBody.read");
+            const n = @min(buf.len, self.payload.len);
+            @memcpy(buf[0..n], self.payload[0..n]);
+            return n;
+        }
+
+        fn close(ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.magic != 0xCAFE_BABE_1234_5678) @panic("double-free or UAF in BarrierBody.close");
+            self.magic = 0;
+            _ = self.close_count.fetchAdd(1, .acq_rel);
+            const a = self.allocator;
+            a.destroy(self);
+        }
+    };
+
+    var entered: std.atomic.Value(bool) = .init(false);
+    var release: std.atomic.Value(bool) = .init(false);
+    var close_count: std.atomic.Value(usize) = .init(0);
+
+    var state = http.HttpState.init(testing.allocator, testing.io, null, allow_all);
+    defer state.deinit();
+
+    const body_state = try testing.allocator.create(BarrierBody);
+    body_state.* = .{
+        .allocator = testing.allocator,
+        .entered = &entered,
+        .release = &release,
+        .close_count = &close_count,
+    };
+    const rid = try state.storeBody(.{ .status = 200, .body = body_state.asBody() });
+
+    const ReaderCtx = struct {
+        state: *http.HttpState,
+        rid: u53,
+        result: http.HttpError!usize = 0,
+
+        fn run(c: *@This()) void {
+            var buf: [16]u8 = undefined;
+            c.result = c.state.readBody(c.rid, &buf);
+        }
+    };
+    var rctx = ReaderCtx{ .state = &state, .rid = rid };
+    const thread = try std.Thread.spawn(.{}, ReaderCtx.run, .{&rctx});
+
+    while (!entered.load(.acquire)) {
+        std.Thread.yield() catch {};
+    }
+
+    try state.closeBody(rid);
+    try testing.expectEqual(@as(usize, 0), close_count.load(.acquire));
+    try testing.expectError(error.BadResourceId, state.closeBody(rid));
+
+    var buf2: [16]u8 = undefined;
+    try testing.expectError(error.BadResourceId, state.readBody(rid, &buf2));
+
+    release.store(true, .release);
+    thread.join();
+
+    try testing.expectError(error.BadResourceId, rctx.result);
+    try testing.expectEqual(@as(usize, 1), close_count.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), state.openHandles());
+}
+
+test "M6-44: concurrent readBody and closeBody serialize body access and close exactly once" {
+    const body_count = 50;
+    const RaceBody = struct {
+        allocator: std.mem.Allocator,
+        close_count: *std.atomic.Value(usize),
+        active_readers: usize = 0,
+        chunks_left: usize = 6,
+        magic: u64 = 0x1122_3344_5566_7788,
+
+        const vtable: http.Body.VTable = .{ .read = read, .close = close };
+
+        fn asBody(self: *@This()) http.Body {
+            return .{ .ctx = self, .vtable = &vtable };
+        }
+
+        fn read(ctx: ?*anyopaque, buf: []u8) http.TransportError!usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.magic != 0x1122_3344_5566_7788) @panic("UAF detected in RaceBody.read");
+            const active = @atomicRmw(usize, &self.active_readers, .Add, 1, .acq_rel) + 1;
+            if (active > 1) @panic("concurrent readBody calls were not serialized");
+            defer {
+                const remaining = @atomicRmw(usize, &self.active_readers, .Sub, 1, .acq_rel) - 1;
+                if (remaining != 0) @panic("unexpected active_readers count after read");
+            }
+            std.Thread.yield() catch {};
+            if (self.chunks_left == 0) return 0;
+            self.chunks_left -= 1;
+            if (buf.len > 0) buf[0] = 'x';
+            return if (buf.len > 0) 1 else 0;
+        }
+
+        fn close(ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.magic != 0x1122_3344_5566_7788) @panic("double-free or UAF detected in RaceBody.close");
+            if (@atomicLoad(usize, &self.active_readers, .acquire) != 0) @panic("close called during active read");
+            self.magic = 0;
+            _ = self.close_count.fetchAdd(1, .acq_rel);
+            const a = self.allocator;
+            a.destroy(self);
+        }
+    };
+
+    var close_counts: [body_count]std.atomic.Value(usize) = undefined;
+    for (&close_counts) |*c| c.* = .init(0);
+
+    var state = http.HttpState.init(testing.allocator, testing.io, null, allow_all);
+    defer state.deinit();
+
+    var rids: [body_count]u53 = undefined;
+    for (0..body_count) |i| {
+        const body_state = try testing.allocator.create(RaceBody);
+        body_state.* = .{
+            .allocator = testing.allocator,
+            .close_count = &close_counts[i],
+        };
+        rids[i] = try state.storeBody(.{ .status = 200, .body = body_state.asBody() });
+    }
+
+    var start: std.atomic.Value(bool) = .init(false);
+
+    const ReaderWorker = struct {
+        state: *http.HttpState,
+        rids: []const u53,
+        start: *std.atomic.Value(bool),
+        reverse: bool,
+
+        fn run(self: @This()) void {
+            while (!self.start.load(.acquire)) std.Thread.yield() catch {};
+            var closed: [body_count]bool = @splat(false);
+            var open_left: usize = body_count;
+            var buf: [8]u8 = undefined;
+            while (open_left > 0) {
+                var step: usize = 0;
+                while (step < body_count) : (step += 1) {
+                    const idx = if (self.reverse) (body_count - 1 - step) else step;
+                    if (closed[idx]) continue;
+                    const n = self.state.readBody(self.rids[idx], &buf) catch |err| switch (err) {
+                        error.BadResourceId => {
+                            closed[idx] = true;
+                            open_left -= 1;
+                            continue;
+                        },
+                        else => @panic("unexpected readBody error in race test"),
+                    };
+                    if (n == 0) {
+                        closed[idx] = true;
+                        open_left -= 1;
+                    }
+                }
+            }
+        }
+    };
+
+    const CloserWorker = struct {
+        state: *http.HttpState,
+        rids: []const u53,
+        start: *std.atomic.Value(bool),
+
+        fn run(self: @This()) void {
+            while (!self.start.load(.acquire)) std.Thread.yield() catch {};
+            var step: usize = 0;
+            while (step < body_count) : (step += 1) {
+                if ((step % 3) == 0) std.Thread.yield() catch {};
+                const idx = (step * 17) % body_count;
+                self.state.closeBody(self.rids[idx]) catch |err| switch (err) {
+                    error.BadResourceId => {},
+                    else => @panic("unexpected closeBody error in race test"),
+                };
+            }
+        }
+    };
+
+    const r1 = try std.Thread.spawn(.{}, ReaderWorker.run, .{ReaderWorker{ .state = &state, .rids = &rids, .start = &start, .reverse = false }});
+    const r2 = std.Thread.spawn(.{}, ReaderWorker.run, .{ReaderWorker{ .state = &state, .rids = &rids, .start = &start, .reverse = true }}) catch |err| {
+        start.store(true, .release);
+        r1.join();
+        return err;
+    };
+    const closer = std.Thread.spawn(.{}, CloserWorker.run, .{CloserWorker{ .state = &state, .rids = &rids, .start = &start }}) catch |err| {
+        start.store(true, .release);
+        r1.join();
+        r2.join();
+        return err;
+    };
+
+    start.store(true, .release);
+    r1.join();
+    r2.join();
+    closer.join();
+
+    for (&close_counts) |*c| {
+        try testing.expectEqual(@as(usize, 1), c.load(.acquire));
+    }
+    try testing.expectEqual(@as(u32, 0), state.openHandles());
+}

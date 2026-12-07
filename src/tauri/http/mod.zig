@@ -157,6 +157,8 @@ const PendingRequest = struct {
 const BodyEntry = struct {
     body: Body,
     read_total: usize = 0,
+    in_flight: bool = false,
+    closing: bool = false,
 };
 
 const RequestHandle = core.Handle(.http_request);
@@ -170,6 +172,8 @@ pub const HttpState = struct {
     io: Io,
     /// Guards both pools.
     mu: Io.Mutex = .init,
+    /// Wakes waiters when an in-flight body read finishes or closes.
+    cond: Io.Condition = .init,
     /// Installed transport; `null` makes every send fail with `Unsupported`.
     transport: ?Transport,
     /// URL rules and limits.
@@ -309,41 +313,87 @@ pub const HttpState = struct {
     /// body is closed and its `rid` released. Any error also closes and releases it.
     pub fn readBody(self: *HttpState, rid: u53, buf: []u8) HttpError!usize {
         const h = BodyHandle.fromU53(rid) catch return error.BadResourceId;
+        const b = blk: {
+            self.mu.lockUncancelable(self.io);
+            while (true) {
+                const entry = self.bodies.getPtr(h) orelse {
+                    self.mu.unlock(self.io);
+                    return error.BadResourceId;
+                };
+                if (entry.closing) {
+                    self.mu.unlock(self.io);
+                    return error.BadResourceId;
+                }
+                if (!entry.in_flight) {
+                    entry.in_flight = true;
+                    const body = entry.body;
+                    self.mu.unlock(self.io);
+                    break :blk body;
+                }
+                self.cond.waitUncancelable(self.io, &self.mu);
+            }
+        };
+
+        const read_res = b.read(buf);
+
         self.mu.lockUncancelable(self.io);
-        const entry = self.bodies.getPtr(h) orelse {
+        const entry = self.bodies.getPtr(h).?;
+        entry.in_flight = false;
+        if (read_res) |n| {
+            if (entry.closing) {
+                _ = self.bodies.release(h) catch {};
+                self.cond.broadcast(self.io);
+                self.mu.unlock(self.io);
+                b.close();
+                return error.BadResourceId;
+            }
+            entry.read_total = std.math.add(usize, entry.read_total, n) catch std.math.maxInt(usize);
+            const too_large = entry.read_total > self.scope.max_response_bytes;
+            if (n == 0 or too_large) {
+                _ = self.bodies.release(h) catch {};
+                self.cond.broadcast(self.io);
+                self.mu.unlock(self.io);
+                b.close();
+                if (too_large) return error.ResponseTooLarge;
+                return n;
+            }
+            self.cond.broadcast(self.io);
             self.mu.unlock(self.io);
-            return error.BadResourceId;
-        };
-        const b = entry.body;
-        self.mu.unlock(self.io);
-        const n = b.read(buf) catch |err| {
-            self.closeBody(rid) catch {};
+            return n;
+        } else |err| {
+            _ = self.bodies.release(h) catch {};
+            self.cond.broadcast(self.io);
+            self.mu.unlock(self.io);
+            b.close();
             return err;
-        };
-        self.mu.lockUncancelable(self.io);
-        const live = self.bodies.getPtr(h);
-        var too_large = false;
-        if (live) |e| {
-            e.read_total += n;
-            too_large = e.read_total > self.scope.max_response_bytes;
         }
-        self.mu.unlock(self.io);
-        if (live == null) return error.BadResourceId;
-        if (n == 0 or too_large) try self.closeBody(rid);
-        if (too_large) return error.ResponseTooLarge;
-        return n;
     }
 
     /// Closes body `rid` and releases its handle.
     pub fn closeBody(self: *HttpState, rid: u53) HttpError!void {
         const h = BodyHandle.fromU53(rid) catch return error.BadResourceId;
         self.mu.lockUncancelable(self.io);
-        const entry = self.bodies.release(h) catch {
+        const entry = self.bodies.getPtr(h) orelse {
             self.mu.unlock(self.io);
             return error.BadResourceId;
         };
+        if (entry.closing) {
+            self.mu.unlock(self.io);
+            return error.BadResourceId;
+        }
+        if (entry.in_flight) {
+            entry.closing = true;
+            self.cond.broadcast(self.io);
+            self.mu.unlock(self.io);
+            return;
+        }
+        const released = self.bodies.release(h) catch {
+            self.mu.unlock(self.io);
+            return error.BadResourceId;
+        };
+        self.cond.broadcast(self.io);
         self.mu.unlock(self.io);
-        entry.body.close();
+        released.body.close();
     }
 };
 
