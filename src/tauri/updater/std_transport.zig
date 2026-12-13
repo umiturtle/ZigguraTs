@@ -73,6 +73,7 @@ pub const StdUpdaterTransport = struct {
     /// open on any path.
     pub fn get(self: *StdUpdaterTransport, allocator: Allocator, url: []const u8, max_bytes: usize) updater.TransportError![]u8 {
         const uri = parseUrl(url) orelse return error.Network;
+        var redirect_buf: [8192]u8 = undefined;
         var request = self.client.request(.GET, uri, .{
             .redirect_behavior = redirectBehavior(self.max_redirects),
         }) catch |err| return mapError(err);
@@ -83,7 +84,7 @@ pub const StdUpdaterTransport = struct {
             conn.closing = true;
         };
         request.sendBodiless() catch |err| return mapError(err);
-        var response = request.receiveHead(&.{}) catch |err| return mapError(err);
+        var response = request.receiveHead(&redirect_buf) catch |err| return mapError(err);
         if (!isSuccess(@intCast(@backingInt(response.head.status)))) return error.HttpStatus;
         if (response.head.content_length) |declared| {
             if (declared > max_bytes) return error.TooLarge;
@@ -112,6 +113,7 @@ pub const StdUpdaterTransport = struct {
         sink: updater.ChunkSink,
     ) updater.UpdaterError!void {
         const uri = parseUrl(url) orelse return error.Network;
+        var redirect_buf: [8192]u8 = undefined;
         var request = self.client.request(.GET, uri, .{
             .redirect_behavior = redirectBehavior(self.max_redirects),
         }) catch |err| return mapError(err);
@@ -120,7 +122,7 @@ pub const StdUpdaterTransport = struct {
             conn.closing = true;
         };
         request.sendBodiless() catch |err| return mapError(err);
-        var response = request.receiveHead(&.{}) catch |err| return mapError(err);
+        var response = request.receiveHead(&redirect_buf) catch |err| return mapError(err);
         if (!isSuccess(@intCast(@backingInt(response.head.status)))) return error.HttpStatus;
         if (response.head.content_length) |declared| {
             if (declared > max_bytes) return error.TooLarge;

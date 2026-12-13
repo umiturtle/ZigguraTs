@@ -52,7 +52,19 @@ const UpdaterServer = struct {
             var srv = std.http.Server.init(&reader.interface, &writer.interface);
             var req = srv.receiveHead() catch continue;
             const hdrs = [_]std.http.Header{.{ .name = "connection", .value = "close" }};
-            if (std.mem.eql(u8, req.head.target, "/latest.json")) {
+            if (std.mem.eql(u8, req.head.target, "/redir-manifest")) {
+                const redir = [_]std.http.Header{
+                    .{ .name = "location", .value = "/latest.json" },
+                    .{ .name = "connection", .value = "close" },
+                };
+                req.respond("", .{ .status = .found, .keep_alive = false, .extra_headers = &redir }) catch {};
+            } else if (std.mem.eql(u8, req.head.target, "/redir-bin")) {
+                const redir = [_]std.http.Header{
+                    .{ .name = "location", .value = "/app.bin" },
+                    .{ .name = "connection", .value = "close" },
+                };
+                req.respond("", .{ .status = .found, .keep_alive = false, .extra_headers = &redir }) catch {};
+            } else if (std.mem.eql(u8, req.head.target, "/latest.json")) {
                 req.respond(self.manifest_json, .{ .status = .ok, .keep_alive = false, .extra_headers = &hdrs }) catch {};
             } else if (std.mem.eql(u8, req.head.target, "/app.bin")) {
                 req.respond(self.artifact_bytes, .{ .status = .ok, .keep_alive = false, .extra_headers = &hdrs }) catch {};
@@ -423,5 +435,74 @@ test "StdUpdaterTransport + AtomicFileInstaller: chunked stream exceeding max_by
     const intact = try tmp.dir.readFileAlloc(testing.io, "myapp", testing.allocator, .limited(1024));
     defer testing.allocator.free(intact);
     try testing.expectEqualStrings(old_bin, intact);
+    try expectNoTempFiles(&tmp);
+}
+
+test "StdUpdaterTransport + AtomicFileInstaller: follows 302 redirects on manifest and streamed artefact" {
+    const old_bin = "OLD-REDIR";
+    const new_bin_len = 20 * 1024;
+    const new_bin = try testing.allocator.alloc(u8, new_bin_len);
+    defer testing.allocator.free(new_bin);
+    for (new_bin, 0..) |*b, i| b.* = @intCast((i * 17 + 5) & 0xff);
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var dir_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    const target_path = try std.fmt.allocPrint(testing.allocator, "{s}/myapp", .{dir_path});
+    defer testing.allocator.free(target_path);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "myapp", .data = old_bin });
+
+    const kp = verify.testKeyPair(19);
+    var pub_buf: [64]u8 = undefined;
+    const pubkey = verify.testMinisignPub(&pub_buf, kp, @splat(6));
+    var sig_buf: [512]u8 = undefined;
+    const sig_text = try verify.testMinisign(&sig_buf, kp, @splat(6), new_bin, "file:redir");
+    var wrap_buf: [1024]u8 = undefined;
+    const sig_b64 = std.base64.standard.Encoder.encode(&wrap_buf, sig_text);
+
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(new_bin, &digest, .{});
+    const sha_hex = std.fmt.bytesToHex(digest, .lower);
+
+    // 4 requests: /redir-manifest -> /latest.json -> /redir-bin -> /app.bin
+    var srv = try UpdaterServer.start(testing.io, "", new_bin, 4);
+    var manifest_buf: [2048]u8 = undefined;
+    srv.manifest_json = try std.fmt.bufPrint(&manifest_buf,
+        \\{{"version":"2.1.0","platforms":{{"linux-x86_64":
+        \\{{"url":"http://127.0.0.1:{d}/redir-bin","signature":"{s}","sha256":"{s}"}}}}}}
+    , .{ srv.port, sig_b64, sha_hex });
+    try srv.spawn();
+    defer srv.stop();
+
+    var transport = StdUpdaterTransport.init(testing.allocator, testing.io);
+    defer transport.deinit();
+    var installer: AtomicFileInstaller = .{
+        .io = testing.io,
+        .allocator = testing.allocator,
+        .target_path = target_path,
+        .make_executable = false,
+    };
+
+    var ep_buf: [64]u8 = undefined;
+    const endpoint = try std.fmt.bufPrint(&ep_buf, "http://127.0.0.1:{d}/redir-manifest", .{srv.port});
+    var state = up.UpdaterState.init(testing.allocator, testing.io, .{
+        .current_version = "1.0.0",
+        .target = "linux-x86_64",
+        .endpoints = &.{endpoint},
+        .pubkey = pubkey,
+        .transport = transport.transport(),
+        .installer = installer.installer(),
+    });
+    defer state.deinit();
+
+    const info = (try state.check(testing.allocator)) orelse return error.TestUnexpectedResult;
+    defer info.deinit(testing.allocator);
+    try testing.expectEqualStrings("2.1.0", info.version);
+    try state.downloadAndInstall();
+
+    const installed = try tmp.dir.readFileAlloc(testing.io, "myapp", testing.allocator, .limited(new_bin_len + 16));
+    defer testing.allocator.free(installed);
+    try testing.expectEqualSlices(u8, new_bin, installed);
     try expectNoTempFiles(&tmp);
 }

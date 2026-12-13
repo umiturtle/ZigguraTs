@@ -163,42 +163,31 @@ pub const StdHttpTransport = struct {
         protocol: std_http.Client.Protocol,
     ) plugin.TransportError!*std_http.Client.Connection {
         const orig_host = Io.net.HostName.init(host_slice) catch return error.ProtocolError;
-        var canon_buf: [Io.net.HostName.max_len]u8 = undefined;
         var lookup_buf: [32]Io.net.HostName.LookupResult = undefined;
         var queue: Io.Queue(Io.net.HostName.LookupResult) = .init(&lookup_buf);
-        orig_host.lookup(self.io, &queue, .{
-            .port = port,
-            .canonical_name_buffer = &canon_buf,
-        }) catch |err| return mapError(err);
-
-        var addr_count: usize = 0;
-        var pinned_ip4: ?Io.net.Ip4Address = null;
-        while (queue.getOneUncancelable(self.io)) |item| {
-            switch (item) {
-                .address => |addr| {
-                    addr_count += 1;
-                    if (self.block_private_hosts and scope.isPrivateIp(addr)) {
-                        return error.PrivateAddressBlocked;
-                    }
-                    if (pinned_ip4 == null) {
-                        switch (addr) {
-                            .ip4 => |ip4| pinned_ip4 = ip4,
-                            .ip6 => {},
-                        }
-                    }
-                },
-                .canonical_name => {},
+        var lookup_future = self.io.async(Io.net.HostName.lookup, .{
+            orig_host,
+            self.io,
+            &queue,
+            .{ .port = port, .canonical_name_buffer = null },
+        });
+        defer {
+            lookup_future.cancel(self.io) catch {};
+            while (queue.getOneUncancelable(self.io)) |_| {} else |err| switch (err) {
+                error.Closed => {},
             }
-        } else |err| switch (err) {
-            error.Closed => {},
         }
-        if (addr_count == 0) return error.ConnectionFailed;
+
+        const resolved = consumeLookupQueue(self.io, &queue, self.block_private_hosts);
+        lookup_future.await(self.io) catch |err| return mapError(err);
+        if (resolved.saw_private) return error.PrivateAddressBlocked;
+        if (resolved.addr_count == 0) return error.ConnectionFailed;
 
         if (protocol == .tls) {
             try self.ensureTlsCaBundle();
         }
 
-        if (pinned_ip4) |ip4| {
+        if (resolved.pinned_ip4) |ip4| {
             var ip4_buf: [16]u8 = undefined;
             const ip4_str = std.fmt.bufPrint(&ip4_buf, "{d}.{d}.{d}.{d}", .{
                 ip4.bytes[0], ip4.bytes[1], ip4.bytes[2], ip4.bytes[3],
@@ -449,4 +438,80 @@ test "StdHttpTransport refuses unknown methods, schemes and hosts without leakin
     try testing.expectError(error.PrivateAddressBlocked, transport.send(&private_v6));
     const private_host: plugin.Request = .{ .method = "GET", .url = "http://localhost:1/", .headers = &.{}, .body = "", .timeout_ms = 0 };
     try testing.expectError(error.PrivateAddressBlocked, transport.send(&private_host));
+}
+
+const LookupSummary = struct {
+    addr_count: usize = 0,
+    saw_private: bool = false,
+    pinned_ip4: ?Io.net.Ip4Address = null,
+};
+
+fn consumeLookupQueue(
+    io: Io,
+    queue: *Io.Queue(Io.net.HostName.LookupResult),
+    block_private_hosts: bool,
+) LookupSummary {
+    var summary: LookupSummary = .{};
+    while (queue.getOneUncancelable(io)) |item| {
+        switch (item) {
+            .address => |addr| {
+                summary.addr_count += 1;
+                if (block_private_hosts and scope.isPrivateIp(addr)) {
+                    summary.saw_private = true;
+                } else if (summary.pinned_ip4 == null) {
+                    switch (addr) {
+                        .ip4 => |ip4| summary.pinned_ip4 = ip4,
+                        .ip6 => {},
+                    }
+                }
+            },
+            .canonical_name => {},
+        }
+    } else |err| switch (err) {
+        error.Closed => {},
+    }
+    return summary;
+}
+
+test "M6-37: consumeLookupQueue drains >32 async DNS results without deadlock" {
+    const testing = std.testing;
+    const Producer = struct {
+        fn pushMany(io: Io, queue: *Io.Queue(Io.net.HostName.LookupResult), count: u8, private_idx: ?u8) void {
+            defer queue.close(io);
+            var i: u8 = 1;
+            while (i <= count) : (i += 1) {
+                const is_priv = if (private_idx) |idx| i == idx else false;
+                const b0: u8 = if (is_priv) 127 else 93;
+                const b1: u8 = if (is_priv) 0 else 184;
+                const b2: u8 = if (is_priv) 0 else 216;
+                const octet: u8 = if (is_priv) 1 else i;
+                queue.putOneUncancelable(io, .{ .address = .{ .ip4 = .{ .bytes = .{ b0, b1, b2, octet }, .port = 443 } } }) catch return;
+            }
+        }
+    };
+
+    // 40 public results pushed asynchronously into a 32-slot queue must not deadlock.
+    {
+        var buf: [32]Io.net.HostName.LookupResult = undefined;
+        var queue: Io.Queue(Io.net.HostName.LookupResult) = .init(&buf);
+        var fut = testing.io.async(Producer.pushMany, .{ testing.io, &queue, 40, null });
+        defer _ = fut.cancel(testing.io);
+        const summary = consumeLookupQueue(testing.io, &queue, true);
+        fut.await(testing.io);
+        try testing.expect(!summary.saw_private);
+        try testing.expectEqual(@as(usize, 40), summary.addr_count);
+        try testing.expectEqual([4]u8{ 93, 184, 216, 1 }, summary.pinned_ip4.?.bytes);
+    }
+
+    // Private record at index 1 or index 36 triggers saw_private while draining all 40 items without deadlock.
+    for ([_]u8{ 1, 36 }) |priv_idx| {
+        var buf: [32]Io.net.HostName.LookupResult = undefined;
+        var queue: Io.Queue(Io.net.HostName.LookupResult) = .init(&buf);
+        var fut = testing.io.async(Producer.pushMany, .{ testing.io, &queue, 40, priv_idx });
+        defer _ = fut.cancel(testing.io);
+        const summary = consumeLookupQueue(testing.io, &queue, true);
+        fut.await(testing.io);
+        try testing.expect(summary.saw_private);
+        try testing.expectEqual(@as(usize, 40), summary.addr_count);
+    }
 }
