@@ -42,6 +42,10 @@ pub fn checkLinks(
     pages: []const []const u8,
     links: []const LinkRef,
 ) Allocator.Error!LinkCheck {
+    var page_set: std.StringHashMapUnmanaged(void) = .empty;
+    try page_set.ensureTotalCapacity(arena, @intCast(pages.len));
+    for (pages) |page| page_set.putAssumeCapacity(page, {});
+
     var broken: std.ArrayListUnmanaged(BrokenLink) = .empty;
     var checked: usize = 0;
 
@@ -50,9 +54,13 @@ pub fn checkLinks(
         checked += 1;
 
         const resolved = try resolveRelative(arena, link.from, link.href);
-        if (contains(pages, resolved)) continue;
+        if (page_set.contains(resolved)) continue;
         // `../tasks/` (a link to a directory) resolves to that directory's generated index page.
-        if (contains(pages, try std.fmt.allocPrint(arena, "{s}/index.html", .{trimTrailingSlash(resolved)}))) continue;
+        const trimmed = trimTrailingSlash(resolved);
+        var idx_buf: [1024]u8 = undefined;
+        const dir_index = std.fmt.bufPrint(&idx_buf, "{s}/index.html", .{trimmed}) catch
+            try std.fmt.allocPrint(arena, "{s}/index.html", .{trimmed});
+        if (page_set.contains(dir_index)) continue;
         try broken.append(arena, .{ .from = link.from, .href = link.href, .resolved = resolved });
     }
 
@@ -68,11 +76,6 @@ fn trimTrailingSlash(path: []const u8) []const u8 {
 fn isExternal(href: []const u8) bool {
     return std.mem.startsWith(u8, href, "http://") or std.mem.startsWith(u8, href, "https://") or
         std.mem.startsWith(u8, href, "mailto:") or std.mem.startsWith(u8, href, "//");
-}
-
-fn contains(haystack: []const []const u8, needle: []const u8) bool {
-    for (haystack) |item| if (std.mem.eql(u8, item, needle)) return true;
-    return false;
 }
 
 /// Resolves `href` (without its `#fragment`) against the directory of the page at `from`.

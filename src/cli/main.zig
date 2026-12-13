@@ -492,9 +492,12 @@ fn runDev(io: Io, gpa: Allocator, arena: Allocator, opts: args_mod.Dev) !u8 {
     defer graph.deinit();
 
     const watched = [_][]const u8{ "src", "web" };
-    var previous = try devserver.Snapshot.scan(gpa, io, opts.dir, &watched);
-    // `scanAgainst` reuses content hashes whose stat is unchanged.
-    defer previous.deinit(gpa);
+    var snap_arenas = [2]std.heap.ArenaAllocator{ .init(gpa), .init(gpa) };
+    defer for (&snap_arenas) |*a| a.deinit();
+    var snaps: [2]devserver.Snapshot = .{ .{}, .{} };
+    defer for (&snaps) |*s| s.deinitMap(gpa);
+    var active: usize = 0;
+    try snaps[active].rescan(gpa, &snap_arenas[active], io, opts.dir, &watched, null);
     // Adaptive poll (still plain polling on every OS): 250 ms while idle, 50 ms for ~2 s after
     // an edit. With the compiler server doing the check in single-digit milliseconds, the poll
     // and settle windows are now the dominant latency, so both are short while actively editing.
@@ -519,27 +522,28 @@ fn runDev(io: Io, gpa: Allocator, arena: Allocator, opts: args_mod.Dev) !u8 {
         }
     }
 
+    var loop_arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer loop_arena_state.deinit();
+    const loop_arena = loop_arena_state.allocator();
+
     // Publish `v=1` last: a client that sees it knows the full build, the baseline snapshot and
     // the warmed compiler server are all ready. No startup work can swallow an early edit.
-    server.recordBuild(try rebuild(io, gpa, arena, opts.dir, true));
+    _ = loop_arena_state.reset(.retain_capacity);
+    server.recordBuild(try rebuild(io, gpa, loop_arena, zig_path, opts.dir, true));
 
     while (true) {
+        _ = loop_arena_state.reset(.retain_capacity);
         const poll_ms: u32 = if (fast_polls > 0) 50 else 250;
         if (fast_polls > 0) fast_polls -= 1;
         io.sleep(.fromMilliseconds(poll_ms), .awake) catch return 0;
-        var first = try devserver.Snapshot.scanAgainst(gpa, io, opts.dir, &watched, &previous);
 
-        var diff_arena_state = std.heap.ArenaAllocator.init(gpa);
-        defer diff_arena_state.deinit();
-        const diff_arena = diff_arena_state.allocator();
+        const next = active ^ 1;
+        try snaps[next].rescan(gpa, &snap_arenas[next], io, opts.dir, &watched, &snaps[active]);
 
         // An idle poll costs one scan and no settle. The old loop rescanned (and paid 120 ms) even
         // when nothing had changed, stretching the effective poll period to 370 ms.
-        const preliminary = try previous.changed(diff_arena, &first);
-        if (preliminary.len == 0) {
-            first.deinit(gpa);
-            continue;
-        }
+        const preliminary = try snaps[active].changed(loop_arena, &snaps[next]);
+        if (preliminary.len == 0) continue;
 
         // A save often arrives as several writes (editor temp rename, formatter, fsync). Settle,
         // then rescan and diff against the FINAL scan. Diffing the first scan (the old behaviour)
@@ -547,35 +551,36 @@ fn runDev(io: Io, gpa: Allocator, arena: Allocator, opts: args_mod.Dev) !u8 {
         // rebuilds. One diff against the final snapshot fixes both. 60 ms is enough for the usual
         // atomic-save pair and, now that a re-check costs milliseconds, splitting a longer burst
         // is cheap.
-        io.sleep(.fromMilliseconds(60), .awake) catch {
-            first.deinit(gpa);
-            return 0;
-        };
-        first.deinit(gpa);
-        // `previous` is still alive here; `first` has just been released. Use the live snapshot
-        // as the stat cache so unchanged files are not re-read for the settle scan.
-        var current = try devserver.Snapshot.scanAgainst(gpa, io, opts.dir, &watched, &previous);
+        io.sleep(.fromMilliseconds(60), .awake) catch return 0;
+        // `snaps[active]` stays alive as the stat cache while `snaps[next]` rescans in place.
+        try snaps[next].rescan(gpa, &snap_arenas[next], io, opts.dir, &watched, &snaps[active]);
 
-        const changed = try previous.changed(diff_arena, &current);
-        const structural = try previous.structural(diff_arena, &current);
+        const changed = try snaps[active].changed(loop_arena, &snaps[next]);
+        const structural = try snaps[active].structural(loop_arena, &snaps[next]);
         if (changed.len > 0) fast_polls = 40;
 
-        // The import graph and the step list are build-graph state. Refresh them only when a file
-        // actually changed (cheap: a handful of source reads), never on an idle poll.
+        // The import graph and the step list are build-graph state. Refresh them only when a
+        // build file or `src/` file changed (never on idle polls or `web/`-only edits).
         if (changed.len > 0) {
             var any_build_file = false;
-            for (changed) |path| {
-                if (incremental.isBuildFile(path)) any_build_file = true;
+            var any_src = false;
+            for ([_][]const []const u8{ changed, structural }) |list| {
+                for (list) |path| {
+                    if (incremental.isBuildFile(path)) any_build_file = true;
+                    if (std.mem.startsWith(u8, path, "src/")) any_src = true;
+                }
             }
             if (any_build_file) {
                 native_linkage = incremental.needsFullBuild(gpa, io, opts.dir);
                 check_step = !force_full and !native_linkage and
                     incremental.hasCheckStep(gpa, io, zig_path, opts.dir);
             }
-            const fresh = incremental.Graph.build(gpa, io, opts.dir, "src/main.zig") catch
-                incremental.Graph{ .gpa = gpa, .complete = false };
-            graph.deinit();
-            graph = fresh;
+            if (any_build_file or any_src) {
+                const fresh = incremental.Graph.build(gpa, io, opts.dir, "src/main.zig") catch
+                    incremental.Graph{ .gpa = gpa, .complete = false };
+                graph.deinit();
+                graph = fresh;
+            }
         }
 
         switch (incremental.plan(changed, structural, &graph, check_step)) {
@@ -603,10 +608,10 @@ fn runDev(io: Io, gpa: Allocator, arena: Allocator, opts: args_mod.Dev) !u8 {
                         srv.close();
                         fast = null;
                         printErr(io, "zts dev: compiler server stopped — falling back to zig build check\n", .{});
-                        break :blk try checkBuild(io, gpa, arena, opts.dir);
+                        break :blk try checkBuild(io, gpa, loop_arena, zig_path, opts.dir);
                     }
                 else
-                    try checkBuild(io, gpa, arena, opts.dir);
+                    try checkBuild(io, gpa, loop_arena, zig_path, opts.dir);
                 server.recordChange(.source, ok);
             },
             .full => {
@@ -615,14 +620,13 @@ fn runDev(io: Io, gpa: Allocator, arena: Allocator, opts: args_mod.Dev) !u8 {
                     srv.close();
                     fast = null;
                 }
-                server.recordChange(.source, try rebuild(io, gpa, arena, opts.dir, false));
+                server.recordChange(.source, try rebuild(io, gpa, loop_arena, zig_path, opts.dir, false));
                 if (!force_full and check_step and !native_linkage) {
-                    fast = check_server.Server.start(gpa, io, arena, opts.dir, zig_path) catch null;
+                    fast = check_server.Server.start(gpa, io, loop_arena, opts.dir, zig_path) catch null;
                 }
             },
         }
-        previous.deinit(gpa);
-        previous = current;
+        active = next;
     }
 }
 
@@ -652,18 +656,10 @@ fn displayHost(host: []const u8) []const u8 {
 
 /// Runs one build and reports the outcome. `label` is what the terminal line says, so a reader can
 /// tell a fast incremental type-check from a full build without guessing.
-fn buildWith(
-    io: Io,
-    gpa: Allocator,
-    arena: Allocator,
-    dir: []const u8,
-    extra: []const []const u8,
-    label: []const u8,
-    announce: bool,
-) !bool {
+fn buildWith(io: Io, gpa: Allocator, arena: Allocator, zig_path: []const u8, dir: []const u8, extra: []const []const u8, label: []const u8, announce: bool) !bool {
     if (announce) printOut(io, "zts: change detected, {s}…\n", .{label});
     const started = Io.Timestamp.now(io, .awake);
-    const result = runZigArgv(io, gpa, arena, dir, extra) catch |err| {
+    const result = runZigWithPath(io, gpa, arena, zig_path, dir, extra) catch |err| {
         printErr(io, "zts dev: could not run zig ({t})\n", .{err});
         return false;
     };
@@ -687,15 +683,15 @@ fn buildWith(
 
 /// Full `zig build`: the first build of a dev session, a changed build graph, and the fallback
 /// when a project predates the `check` step. Also the only path that catches link errors.
-fn rebuild(io: Io, gpa: Allocator, arena: Allocator, dir: []const u8, first: bool) !bool {
-    return buildWith(io, gpa, arena, dir, &.{ "build", "--summary", "failures" }, "build", !first);
+fn rebuild(io: Io, gpa: Allocator, arena: Allocator, zig_path: []const u8, dir: []const u8, first: bool) !bool {
+    return buildWith(io, gpa, arena, zig_path, dir, &.{ "build", "--summary", "failures" }, "build", !first);
 }
 
 /// `zig build check`: semantic analysis only. Zig emits `-fno-emit-bin` for a compile step whose
 /// output nobody asks for, so there is no code generation, no link and no install. `zts dev` serves
 /// `web/` from disk and never runs the binary — a type-check is exactly what it needs.
-fn checkBuild(io: Io, gpa: Allocator, arena: Allocator, dir: []const u8) !bool {
-    return buildWith(io, gpa, arena, dir, &.{ "build", "check", "--summary", "failures" }, "type-check", true);
+fn checkBuild(io: Io, gpa: Allocator, arena: Allocator, zig_path: []const u8, dir: []const u8) !bool {
+    return buildWith(io, gpa, arena, zig_path, dir, &.{ "build", "check", "--summary", "failures" }, "type-check", true);
 }
 
 /// Opens the system browser. Best effort: a missing opener is not an error the author can act on.
@@ -789,8 +785,10 @@ fn packageAll(
         return error.Reported;
     };
 
-    // Depends is derived from the executable, so it is set after the binary has been read.
-    app = app.withDepends(try bundler.app.runtimeDependencies(arena, binary));
+    // Depends is only used by `.deb` control files on ELF binaries.
+    if (detected.format == .elf and std.mem.indexOfScalar(bundler.Format, formats, .deb) != null) {
+        app = app.withDepends(try bundler.app.runtimeDependencies(arena, binary));
+    }
 
     const icon_png = try readOptional(io, arena, opts.icon);
     const icon_ico = try readOptional(io, arena, opts.icon_ico);
@@ -1158,10 +1156,12 @@ fn runZig(io: Io, gpa: Allocator, arena: Allocator, dir: []const u8) !std.proces
 }
 
 fn runZigArgv(io: Io, gpa: Allocator, arena: Allocator, dir: []const u8, extra: []const []const u8) !std.process.RunResult {
-    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
-    try argv.append(arena, resolveZig(io, arena, build_options.zts_root));
-    try argv.appendSlice(arena, extra);
-    return std.process.run(gpa, io, .{ .argv = argv.items, .cwd = .{ .path = dir } });
+    return runZigWithPath(io, gpa, arena, resolveZig(io, arena, build_options.zts_root), dir, extra);
+}
+
+fn runZigWithPath(io: Io, gpa: Allocator, arena: Allocator, zig_path: []const u8, dir: []const u8, extra: []const []const u8) !std.process.RunResult {
+    const argv = try std.mem.concat(arena, []const u8, &.{ &.{zig_path}, extra });
+    return std.process.run(gpa, io, .{ .argv = argv, .cwd = .{ .path = dir } });
 }
 
 /// The path a generated `build.zig.zon` should carry: relative to the new project and POSIX-style,

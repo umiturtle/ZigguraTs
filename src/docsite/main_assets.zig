@@ -79,6 +79,16 @@ pub fn publishDemos(arena: Allocator, io: Io, out_dir: Io.Dir) !usize {
 
 /// Walks the produced tree and checks that every relative `src=`/`href=` target exists.
 pub fn verifyAssets(arena: Allocator, io: Io, out_dir: Io.Dir) !usize {
+    return verifyAssetsWithPreloaded(arena, io, out_dir, null);
+}
+
+/// Walks the produced tree and verifies every relative `src=`/`href=` target exists, reusing `preloaded_html` when provided.
+pub fn verifyAssetsWithPreloaded(
+    arena: Allocator,
+    io: Io,
+    out_dir: Io.Dir,
+    preloaded_html: ?*const std.StringHashMapUnmanaged([]const u8),
+) !usize {
     var checked: usize = 0;
     var missing: std.ArrayListUnmanaged([]const u8) = .empty;
     var dangling_anchors: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -104,7 +114,10 @@ pub fn verifyAssets(arena: Allocator, io: Io, out_dir: Io.Dir) !usize {
     var ids: std.StringHashMapUnmanaged([]const u8) = .empty;
     var contents = try arena.alloc([]const u8, pages.items.len);
     for (pages.items, 0..) |page, i| {
-        const html = try out_dir.readFileAlloc(io, page, arena, .limited(4 * 1024 * 1024));
+        const html = if (preloaded_html) |map|
+            map.get(page) orelse try out_dir.readFileAlloc(io, page, arena, .limited(4 * 1024 * 1024))
+        else
+            try out_dir.readFileAlloc(io, page, arena, .limited(4 * 1024 * 1024));
         contents[i] = html;
 
         var id_list: std.ArrayListUnmanaged(u8) = .empty;
@@ -120,6 +133,7 @@ pub fn verifyAssets(arena: Allocator, io: Io, out_dir: Io.Dir) !usize {
         try ids.put(arena, page, try id_list.toOwnedSlice(arena));
     }
 
+    var stat_cache: std.StringHashMapUnmanaged(bool) = .empty;
     for (pages.items, 0..) |page, i| {
         const html = contents[i];
 
@@ -142,7 +156,17 @@ pub fn verifyAssets(arena: Allocator, io: Io, out_dir: Io.Dir) !usize {
 
             checked += 1;
             const resolved = try site.resolveRelative(arena, page, url);
-            if (out_dir.statFile(io, resolved, .{})) |_| {} else |_| {
+            const id_entry = ids.get(resolved);
+            const exists = if (id_entry != null)
+                true
+            else if (stat_cache.get(resolved)) |cached|
+                cached
+            else blk: {
+                const ok = if (out_dir.statFile(io, resolved, .{})) |_| true else |_| false;
+                try stat_cache.put(arena, resolved, ok);
+                break :blk ok;
+            };
+            if (!exists) {
                 try missing.append(arena, try std.fmt.allocPrint(arena, "{s}: {s}", .{ page, url }));
                 continue;
             }
@@ -150,7 +174,7 @@ pub fn verifyAssets(arena: Allocator, io: Io, out_dir: Io.Dir) !usize {
             // `page.html#anchor` — the anchor has to exist on the target page.
             const hash = std.mem.findScalarPos(u8, url, 0, '#') orelse continue;
             if (hash + 1 >= url.len) continue;
-            if (ids.get(resolved)) |id_list| {
+            if (id_entry) |id_list| {
                 if (!hasFragment(id_list, url[hash + 1 ..])) {
                     try dangling_anchors.append(arena, try std.fmt.allocPrint(arena, "{s}: {s}", .{ page, url }));
                 }
@@ -267,4 +291,34 @@ test "verifyAssets explains a dangling anchor" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     try std.testing.expectError(error.DanglingAnchors, verifyAssets(arena_state.allocator(), std.testing.io, tmp.dir));
+}
+
+test "verifyAssetsWithPreloaded reuses preloaded HTML, falls back to disk, and caches repeated targets" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(std.testing.io, "docs");
+    try tmp.dir.createDirPath(std.testing.io, "assets");
+    // Disk `index.html` is deliberately empty so only a preloaded hit resolves `#from-preload`
+    // and counts its links. `docs/disk.html` is absent from `preloaded` to exercise disk fallback.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "index.html", .data = "" });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "docs/disk.html",
+        .data = "<a href=\"../index.html#from-preload\">back</a><a href=\"../assets/site.css\">css</a><h2 id=\"ok\">ok</h2>",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "assets/site.css", .data = "body{}" });
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var preloaded: std.StringHashMapUnmanaged([]const u8) = .empty;
+    try preloaded.put(
+        arena,
+        "index.html",
+        "<h1 id=\"from-preload\">hi</h1><link rel=\"stylesheet\" href=\"assets/site.css\"><a href=\"docs/disk.html#ok\">go</a><a href=\"assets/site.css\">again</a>",
+    );
+
+    const checked = try verifyAssetsWithPreloaded(arena, std.testing.io, tmp.dir, &preloaded);
+    try std.testing.expectEqual(@as(usize, 5), checked);
 }

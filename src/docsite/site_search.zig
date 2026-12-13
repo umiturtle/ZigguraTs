@@ -57,25 +57,28 @@ fn truncate(text: []const u8, max: usize) []const u8 {
 }
 
 fn writeJsString(writer: *std.Io.Writer, text: []const u8) !void {
-    for (text) |ch| {
-        switch (ch) {
-            '"' => try writer.writeAll("\\\""),
-            '\\' => try writer.writeAll("\\\\"),
-            '\n' => try writer.writeAll("\\n"),
-            '\r' => {},
-            '\t' => try writer.writeAll("\\t"),
-            '<' => try writer.writeAll("\\u003c"),
-            '>' => try writer.writeAll("\\u003e"),
-            '&' => try writer.writeAll("\\u0026"),
-            else => {
-                if (ch < 0x20) {
-                    try writer.print("\\u{x:0>4}", .{ch});
-                } else {
-                    try writer.writeByte(ch);
-                }
-            },
+    var start: usize = 0;
+    for (text, 0..) |ch, i| {
+        const replacement: ?[]const u8 = switch (ch) {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            '\r' => "",
+            '\t' => "\\t",
+            '<' => "\\u003c",
+            '>' => "\\u003e",
+            '&' => "\\u0026",
+            else => if (ch < 0x20) null else continue,
+        };
+        if (i > start) try writer.writeAll(text[start..i]);
+        if (replacement) |rep| {
+            if (rep.len > 0) try writer.writeAll(rep);
+        } else {
+            try writer.print("\\u{x:0>4}", .{ch});
         }
+        start = i + 1;
     }
+    if (start < text.len) try writer.writeAll(text[start..]);
 }
 
 const testing = std.testing;
@@ -86,11 +89,11 @@ test "search index is valid-ish JSON with escaped payloads" {
     const arena = arena_state.allocator();
 
     const entries = [_]SearchEntry{
-        .{ .href = "docs/a.html", .title = "A \"quoted\" title", .group = "Tasks", .text = "line one\nline <two> & three" },
+        .{ .href = "docs/a.html", .title = "A \"quoted\" title", .group = "Tasks", .text = "line one\r\n\t\\line <two> & three\x07" },
     };
     const json = try renderSearchIndex(arena, &entries);
     try testing.expect(std.mem.startsWith(u8, json, "window.ZTS_SEARCH=[{\"u\":\"docs/a.html\",\"t\":\"A \\\"quoted\\\" title\""));
-    try testing.expect(std.mem.indexOf(u8, json, "line one\\nline \\u003ctwo\\u003e \\u0026 three") != null);
+    try testing.expect(std.mem.indexOf(u8, json, "line one\\n\\t\\\\line \\u003ctwo\\u003e \\u0026 three\\u0007") != null);
     try testing.expect(std.mem.endsWith(u8, json, "];"));
 }
 

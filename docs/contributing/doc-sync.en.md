@@ -18,10 +18,10 @@ version was verified consistent with the implementation. The source of truth is
 ## Verified against
 
 - **Verified version**: `ziggurats 0.2.0` / Zig `0.17.1`
-- **Verified on**: `2026-12-06`
-- **Base commit**: `d31b6ee` (HEAD when verification began; the sha256 below identifies the implementation)
+- **Verified on**: `2026-12-13`
+- **Base commit**: `6ab4caf` (HEAD when verification began; the sha256 below identifies the implementation)
 - **Verified with**: `python3 scripts/check-docs.py` · `python3 scripts/gen-framework-tutorials.py --check` · `./zigw docs-check` · `./zigw quick-test` · `./zigw test -Mroot=src/cli/mod.zig` · `./zigw fmt --check src/ build.zig build.zig.zon`
-- **Implementation hash**: `a19590b08d89c8bda590c400ab590cc90e24c753cbf182cca0532b33a3893508`
+- **Implementation hash**: `6b3a47b6acd19665da98b98144a7e0f1840ee4e883bb51165bbec4fd35fb9421`
 
 Implementation files compared: `build.zig`, `build.zig.zon`, `src/cli/args.zig`, `src/cli/main.zig`, `src/cli/template.zig`, `src/docsite/main.zig`, `src/docsite/learn_path.zig`, `src/docsite/i18n.zig`, `src/docsite/site.zig`, `src/docsite/frameworks.zig`, `src/docsite/frameworks.json`, `src/docsite/assets/site.js`, `src/docsite/assets/site.css`, `scripts/check-docs.py`, `scripts/gen-framework-tutorials.py`
 

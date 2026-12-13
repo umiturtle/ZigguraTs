@@ -39,8 +39,9 @@ pub const Server = struct {
     closed: bool = false,
 
     /// Captures the `check` step's compiler command line, spawns it as a server and verifies the
-    /// protocol handshake. `arena` owns the argv strings (freed after `spawn`).
-    pub fn start(gpa: Allocator, io: Io, arena: Allocator, dir: []const u8, zig_path: []const u8) !*Server {
+    /// protocol handshake. The third parameter is ignored (retained for caller compatibility) and
+    /// a local arena owns the argv strings until `spawn` returns.
+    pub fn start(gpa: Allocator, io: Io, _: Allocator, dir: []const u8, zig_path: []const u8) !*Server {
         const captured = try std.process.run(gpa, io, .{
             .argv = &.{ zig_path, "build", "check", "--verbose", "--summary", "none" },
             .cwd = .{ .path = dir },
@@ -49,7 +50,9 @@ pub const Server = struct {
         defer gpa.free(captured.stderr);
         if (!captured.term.success()) return error.CaptureFailed;
 
-        const argv = try parseArgv(arena, captured.stdout, captured.stderr);
+        var tmp_arena = std.heap.ArenaAllocator.init(gpa);
+        defer tmp_arena.deinit();
+        const argv = try parseArgv(tmp_arena.allocator(), captured.stdout, captured.stderr);
 
         return startWithArgv(gpa, io, dir, argv);
     }
@@ -79,8 +82,11 @@ pub const Server = struct {
         errdefer self.deinitFields();
 
         const hello = try self.client.receiveMessage();
+        if (hello.tag != .zig_version or hello.bytes_len > self.in_buf.len) {
+            return error.BadHandshake;
+        }
         const version = try self.client.in.take(hello.bytes_len);
-        if (hello.tag != .zig_version or !isCompatibleZigVersion(version, builtin.zig_version_string)) {
+        if (!isCompatibleZigVersion(version, builtin.zig_version_string)) {
             return error.BadHandshake;
         }
         // The first `update` does the full semantic analysis and registers the file inputs that
@@ -95,22 +101,7 @@ pub const Server = struct {
     pub fn update(self: *Server) !bool {
         if (self.closed) return error.ServerClosed;
         try self.client.serveBodylessMessage(.update);
-        while (true) {
-            const header = try self.client.receiveMessage();
-            const body = try self.client.in.take(header.bytes_len);
-            switch (header.tag) {
-                .error_bundle => {
-                    var bundle = try std.zig.Server.allocErrorBundle(self.gpa, body);
-                    defer bundle.deinit(self.gpa);
-                    const failed = bundle.errorMessageCount() > 0;
-                    if (failed) bundle.renderToStderr(self.io, .{}, .auto) catch {};
-                    return !failed;
-                },
-                // `file_system_inputs`, `emit_digest`, `config`, … are consumed above and need no
-                // action here; `error_bundle` is the documented end-of-update marker.
-                else => {},
-            }
-        }
+        return readUpdateResponse(self.gpa, self.io, &self.client, self.in_buf.len);
     }
 
     /// Sends `exit`, closes pipes, and reaps the child without freeing `self`.
@@ -136,6 +127,39 @@ pub const Server = struct {
         gpa.destroy(self);
     }
 };
+
+const max_error_bundle_bytes: usize = 64 * 1024 * 1024;
+
+fn readUpdateResponse(gpa: Allocator, io: Io, client: *std.zig.Client, max_buffered: usize) !bool {
+    while (true) {
+        const header = try client.receiveMessage();
+        switch (header.tag) {
+            .error_bundle => {
+                if (header.bytes_len > max_error_bundle_bytes) return error.MessageTooLarge;
+                var dyn: ?[]u8 = null;
+                defer if (dyn) |buf| gpa.free(buf);
+                const body: []const u8 = if (header.bytes_len <= max_buffered)
+                    try client.in.take(header.bytes_len)
+                else blk: {
+                    const buf = try gpa.alloc(u8, header.bytes_len);
+                    dyn = buf;
+                    try client.in.readSliceAll(buf);
+                    break :blk buf;
+                };
+                var bundle = try std.zig.Server.allocErrorBundle(gpa, body);
+                defer bundle.deinit(gpa);
+                const failed = bundle.errorMessageCount() > 0;
+                if (failed) bundle.renderToStderr(io, .{}, .auto) catch {};
+                return !failed;
+            },
+            // `file_system_inputs`, `emit_digest`, `config`, … can exceed `in_buf.len`
+            // (e.g. >64 KiB `file_system_inputs`); discard directly from the stream.
+            else => {
+                try client.in.discardAll(header.bytes_len);
+            },
+        }
+    }
+}
 
 /// Returns `true` when `reported` shares the `major.minor.` prefix of `expected` (so e.g. a
 /// `0.17.1` compiler handshake succeeds with a `0.17.0`-built `zts`), while rejecting different
@@ -206,6 +230,42 @@ fn findLine(text: []const u8) ?[]const u8 {
 
 const testing = std.testing;
 
+const SliceChunkReader = struct {
+    data: []const u8,
+    pos: usize = 0,
+    buf: [4096]u8 = undefined,
+    reader: std.Io.Reader = undefined,
+
+    fn start(self: *SliceChunkReader) *std.Io.Reader {
+        self.reader = .{
+            .vtable = &.{ .stream = stream },
+            .buffer = &self.buf,
+            .seek = 0,
+            .end = 0,
+        };
+        return &self.reader;
+    }
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *SliceChunkReader = @alignCast(@fieldParentPtr("reader", r));
+        if (self.pos >= self.data.len) return error.EndOfStream;
+        const avail = self.data[self.pos..];
+        const slice = limit.sliceConst(avail);
+        const n = try w.write(slice);
+        self.pos += n;
+        return n;
+    }
+};
+
+fn appendProtocolMessage(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), tag: std.zig.Server.Message.Tag, body: []const u8) !void {
+    const hdr: std.zig.Server.Message.Header = .{
+        .tag = tag,
+        .bytes_len = @intCast(body.len),
+    };
+    try out.appendSlice(alloc, std.mem.asBytes(&hdr));
+    try out.appendSlice(alloc, body);
+}
+
 test "parseArgv extracts the check command and adds incremental flags" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -258,4 +318,59 @@ test "Server.startWithArgv cleans up child and memory without double-free on han
 
     const res = Server.startWithArgv(testing.allocator, testing.io, ".", argv);
     try testing.expect(std.meta.isError(res));
+}
+
+test "readUpdateResponse discards 128 KiB ignored payload before error_bundle using 4 KiB buffer" {
+    const gpa = testing.allocator;
+    var stream_bytes: std.ArrayListUnmanaged(u8) = .empty;
+    defer stream_bytes.deinit(gpa);
+
+    const big_inputs = try gpa.alloc(u8, 128 * 1024);
+    defer gpa.free(big_inputs);
+    @memset(big_inputs, 'x');
+    try appendProtocolMessage(gpa, &stream_bytes, .file_system_inputs, big_inputs);
+
+    const empty_bundle = std.mem.zeroes(std.zig.Server.Message.ErrorBundle);
+    try appendProtocolMessage(gpa, &stream_bytes, .error_bundle, std.mem.asBytes(&empty_bundle));
+
+    var chunk_reader: SliceChunkReader = .{ .data = stream_bytes.items };
+    var client: std.zig.Client = .{ .in = chunk_reader.start(), .out = undefined };
+    const ok = try readUpdateResponse(gpa, testing.io, &client, chunk_reader.buf.len);
+    try testing.expect(ok);
+}
+
+test "readUpdateResponse dynamically reads >64 KiB error_bundle using 4 KiB buffer with 0 leaks" {
+    const gpa = testing.allocator;
+    var stream_bytes: std.ArrayListUnmanaged(u8) = .empty;
+    defer stream_bytes.deinit(gpa);
+
+    const extra = [_]u32{ 0, 0, 0 };
+    const str_len: usize = 70 * 1024;
+    const bundle_hdr: std.zig.Server.Message.ErrorBundle = .{
+        .extra_len = extra.len,
+        .string_bytes_len = str_len,
+    };
+    const body = try gpa.alloc(u8, @sizeOf(std.zig.Server.Message.ErrorBundle) + extra.len * @sizeOf(u32) + str_len);
+    defer gpa.free(body);
+    @memset(body, 0);
+    @memcpy(body[0..@sizeOf(std.zig.Server.Message.ErrorBundle)], std.mem.asBytes(&bundle_hdr));
+    @memcpy(body[@sizeOf(std.zig.Server.Message.ErrorBundle)..][0 .. extra.len * @sizeOf(u32)], std.mem.sliceAsBytes(&extra));
+
+    try appendProtocolMessage(gpa, &stream_bytes, .error_bundle, body);
+
+    var chunk_reader: SliceChunkReader = .{ .data = stream_bytes.items };
+    var client: std.zig.Client = .{ .in = chunk_reader.start(), .out = undefined };
+    const ok = try readUpdateResponse(gpa, testing.io, &client, chunk_reader.buf.len);
+    try testing.expect(ok);
+
+    // Also reject oversized error bundles before allocating.
+    var huge_hdr_bytes: [@sizeOf(std.zig.Server.Message.Header)]u8 = undefined;
+    const huge_hdr: std.zig.Server.Message.Header = .{
+        .tag = .error_bundle,
+        .bytes_len = @intCast(max_error_bundle_bytes + 1),
+    };
+    @memcpy(&huge_hdr_bytes, std.mem.asBytes(&huge_hdr));
+    var huge_reader: SliceChunkReader = .{ .data = &huge_hdr_bytes };
+    var huge_client: std.zig.Client = .{ .in = huge_reader.start(), .out = undefined };
+    try testing.expectError(error.MessageTooLarge, readUpdateResponse(gpa, testing.io, &huge_client, huge_reader.buf.len));
 }

@@ -36,37 +36,51 @@ pub const RewriteOptions = struct {
 /// * `url(/zts/fonts/x.woff2)` → `url(../fonts/x.woff2)`
 /// * protocol-relative (`//host/…`) and absolute (`https://…`) URLs are left alone.
 pub fn rewriteAbsoluteUrls(arena: Allocator, text: []const u8, options: RewriteOptions) Error![]const u8 {
-    var out: std.Io.Writer.Allocating = .init(arena);
-    defer out.deinit();
-    const writer = &out.writer;
+    var out_opt: ?std.Io.Writer.Allocating = null;
+    defer if (out_opt) |*out| out.deinit();
 
+    const has_font = options.font_source.len > 0;
+    const font_first: u8 = if (has_font) options.font_source[0] else 0;
+    var copy_from: usize = 0;
     var i: usize = 0;
+
     while (i < text.len) {
+        const ch = text[i];
+        if (ch != '=' and ch != ':' and ch != 'u' and ch != 'h' and !(has_font and ch == font_first)) {
+            i += 1;
+            continue;
+        }
+
         // 1. The shared font directory.
-        if (options.font_source.len > 0 and std.mem.startsWith(u8, text[i..], options.font_source)) {
+        if (has_font and ch == font_first and std.mem.startsWith(u8, text[i..], options.font_source)) {
+            const writer = try lazyWriter(&out_opt, arena, text.len);
+            writer.writeAll(text[copy_from..i]) catch return error.OutOfMemory;
             writer.writeAll(options.font_prefix) catch return error.OutOfMemory;
             i += options.font_source.len;
+            copy_from = i;
             continue;
         }
 
         // 2. `href="/"` would navigate to the domain root; keep it inside the demo.
-        if (std.mem.startsWith(u8, text[i..], "href=\"/\"")) {
+        if (ch == 'h' and std.mem.startsWith(u8, text[i..], "href=\"/\"")) {
+            const writer = try lazyWriter(&out_opt, arena, text.len);
+            writer.writeAll(text[copy_from..i]) catch return error.OutOfMemory;
             writer.writeAll("href=\"") catch return error.OutOfMemory;
             writer.writeAll(if (options.asset_prefix.len == 0) "./" else options.asset_prefix) catch return error.OutOfMemory;
             writer.writeAll("\"") catch return error.OutOfMemory;
             i += "href=\"/\"".len;
+            copy_from = i;
             continue;
         }
 
         // 3. Any quoted/parenthesised absolute path (`="/…`, `:"/…`, `url(/…`) loses its leading
         //    slash, unless it is protocol-relative (`//host/…`).
-        const opener = openerAt(text[i..]);
-        if (opener) |prefix_len| {
-            const offset: usize = prefix_len;
-            const slash_at = i + offset;
+        if (openerAt(text[i..])) |prefix_len| {
+            const slash_at = i + prefix_len;
             const next = if (slash_at + 1 < text.len) text[slash_at + 1] else 0;
             if (next != '/') {
-                writer.writeAll(text[i..slash_at]) catch return error.OutOfMemory;
+                const writer = try lazyWriter(&out_opt, arena, text.len);
+                writer.writeAll(text[copy_from..slash_at]) catch return error.OutOfMemory;
                 // `/zts/fonts/…` lives one directory up; other prefixes just lose their slash.
                 const after = text[slash_at + 1 ..];
                 if (options.font_source.len > 1 and std.mem.startsWith(u8, after, options.font_source[1..])) {
@@ -77,25 +91,42 @@ pub fn rewriteAbsoluteUrls(arena: Allocator, text: []const u8, options: RewriteO
                     writer.writeAll(options.asset_prefix) catch return error.OutOfMemory;
                     i = slash_at + 1;
                 }
+                copy_from = i;
                 continue;
             }
         }
 
-        writer.writeByte(text[i]) catch return error.OutOfMemory;
         i += 1;
     }
 
-    return out.toOwnedSlice();
+    if (out_opt) |*out| {
+        out.writer.writeAll(text[copy_from..]) catch return error.OutOfMemory;
+        return out.toOwnedSlice();
+    }
+    return try arena.dupe(u8, text);
+}
+
+fn lazyWriter(out_opt: *?std.Io.Writer.Allocating, arena: Allocator, cap: usize) Allocator.Error!*std.Io.Writer {
+    if (out_opt.* == null) {
+        out_opt.* = try std.Io.Writer.Allocating.initCapacity(arena, cap);
+    }
+    return &out_opt.*.?.writer;
 }
 
 /// Length of the opener (`="`, `:'`, `:"`, `url(`, `url('`, `url("`) when `rest` starts with one
 /// followed by a `/`.
 fn openerAt(rest: []const u8) ?usize {
-    const openers = [_][]const u8{ "=\"/", "='/", ":\"/", ":'/", "url(/", "url('/", "url(\"/" };
-    for (openers) |opener| {
-        if (std.mem.startsWith(u8, rest, opener)) return opener.len - 1; // index of the slash
-    }
-    return null;
+    if (rest.len < 3) return null;
+    return switch (rest[0]) {
+        '=', ':' => if ((rest[1] == '"' or rest[1] == '\'') and rest[2] == '/') 2 else null,
+        'u' => if (std.mem.startsWith(u8, rest, "url(/"))
+            4
+        else if (std.mem.startsWith(u8, rest, "url('/") or std.mem.startsWith(u8, rest, "url(\"/"))
+            5
+        else
+            null,
+        else => null,
+    };
 }
 
 pub const CopyResult = struct {
@@ -411,4 +442,29 @@ test "renderIndex links every demo and needs no network" {
     try testing.expect(std.mem.indexOf(u8, html, "Next.js") != null);
     try testing.expect(std.mem.indexOf(u8, html, "http://") == null);
     try testing.expect(std.mem.indexOf(u8, html, "https://") == null);
+}
+
+test "rewriteAbsoluteUrls chunk-scan parity covers passthrough, fonts, root link, url(), and protocol-relative" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Untouched passthrough still duplicates into arena without altering bytes.
+    const plain = "<div>plain text with https://example.com and //cdn.example.com/a.js</div>";
+    const passthrough = try rewriteForTest(arena, plain);
+    try testing.expectEqualStrings(plain, passthrough);
+    try testing.expect(passthrough.ptr != plain.ptr);
+
+    // Mixed rewrite: font rewrite, href="/", url(/...), and //host/... passthrough in one input.
+    const mixed_in =
+        "<a href=\"/\">root</a>" ++
+        "<a href=\"//host/p.js\">cdn</a>" ++
+        "<style>@font-face{src:url(/zts/fonts/a.woff2)}body{bg:url(/img/b.png)}</style>" ++
+        "<script>const x={a:'/assets/c.js',b:\"/zts/fonts/b.woff2\"};</script>";
+    const mixed_out =
+        "<a href=\"./\">root</a>" ++
+        "<a href=\"//host/p.js\">cdn</a>" ++
+        "<style>@font-face{src:url(../fonts/a.woff2)}body{bg:url(img/b.png)}</style>" ++
+        "<script>const x={a:'assets/c.js',b:\"../fonts/b.woff2\"};</script>";
+    try testing.expectEqualStrings(mixed_out, try rewriteForTest(arena, mixed_in));
 }

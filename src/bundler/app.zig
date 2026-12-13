@@ -349,6 +349,8 @@ pub fn machineName(arch: std.Target.Cpu.Arch) []const u8 {
 /// Returns `null` when nothing matches, so `controlFile` omits the field instead of writing
 /// `Depends: ` with an empty value.
 pub fn runtimeDependencies(allocator: Allocator, binary: []const u8) Allocator.Error!?[]const u8 {
+    if (binary.len < 4 or !std.mem.eql(u8, binary[0..4], "\x7fELF")) return null;
+
     const table = .{
         .{ .soname = "libgtk-3.so", .package = "libgtk-3-0" },
         .{ .soname = "libwebkit2gtk-4.1.so", .package = "libwebkit2gtk-4.1-0" },
@@ -537,16 +539,20 @@ test "controlFile writes Depends only when the binary actually links a toolkit" 
 test "runtimeDependencies reads DT_NEEDED sonames instead of assuming a toolkit" {
     const alloc = testing.allocator;
 
-    const headless = try runtimeDependencies(alloc, "ELF\x00/usr/lib/libc.so.6\x00");
+    const headless = try runtimeDependencies(alloc, "\x7fELF\x00/usr/lib/libc.so.6\x00");
     try testing.expect(headless == null);
 
-    const both = try runtimeDependencies(alloc, "\x00libgtk-3.so.0\x00libwebkit2gtk-4.1.so.0\x00");
+    const both = try runtimeDependencies(alloc, "\x7fELF\x00libgtk-3.so.0\x00libwebkit2gtk-4.1.so.0\x00");
     defer if (both) |text| alloc.free(text);
     try testing.expectEqualStrings("libgtk-3-0, libwebkit2gtk-4.1-0", both.?);
 
-    const older = try runtimeDependencies(alloc, "\x00libwebkit2gtk-4.0.so.37\x00");
+    const older = try runtimeDependencies(alloc, "\x7fELF\x00libwebkit2gtk-4.0.so.37\x00");
     defer if (older) |text| alloc.free(text);
     try testing.expectEqualStrings("libwebkit2gtk-4.0-37", older.?);
+
+    try testing.expectEqual(@as(?[]const u8, null), try runtimeDependencies(alloc, "MZ\x00\x00libgtk-3.so.0"));
+    try testing.expectEqual(@as(?[]const u8, null), try runtimeDependencies(alloc, "\xcf\xfa\xed\xfelibgtk-3.so.0"));
+    try testing.expectEqual(@as(?[]const u8, null), try runtimeDependencies(alloc, ""));
 }
 
 test "controlFile marks blank description lines as a lone dot" {

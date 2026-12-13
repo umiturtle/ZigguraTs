@@ -105,6 +105,11 @@ fn stampEqual(a: Stamp, b: Stamp) bool {
     return a.stat == b.stat;
 }
 
+fn formatJoined(buf: *[Io.Dir.max_path_bytes]u8, scratch_gpa: Allocator, a: []const u8, b: []const u8) !struct { path: []const u8, owned: bool } {
+    if (a.len + 1 + b.len <= buf.len) return .{ .path = std.fmt.bufPrint(buf, "{s}/{s}", .{ a, b }) catch unreachable, .owned = false };
+    return .{ .path = try std.fmt.allocPrint(scratch_gpa, "{s}/{s}", .{ a, b }), .owned = true };
+}
+
 /// Every file below the watched directories, plus `build.zig` / `build.zig.zon`, stamped for a
 /// diff. Keys are project-relative and POSIX (`"src/main.zig"`, `"build.zig"`), so the classifiers
 /// do not have to care where the project lives.
@@ -114,6 +119,11 @@ pub const Snapshot = struct {
     pub fn deinit(self: *Snapshot, gpa: Allocator) void {
         var it = self.stamps.iterator();
         while (it.next()) |entry| gpa.free(entry.key_ptr.*);
+        self.stamps.deinit(gpa);
+    }
+
+    /// Frees only the map storage; keys are owned by the caller's arena passed to [`rescan`].
+    pub fn deinitMap(self: *Snapshot, gpa: Allocator) void {
         self.stamps.deinit(gpa);
     }
 
@@ -133,77 +143,72 @@ pub const Snapshot = struct {
     /// large `src/` tree cheap to poll while still ignoring same-content rewrites. A writer that
     /// forges BOTH mtime and size is indistinguishable without a read — the same limitation the
     /// old stat-only detector had, and one no editor in practice hits.
-    pub fn scanAgainst(
-        gpa: Allocator,
-        io: Io,
-        project_dir: []const u8,
-        subs: []const []const u8,
-        previous: ?*const Snapshot,
-    ) !Snapshot {
+    pub fn scanAgainst(gpa: Allocator, io: Io, project_dir: []const u8, subs: []const []const u8, previous: ?*const Snapshot) !Snapshot {
         var self: Snapshot = .{};
         errdefer self.deinit(gpa);
+        try self.scanCore(gpa, gpa, gpa, io, project_dir, subs, previous, true);
+        return self;
+    }
+
+    /// Re-populates `self` in place, retaining map capacity and storing keys in `key_arena`.
+    pub fn rescan(self: *Snapshot, gpa: Allocator, key_arena: *std.heap.ArenaAllocator, io: Io, project_dir: []const u8, subs: []const []const u8, previous: ?*const Snapshot) !void {
+        self.stamps.clearRetainingCapacity();
+        _ = key_arena.reset(.retain_capacity);
+        return self.scanCore(gpa, key_arena.allocator(), gpa, io, project_dir, subs, previous, false);
+    }
+
+    fn scanCore(self: *Snapshot, map_gpa: Allocator, key_alloc: Allocator, scratch_gpa: Allocator, io: Io, project_dir: []const u8, subs: []const []const u8, previous: ?*const Snapshot, owns_keys: bool) !void {
         const cwd = Io.Dir.cwd();
+        var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
         for (subs) |dir_path| {
-            const full = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ project_dir, dir_path });
-            defer gpa.free(full);
-            const handle = cwd.openDir(io, full, .{ .iterate = true }) catch continue;
+            const full = try formatJoined(&path_buf, scratch_gpa, project_dir, dir_path);
+            defer if (full.owned) scratch_gpa.free(full.path);
+            const handle = cwd.openDir(io, full.path, .{ .iterate = true }) catch continue;
             defer handle.close(io);
-            var walker = try handle.walk(gpa);
+            var walker = try handle.walk(scratch_gpa);
             defer walker.deinit();
             while (try walker.next(io)) |entry| {
                 if (entry.kind != .file) continue;
                 const stat = handle.statFile(io, entry.path, .{}) catch continue;
-                const key = try watchKey(gpa, dir_path, entry.path);
-                errdefer gpa.free(key);
-                try self.put(gpa, io, project_dir, key, statStamp(stat), previous);
+                const key = try watchKey(key_alloc, dir_path, entry.path);
+                errdefer if (owns_keys) key_alloc.free(key);
+                try self.put(map_gpa, scratch_gpa, io, project_dir, key, statStamp(stat), previous);
             }
         }
         // Build files are not below either watched directory, but changing one invalidates the
         // whole build graph. Watch them explicitly instead of silently keeping a stale preview.
         for (build_files) |name| {
-            const full = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ project_dir, name });
-            defer gpa.free(full);
-            const stat = cwd.statFile(io, full, .{}) catch continue;
-            const key = try gpa.dupe(u8, name);
-            errdefer gpa.free(key);
-            try self.put(gpa, io, project_dir, key, statStamp(stat), previous);
+            const full = try formatJoined(&path_buf, scratch_gpa, project_dir, name);
+            defer if (full.owned) scratch_gpa.free(full.path);
+            const stat = cwd.statFile(io, full.path, .{}) catch continue;
+            const key = try key_alloc.dupe(u8, name);
+            errdefer if (owns_keys) key_alloc.free(key);
+            try self.put(map_gpa, scratch_gpa, io, project_dir, key, statStamp(stat), previous);
         }
-        return self;
     }
 
-    fn put(
-        self: *Snapshot,
-        gpa: Allocator,
-        io: Io,
-        project_dir: []const u8,
-        key: []const u8,
-        stat: u64,
-        previous: ?*const Snapshot,
-    ) !void {
+    fn put(self: *Snapshot, map_gpa: Allocator, scratch_gpa: Allocator, io: Io, project_dir: []const u8, key: []const u8, stat: u64, previous: ?*const Snapshot) !void {
         var stamp: Stamp = .{ .stat = stat };
         if (isContentHashed(key)) {
-            if (previous) |prev| {
-                if (prev.stamps.get(key)) |old| {
-                    if (old.stat == stat and old.content != null) {
-                        stamp.content = old.content;
-                        try self.stamps.put(gpa, key, stamp);
-                        return;
-                    }
-                }
-            }
-            const full = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ project_dir, key });
-            defer gpa.free(full);
-            const bytes = Io.Dir.cwd().readFileAlloc(io, full, gpa, .limited(64 * 1024 * 1024)) catch {
+            if (previous) |prev| if (prev.stamps.get(key)) |old| if (old.stat == stat and old.content != null) {
+                stamp.content = old.content;
+                try self.stamps.put(map_gpa, key, stamp);
+                return;
+            };
+            var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+            const full = try formatJoined(&path_buf, scratch_gpa, project_dir, key);
+            defer if (full.owned) scratch_gpa.free(full.path);
+            const bytes = Io.Dir.cwd().readFileAlloc(io, full.path, scratch_gpa, .limited(64 * 1024 * 1024)) catch {
                 // Unreadable while being written: fall back to the stat flag this scan; the next
                 // scan will hash it. Never pretend the file is unchanged.
                 stamp.content = null;
-                try self.stamps.put(gpa, key, stamp);
+                try self.stamps.put(map_gpa, key, stamp);
                 return;
             };
-            defer gpa.free(bytes);
+            defer scratch_gpa.free(bytes);
             stamp.content = std.hash.Wyhash.hash(0, bytes);
         }
-        try self.stamps.put(gpa, key, stamp);
+        try self.stamps.put(map_gpa, key, stamp);
     }
 
     /// Paths that are new, changed, or gone. Allocated from `arena`; there is nothing to free.
@@ -383,10 +388,6 @@ pub const DevServer = struct {
         var net_writer = stream.writer(self.io, &write_buf);
         var http_server = http.Server.init(&net_reader.interface, &net_writer.interface);
 
-        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-
         var req = http_server.receiveHead() catch return;
         if (req.head.method != .GET and req.head.method != .HEAD) {
             try req.respond("method not allowed\n", .{
@@ -415,6 +416,10 @@ pub const DevServer = struct {
             });
             return;
         }
+
+        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
 
         const relative = (try project.assetPath(arena, target)) orelse {
             try req.respond("bad request\n", .{ .status = .bad_request, .keep_alive = false });
@@ -617,6 +622,46 @@ test "structural reports added and removed files only" {
     var gone = try Snapshot.scan(testing.allocator, io, root_dir, &subs);
     defer gone.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), (try after.structural(arena, &gone)).len);
+}
+
+test "Snapshot.rescan double-buffers across unchanged and changed files with 0 leaks" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, "web");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/main.zig", .data = "pub fn main() void {}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "web/index.html", .data = "<h1>a</h1>" });
+
+    const root_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer testing.allocator.free(root_dir);
+    const subs = [_][]const u8{ "src", "web" };
+
+    var arenas = [2]std.heap.ArenaAllocator{ .init(testing.allocator), .init(testing.allocator) };
+    defer for (&arenas) |*a| a.deinit();
+    var snaps: [2]Snapshot = .{ .{}, .{} };
+    defer for (&snaps) |*s| s.deinitMap(testing.allocator);
+    var diff_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer diff_arena.deinit();
+
+    try snaps[0].rescan(testing.allocator, &arenas[0], io, root_dir, &subs, null);
+    try snaps[1].rescan(testing.allocator, &arenas[1], io, root_dir, &subs, &snaps[0]);
+    try testing.expectEqual(@as(usize, 0), (try snaps[0].changed(diff_arena.allocator(), &snaps[1])).len);
+
+    // Same-content rewrite and unchanged web file -> still empty diff after buffer swap.
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/main.zig", .data = "pub fn main() void {}" });
+    try snaps[0].rescan(testing.allocator, &arenas[0], io, root_dir, &subs, &snaps[1]);
+    try testing.expectEqual(@as(usize, 0), (try snaps[1].changed(diff_arena.allocator(), &snaps[0])).len);
+
+    // Real edit -> reported once, then next rescan settles back to 0.
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/main.zig", .data = "pub fn main() void { _ = 1; }" });
+    try snaps[1].rescan(testing.allocator, &arenas[1], io, root_dir, &subs, &snaps[0]);
+    const diff = try snaps[0].changed(diff_arena.allocator(), &snaps[1]);
+    try testing.expectEqual(@as(usize, 1), diff.len);
+    try testing.expectEqualStrings("src/main.zig", diff[0]);
+
+    try snaps[0].rescan(testing.allocator, &arenas[0], io, root_dir, &subs, &snaps[1]);
+    try testing.expectEqual(@as(usize, 0), (try snaps[1].changed(diff_arena.allocator(), &snaps[0])).len);
 }
 
 test "isContentHashed covers Zig inputs but not web assets" {

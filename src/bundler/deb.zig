@@ -75,8 +75,14 @@ pub fn renderMd5sums(allocator: Allocator, payload: Package) Allocator.Error![]u
 
 /// Tar entries use `./`-prefixed paths and a fixed mtime, matching what `dpkg-deb` writes.
 pub fn tarGzAlloc(allocator: Allocator, entries: []const plan_mod.Entry) ![]u8 {
+    var raw_total: usize = 0;
+    for (entries) |entry| {
+        raw_total +|= entry.bytes.len +| 512;
+    }
+    const init_cap = @max(@as(usize, 8192), raw_total / 2 +| 1024);
+
     var window: [flate.max_window_len]u8 = undefined;
-    var buffer: Io.Writer.Allocating = try .initCapacity(allocator, 8192);
+    var buffer: Io.Writer.Allocating = try .initCapacity(allocator, init_cap);
     errdefer buffer.deinit();
 
     var compress = try flate.Compress.init(&buffer.writer, &window, .gzip, .default);
@@ -95,18 +101,31 @@ pub fn tarGzAlloc(allocator: Allocator, entries: []const plan_mod.Entry) ![]u8 {
     return buffer.toOwnedSlice();
 }
 
-pub const Member = struct { name: []const u8, bytes: []const u8 };
+/// One member in an `ar` archive (`name` at most 16 ASCII bytes).
+pub const Member = struct {
+    /// Archive member name (max 16 bytes for BSD/GNU `ar` short header).
+    name: []const u8,
+    /// Member payload bytes.
+    bytes: []const u8,
+};
 
 /// `ar` archive with the deterministic header Debian expects (uid/gid 0, mode 100644, mtime 0).
 pub fn arAlloc(allocator: Allocator, members: []const Member) ![]u8 {
-    var out: Io.Writer.Allocating = try .initCapacity(allocator, 4096);
+    var total_len: usize = "!<arch>\n".len;
+    for (members) |member| {
+        if (member.name.len > 16) return error.NameTooLong;
+        const member_bytes = std.math.add(usize, member.bytes.len, member.bytes.len % 2) catch return error.OutOfMemory;
+        const member_total = std.math.add(usize, 60, member_bytes) catch return error.OutOfMemory;
+        total_len = std.math.add(usize, total_len, member_total) catch return error.OutOfMemory;
+    }
+
+    var out: Io.Writer.Allocating = try .initCapacity(allocator, total_len);
     errdefer out.deinit();
     const w = &out.writer;
 
     try w.writeAll("!<arch>\n");
     for (members) |member| {
         var header: [60]u8 = @splat(' ');
-        if (member.name.len > 16) return error.NameTooLong;
         @memcpy(header[0..member.name.len], member.name);
         writeField(header[16..28], "0"); // mtime
         writeField(header[28..34], "0"); // uid
@@ -302,4 +321,58 @@ test "ar rejects a name that cannot fit its 16-byte field" {
         .name = "this-name-is-way-too-long",
         .bytes = "x",
     }}));
+}
+
+test "tarGzAlloc and arAlloc produce valid deterministic output on a 64 KiB payload with zero leaks" {
+    const alloc = testing.allocator;
+    const large = try alloc.alloc(u8, 64 * 1024 + 1);
+    defer alloc.free(large);
+    for (large, 0..) |*byte, i| {
+        // Pseudo-random non-trivial pattern so compressed output spans multiple KiB as well.
+        byte.* = @truncate((i *% 37) ^ (i >> 5));
+    }
+
+    const entries = [_]plan_mod.Entry{
+        .{ .path = "usr/bin/large_app", .bytes = large, .mode = 0o755, .owns_bytes = false },
+        .{ .path = "usr/share/doc/large/README", .bytes = "hello", .mode = 0o644, .owns_bytes = false },
+    };
+
+    const tgz_a = try tarGzAlloc(alloc, &entries);
+    defer alloc.free(tgz_a);
+    const tgz_b = try tarGzAlloc(alloc, &entries);
+    defer alloc.free(tgz_b);
+    try testing.expectEqualSlices(u8, tgz_a, tgz_b);
+
+    const tar_raw = try gunzip(alloc, tgz_a);
+    defer alloc.free(tar_raw);
+    try testing.expect(std.mem.find(u8, tar_raw, large) != null);
+    try testing.expect(std.mem.find(u8, tar_raw, "./usr/share/doc/large/README") != null);
+
+    // Exercise arAlloc in a single exact-sized allocation (even + odd member sizes).
+    const members = [_]Member{
+        .{ .name = "debian-binary", .bytes = "2.0\n" },
+        .{ .name = "odd.bin", .bytes = large },
+        .{ .name = "data.tar.gz", .bytes = tgz_a },
+    };
+    const ar_a = try arAlloc(alloc, &members);
+    defer alloc.free(ar_a);
+    const ar_b = try arAlloc(alloc, &members);
+    defer alloc.free(ar_b);
+    try testing.expectEqualSlices(u8, ar_a, ar_b);
+
+    const parsed = try parseAr(alloc, ar_a);
+    defer {
+        for (parsed) |m| {
+            alloc.free(m.name);
+            alloc.free(m.bytes);
+        }
+        alloc.free(parsed);
+    }
+    try testing.expectEqual(@as(usize, 3), parsed.len);
+    try testing.expectEqualStrings("debian-binary", parsed[0].name);
+    try testing.expectEqualStrings("2.0\n", parsed[0].bytes);
+    try testing.expectEqualStrings("odd.bin", parsed[1].name);
+    try testing.expectEqualSlices(u8, large, parsed[1].bytes);
+    try testing.expectEqualStrings("data.tar.gz", parsed[2].name);
+    try testing.expectEqualSlices(u8, tgz_a, parsed[2].bytes);
 }

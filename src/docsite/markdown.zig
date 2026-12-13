@@ -72,7 +72,7 @@ pub fn render(arena: Allocator, source: []const u8, options: RenderOptions) Allo
         .html = rendered,
         .headings = try parser.headings.toOwnedSlice(arena),
         .links = try parser.links.toOwnedSlice(arena),
-        .plain = text_mod.plainText(arena, rendered) catch return error.OutOfMemory,
+        .plain = if (options.compute_plain) text_mod.plainText(arena, rendered) catch return error.OutOfMemory else "",
     };
 }
 
@@ -291,4 +291,18 @@ test "blockquote admonitions keep the marker out of the text" {
     try std.testing.expect(std.mem.indexOf(u8, doc.html, "class=\"admonition\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, doc.html, "[!NOTE]") == null);
     try std.testing.expect(std.mem.indexOf(u8, doc.html, "ここに注意。") != null);
+}
+
+test "compute_plain = false skips plain text while keeping html, headings and links" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const doc = try render(arena, "# Title\n\nSome **bold** text and [a link](x.md).\n", .{ .compute_plain = false });
+    try testing.expectEqualStrings("", doc.plain);
+    try testing.expect(std.mem.indexOf(u8, doc.html, "<strong>bold</strong>") != null);
+    try testing.expectEqual(@as(usize, 1), doc.headings.len);
+    try testing.expectEqualStrings("Title", doc.headings[0].text);
+    try testing.expectEqual(@as(usize, 1), doc.links.len);
+    try testing.expectEqualStrings("x.html", doc.links[0].href);
 }
