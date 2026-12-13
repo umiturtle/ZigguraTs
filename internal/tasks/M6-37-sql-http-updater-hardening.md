@@ -4,10 +4,10 @@
 - **Issue**: #94
 - **Branch**: `feature/m6-37-sql-http-updater-hardening`
 - **Author**: `Antigravity (zts-worker SQL/Updater + HTTP)`
-- **Reviewer**: `zts-reviewer (48ae13c8) — VERDICT: PASS`
+- **Reviewer**: `zts-reviewer (48ae13c8) — VERDICT: PASS`, `zts-reviewer (85a4439d) — VERDICT: PASS (PR #135 fixes)`
 - **Scope**: `src/tauri/sql*.zig`, `src/tauri/http/*.zig`, `src/tauri/updater/*.zig`
 - **Upstream Reference**: `vendor/tauri` (`plugin-sql`, `plugin-http`, `plugin-updater`)
-- **Next Step**: Push branch, open PR into `develop` (`Closes #94`), and verify 3-OS GitHub Actions CI passes cleanly.
+- **Next Step**: Push PR #135 fix commits, verify 3-OS GitHub Actions CI passes cleanly, reply on PR #135, and await maintainer review/merge.
 
 ---
 
@@ -31,9 +31,11 @@
   - ローカルゲート最終確認済み（`0fd6047` + `95eded5`）:
     - `AGORA_ROOT=/home/antigravity/umiturtle/Agora bash scripts/gate.sh`: `ALL GATES PASSED`（`zts_tauri` 220/220、`boundary-file-sql-1000-row-update status=PASS elapsed_ms=0 limit=25`、`steady-file-sql-conn-reuse status=PASS live_delta_bytes=0 limit=1024`）
     - `python3 scripts/check-os-boundary.py --strict`: `OK os-boundary findings=0 known=0`
-    - `x86_64-windows-gnu` / `aarch64-macos` `--test-no-exec` および非テスト `-OReleaseSafe build-obj` パス
+  - PR #135 レビュー指摘 8 件対応（`24042bd`）および独立レビューア（`zts-reviewer 85a4439d`）`VERDICT: PASS`:
+    - `FileSqlDriver.rollbackDb` の一時 `Db` ロード＆失敗時 `poisoned` ガード、`UPDATE` `maxInt(i53)` 拒否、`sql_parser.predicate()` 再帰深度カウント統一、`UpdaterState.downloadAndInstall` 同時実行防止（`installing`＋`InstallInProgress`）、`AtomicFileInstaller.copyAtomic` POSIX バックアップ権限継承、`StdUpdaterTransport.Buffer.append` オーバーフロー安全判定、`isPrivateHost` / `isPrivateV6`（RFC 8215 / 6to4 / SIIT / 連続・末尾ドット）補完、`StdHttpTransport.connectResolvedHost` IPv6 注記。
+    - ゲート再検証済み: `gate.sh`（`ALL GATES PASSED`, `zts_tauri` 222/222）、`check-os-boundary.py --strict`（`findings=0`）、Windows/macOS `--test-no-exec` & `-OReleaseSafe build-obj`、`zts_docsite`（`api_undoc=0`）、全対象ファイル `<= 774` 行。
 - **作業中・直前の状態**:
-  - `develop` 宛て PR を作成し、3-OS CI を監視する。
+  - PR #135（`feature/m6-37-sql-http-updater-hardening` → `develop`）へプッシュし、3-OS GitHub Actions CI の完了を待つ。
 
 ---
 
