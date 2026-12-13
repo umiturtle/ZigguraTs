@@ -36,6 +36,7 @@ check(fs.existsSync(path.join(distDir, ".nojekyll")), ".nojekyll must be emitted
 check(fs.existsSync(path.join(distDir, "_headers")), "_headers must be emitted for Cloudflare Pages / Netlify");
 check(fs.existsSync(path.join(distDir, "404.html")), "404.html must be emitted");
 check(fs.existsSync(path.join(distDir, "_zts/app.wasm")), "_zts/app.wasm must be emitted");
+check(fs.existsSync(path.join(distDir, "_zts/bootstrap.js")), "_zts/bootstrap.js must be emitted");
 check(fs.existsSync(path.join(distDir, "app.js")), "app.js must be copied into dist/");
 check(fs.existsSync(path.join(distDir, "styles.css")), "styles.css must be copied into dist/");
 
@@ -45,6 +46,8 @@ check(headersFile.includes("Cache-Control: public, max-age=31536000, immutable")
 
 const html = fs.readFileSync(indexPath, "utf8");
 check(html.includes('"./_zts/app.wasm"'), "root page must reference the relative `./_zts/app.wasm`");
+check(html.includes('src="./_zts/bootstrap.js"'), "root page must reference the relative `./_zts/bootstrap.js`");
+check(!html.includes("function ensureWasm("), "root page must not inline runtime JS");
 check(html.includes('id="__ZTS_SSG_DATA__"'), "pre-rendered `__ZTS_SSG_DATA__` payload must be injected");
 check(/<title>Z-Ts Counter/.test(html), "pre-rendered <title> must be present");
 check(html.indexOf("<script>") > html.indexOf("<head>"), "wasm bootstrap must be injected inside <head>");
@@ -256,7 +259,7 @@ for (const match of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)) {
   }
 }
 check(inlineScripts >= 1, "wasm bootstrap inline script must run");
-check(externalScripts === 1, "exactly one bundled app.js script must run");
+check(externalScripts === 2, "both _zts/bootstrap.js and bundled app.js scripts must run");
 
 const waitFor = async (predicate, label, timeoutMs = 8000) => {
   const started = Date.now();

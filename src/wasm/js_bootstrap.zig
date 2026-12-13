@@ -71,6 +71,38 @@ pub fn writeScript(writer: *std.Io.Writer, opts: WasmBootstrapOptions) std.Io.Wr
     try writer.writeAll(wasm_runtime_js_body);
 }
 
+/// Writes the shared, route-independent `@tauri-apps/api` WebAssembly runtime script (`_zts/bootstrap.js`).
+/// Reads per-page options (`label`, `wasmUrl`, `assetBase`, `sep`, `delim`) from `window.__ZTS_BOOT__`.
+pub fn writeSharedRuntimeScript(writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    try writer.writeAll(
+        "(() => { if (typeof window === \"undefined\" && typeof globalThis !== \"undefined\") { globalThis.window = globalThis; } if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.__ztsReady) return;\n" ++
+            "const __cfg=window.__ZTS_BOOT__||{};const LABEL=__cfg.label||\"main\",WASM_URL=__cfg.wasmUrl||\"./_zts/app.wasm\",ASSET_BASE=__cfg.assetBase||\"./_zts/assets/\",SEP=__cfg.sep||\"/\",DELIM=__cfg.delim||\":\";\n",
+    );
+    try writer.writeAll(wasm_runtime_js_body);
+}
+
+/// Writes a compact per-page `window.__ZTS_BOOT__` config `<script>` followed by `<script src="...">`
+/// referencing the shared external runtime script (`bootstrap_url`).
+pub fn writeExternalHtmlTags(
+    writer: *std.Io.Writer,
+    opts: WasmBootstrapOptions,
+    bootstrap_url: []const u8,
+) std.Io.Writer.Error!void {
+    try writer.writeAll("<script>window.__ZTS_BOOT__={\"label\":");
+    try html_escape.writeJsonString(writer, opts.label, true);
+    try writer.writeAll(",\"wasmUrl\":");
+    try html_escape.writeJsonString(writer, opts.wasm_url, true);
+    try writer.writeAll(",\"assetBase\":");
+    try html_escape.writeJsonString(writer, opts.asset_base_url, true);
+    try writer.writeAll(",\"sep\":");
+    try html_escape.writeJsonString(writer, opts.sep, true);
+    try writer.writeAll(",\"delim\":");
+    try html_escape.writeJsonString(writer, opts.delimiter, true);
+    try writer.writeAll("};</script><script src=\"");
+    try html_escape.writeHtmlText(writer, bootstrap_url);
+    try writer.writeAll("\"></script>");
+}
+
 const wasm_runtime_js_body =
     \\const callbacks = new Map();
     \\let nextId = 1;
@@ -339,4 +371,34 @@ test "Wasm bootstrap escapes hostile strings and preserves subpath relative URLs
     try testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, inner, "</script>"));
     try testing.expect(std.mem.indexOf(u8, inner, "\"../../_zts/app.wasm\"") != null);
     try testing.expect(std.mem.indexOf(u8, inner, "\"../../_zts/assets/\"") != null);
+}
+
+test "external Wasm bootstrap splits tiny config tag from shared runtime script and escapes XSS" {
+    var tags_aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer tags_aw.deinit();
+
+    try writeExternalHtmlTags(&tags_aw.writer, .{
+        .label = "demo</script><script>alert(1)",
+        .wasm_url = "../../_zts/app.wasm",
+        .asset_base_url = "../../_zts/assets/",
+    }, "../../_zts/bootstrap.js?x=\"<y>");
+    const tags = tags_aw.written();
+
+    try testing.expect(tags.len < 512);
+    try testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, tags, "ensureWasm"));
+    try testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, tags, "<script>alert(1)"));
+    try testing.expect(std.mem.indexOf(u8, tags, "window.__ZTS_BOOT__={") != null);
+    try testing.expect(std.mem.indexOf(u8, tags, "\"../../_zts/app.wasm\"") != null);
+    try testing.expect(std.mem.indexOf(u8, tags, "\"../../_zts/assets/\"") != null);
+    try testing.expect(std.mem.indexOf(u8, tags, "src=\"../../_zts/bootstrap.js?x=&quot;&lt;y&gt;\"") != null);
+
+    var rt_aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer rt_aw.deinit();
+
+    try writeSharedRuntimeScript(&rt_aw.writer);
+    const rt = rt_aw.written();
+
+    try testing.expect(std.mem.indexOf(u8, rt, "window.__ZTS_BOOT__") != null);
+    try testing.expect(std.mem.indexOf(u8, rt, "function ensureWasm(") != null);
+    try testing.expect(std.mem.indexOf(u8, rt, "__TAURI_INTERNALS__") != null);
 }

@@ -6,16 +6,8 @@
 //! - **Outbound SSG**: `exporter.exportStaticSite` renders a serverless, subpath-safe `dist/`
 //!   bundle (pre-rendered HTML + `_zts/app.wasm` + scoped assets + `.nojekyll` / `_headers` / `404.html`).
 
-const std = @import("std");
-const Io = std.Io;
-
-pub const embed_dir_main = @import("embed_dir_main.zig");
 pub const exporter = @import("exporter.zig");
 pub const manifest_gen = @import("manifest_gen.zig");
-
-/// Entry point used when this module is built as the `embedFrontendDir` build-time tool
-/// (`zig build-exe` with `zts_ssg` as the root module).
-pub const main = embed_dir_main.main;
 
 pub const ExportOptions = exporter.ExportOptions;
 pub const ExportReport = exporter.ExportReport;
@@ -34,14 +26,13 @@ pub const routeToOutputSubPathAlloc = exporter.routeToOutputSubPathAlloc;
 /// ```
 ///
 /// `embed_frontend` is intended to be called from the *generated* manifest module created by
-/// `build.zig`'s `embedFrontendDir` build helper (`src/ssg/embed_dir_main.zig`), where
+/// `build.zig`'s `embedFrontendDir` build helper (`src/build_tools/embed_main.zig`), where
 /// `@embedFile` resolves relative to the generated module's own directory.
 pub fn assetsFromEntries(entries: []const @import("zts_web").StaticAsset) @import("zts_web").Assets {
     return .{ .entries = entries };
 }
 
 test {
-    _ = embed_dir_main;
     _ = exporter;
     _ = manifest_gen;
 }

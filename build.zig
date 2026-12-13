@@ -16,6 +16,10 @@ pub const EmbedFrontendDirOptions = struct {
     src_dir: std.Build.LazyPath,
     /// Import name of the generated `zts_web.Assets` module.
     module_name: []const u8 = "embedded_frontend",
+    /// Emit deterministic gzip twins (`gzip_entries`).
+    gzip: bool = true,
+    /// Hash inline `<script>` / `<style>` bodies into `csp_hashes`.
+    csp: bool = true,
 };
 
 pub const EmbeddedFrontendDir = struct {
@@ -42,6 +46,8 @@ pub fn embedFrontendDir(
         .src_dir = opts.src_dir,
         .web_mod = web_mod,
         .module_name = opts.module_name,
+        .gzip = opts.gzip,
+        .csp = opts.csp,
     });
     return .{ .run = embedded.run, .module = embedded.module };
 }
@@ -68,6 +74,52 @@ const NativeBackends = struct {
         opts.addOption(bool, "enable_gtk", self.gtk);
         opts.addOption(bool, "enable_macos", self.macos);
         opts.addOption(bool, "enable_windows", self.windows);
+    }
+};
+
+const WasmModules = struct {
+    core: *std.Build.Module,
+    rpc: *std.Build.Module,
+    tauri: *std.Build.Module,
+    wasm: *std.Build.Module,
+
+    fn create(
+        b: *std.Build,
+        target: std.Build.ResolvedTarget,
+        optimize: std.builtin.Optimize,
+        strip: ?bool,
+        unwind_tables: ?std.builtin.UnwindTables,
+    ) WasmModules {
+        const agora_core_mod = b.dependency("agora", .{ .target = target, .optimize = optimize }).module("agora_core");
+        // Zig 0.17.1 crashes with SIGSEGV when a submodule explicitly passes `-fno-strip`
+        // (`strip = false`) inside a `wasm32-freestanding` `-Osmall` compilation.
+        if (agora_core_mod.strip == false) agora_core_mod.strip = null;
+        const Ctx = struct {
+            b: *std.Build,
+            target: std.Build.ResolvedTarget,
+            optimize: std.builtin.Optimize,
+            strip: ?bool,
+            unwind_tables: ?std.builtin.UnwindTables,
+            fn mod(self: @This(), root: []const u8, imports: []const std.Build.Module.Import) *std.Build.Module {
+                return self.b.createModule(.{
+                    .root_source_file = self.b.path(root),
+                    .target = self.target,
+                    .optimize = self.optimize,
+                    .strip = self.strip,
+                    .unwind_tables = self.unwind_tables,
+                    .link_libc = false,
+                    .imports = imports,
+                });
+            }
+        };
+        const ctx: Ctx = .{ .b = b, .target = target, .optimize = optimize, .strip = strip, .unwind_tables = unwind_tables };
+        const foundation = ctx.mod("src/core/foundation.zig", &.{.{ .name = "agora_core", .module = agora_core_mod }});
+        const web = ctx.mod("src/core/web.zig", &.{.{ .name = "zts_foundation", .module = foundation }});
+        const rpc = ctx.mod("src/rpc/mod.zig", &.{.{ .name = "zts_foundation", .module = foundation }});
+        const core = ctx.mod("src/core/mod.zig", &.{ .{ .name = "zts_foundation", .module = foundation }, .{ .name = "zts_web", .module = web } });
+        const tauri = ctx.mod("src/tauri/mod.zig", &.{ .{ .name = "zts_foundation", .module = foundation }, .{ .name = "zts_web", .module = web }, .{ .name = "zts_core", .module = core }, .{ .name = "zts_rpc", .module = rpc } });
+        const wasm = ctx.mod("src/wasm/mod.zig", &.{ .{ .name = "zts_foundation", .module = foundation }, .{ .name = "zts_core", .module = core }, .{ .name = "zts_rpc", .module = rpc }, .{ .name = "zts_tauri", .module = tauri } });
+        return .{ .core = core, .rpc = rpc, .tauri = tauri, .wasm = wasm };
     }
 };
 
@@ -129,14 +181,9 @@ pub fn build(b: *std.Build) void {
     //    Every `.zig` source file belongs to strictly ONE module (disjoint DAG).
     // -------------------------------------------------------------------------
 
-    // Level 0: `zts_foundation` — Zero-dependency runtime primitives (`OwnedBytes`,
-    // `HandlePool`, `RingQueue`, `geometry`, `url`, `glob`, `html_escape`, `OutgoingResponse`).
-    // `geometry`, `handle_pool`, `owned_bytes` and `queue` live in Agora's `agora_core` (pinned in
-    // `build.zig.zon`) and are re-exported unchanged through `zts_foundation`.
+    // Level 0: `zts_foundation` — Zero-dependency runtime primitives (`agora_core` re-exports).
     const agora_dep = b.dependency("agora", .{ .target = target, .optimize = optimize });
     const agora_core_mod = agora_dep.module("agora_core");
-    // Zig 0.17.1 crashes with SIGSEGV when a submodule explicitly passes `-fno-strip`
-    // (`strip = false`) inside a `wasm32-freestanding` `-Osmall` compilation.
     if (agora_core_mod.strip == false) agora_core_mod.strip = null;
     const foundation_mod = b.addModule("zts_foundation", .{
         .root_source_file = b.path("src/core/foundation.zig"),
@@ -145,13 +192,9 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .unwind_tables = unwind_tables,
         .link_libc = false,
-        .imports = &.{
-            .{ .name = "agora_core", .module = agora_core_mod },
-        },
+        .imports = &.{.{ .name = "agora_core", .module = agora_core_mod }},
     });
-
-    // Level 1a: `zts_web` — Standalone embedded asset server, RFC 9110 `206` HTTP Range
-    // seeking, MIME sniffer & CSP builder. Zero windowing / RPC coupling.
+    // Level 1a: `zts_web` — Standalone embedded asset server, RFC 9110 `206` HTTP Range, MIME & CSP.
     const web_mod = b.addModule("zts_web", .{
         .root_source_file = b.path("src/core/web.zig"),
         .target = target,
@@ -159,13 +202,9 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .unwind_tables = unwind_tables,
         .link_libc = false,
-        .imports = &.{
-            .{ .name = "zts_foundation", .module = foundation_mod },
-        },
+        .imports = &.{.{ .name = "zts_foundation", .module = foundation_mod }},
     });
-
     // Level 1b: `zts_rpc` — Standalone `comptime` JSON/Binary RPC router, codec & `tsgen`.
-    // Depends ONLY on `zts_foundation` (zero dependency on desktop Window `Host` or Tauri).
     const rpc_mod = b.addModule("zts_rpc", .{
         .root_source_file = b.path("src/rpc/mod.zig"),
         .target = target,
@@ -173,9 +212,7 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .unwind_tables = unwind_tables,
         .link_libc = false,
-        .imports = &.{
-            .{ .name = "zts_foundation", .module = foundation_mod },
-        },
+        .imports = &.{.{ .name = "zts_foundation", .module = foundation_mod }},
     });
 
     // Level 1c: `zts_bridge` — Standalone pure-Zig HTTP/1.1 + `206` Range + triple-CSRF RPC + SSE server.
@@ -187,11 +224,7 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .unwind_tables = unwind_tables,
         .link_libc = false,
-        .imports = &.{
-            .{ .name = "zts_foundation", .module = foundation_mod },
-            .{ .name = "zts_web", .module = web_mod },
-            .{ .name = "zts_rpc", .module = rpc_mod },
-        },
+        .imports = &.{ .{ .name = "zts_foundation", .module = foundation_mod }, .{ .name = "zts_web", .module = web_mod }, .{ .name = "zts_rpc", .module = rpc_mod } },
     });
 
     // Level 1d: `zts_webview` — Standalone minimal native WebView (`GTK3 + WebKit2GTK 4.1`),
@@ -203,10 +236,7 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .unwind_tables = unwind_tables,
         .link_libc = has_native_webview,
-        .imports = &.{
-            .{ .name = "zts_foundation", .module = foundation_mod },
-            .{ .name = "webview_options", .module = webview_opts.createModule() },
-        },
+        .imports = &.{ .{ .name = "zts_foundation", .module = foundation_mod }, .{ .name = "webview_options", .module = webview_opts.createModule() } },
     });
 
     // The Linux/macOS/Windows link-library list lives here, ONCE. `zts_webview` itself uses it, and
@@ -251,14 +281,9 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .unwind_tables = unwind_tables,
         .link_libc = false,
-        .imports = &.{
-            .{ .name = "zts_foundation", .module = foundation_mod },
-            .{ .name = "zts_web", .module = web_mod },
-        },
+        .imports = &.{ .{ .name = "zts_foundation", .module = foundation_mod }, .{ .name = "zts_web", .module = web_mod } },
     });
-
     // Level 1f: `zts_tauri` — Pure-Zig Tauri v2 wire protocol, `Channel(T)`, JS bootstrap & core plugins.
-    // Zero OS GUI / socket dependencies (`link_libc = false`) — runs identically over `WebviewHost` or `BridgeHost`.
     const tauri_mod = b.addModule("zts_tauri", .{
         .root_source_file = b.path("src/tauri/mod.zig"),
         .target = target,
@@ -266,12 +291,7 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .unwind_tables = unwind_tables,
         .link_libc = false,
-        .imports = &.{
-            .{ .name = "zts_foundation", .module = foundation_mod },
-            .{ .name = "zts_web", .module = web_mod },
-            .{ .name = "zts_core", .module = core_mod },
-            .{ .name = "zts_rpc", .module = rpc_mod },
-        },
+        .imports = &.{ .{ .name = "zts_foundation", .module = foundation_mod }, .{ .name = "zts_web", .module = web_mod }, .{ .name = "zts_core", .module = core_mod }, .{ .name = "zts_rpc", .module = rpc_mod } },
     });
 
     // Level 1f-bis: `zts_tauri_native` — OS dialog & clipboard backends for `zts_tauri` plugins
@@ -326,7 +346,6 @@ pub fn build(b: *std.Build) void {
     }
 
     // Level 1g: `zts_wasm` — Isomorphic `wasm32-freestanding` runtime (`WasmHost`, `Instance`, C ABI exports).
-    // Zero libc / OS GUI / socket dependencies; compiles identically for native unit tests & `.wasm`.
     const wasm_mod = b.addModule("zts_wasm", .{
         .root_source_file = b.path("src/wasm/mod.zig"),
         .target = target,
@@ -334,12 +353,7 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .unwind_tables = unwind_tables,
         .link_libc = false,
-        .imports = &.{
-            .{ .name = "zts_foundation", .module = foundation_mod },
-            .{ .name = "zts_core", .module = core_mod },
-            .{ .name = "zts_rpc", .module = rpc_mod },
-            .{ .name = "zts_tauri", .module = tauri_mod },
-        },
+        .imports = &.{ .{ .name = "zts_foundation", .module = foundation_mod }, .{ .name = "zts_core", .module = core_mod }, .{ .name = "zts_rpc", .module = rpc_mod }, .{ .name = "zts_tauri", .module = tauri_mod } },
     });
 
     // Level 1h: `zts_ssg` — Bidirectional SSG toolkit (`embedFrontendDir` manifest generation +
@@ -351,11 +365,7 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .unwind_tables = unwind_tables,
         .link_libc = false,
-        .imports = &.{
-            .{ .name = "zts_foundation", .module = foundation_mod },
-            .{ .name = "zts_web", .module = web_mod },
-            .{ .name = "zts_wasm", .module = wasm_mod },
-        },
+        .imports = &.{ .{ .name = "zts_foundation", .module = foundation_mod }, .{ .name = "zts_web", .module = web_mod }, .{ .name = "zts_wasm", .module = wasm_mod } },
     });
 
     // Level 2: `z_ts` — Full umbrella module re-exporting all orthogonal layers + `BridgeHost`, `WebviewHost` & `DesktopRuntime`.
@@ -450,27 +460,24 @@ pub fn build(b: *std.Build) void {
         .cpu_model = .{ .explicit = &std.Target.wasm.cpu.generic },
     });
 
+    const wasm_strip: ?bool = if (wasm_optimize == .small or wasm_optimize == .fast) true else null;
+    const wasm_unwind: ?std.builtin.UnwindTables = if (wasm_optimize == .small) .none else null;
+    const wasm_deps = WasmModules.create(b, wasm_target, wasm_optimize, wasm_strip, wasm_unwind);
+
     const wasm_app_mod = b.createModule(.{
         .root_source_file = b.path("tests/ssg/wasm_app.zig"),
         .target = wasm_target,
         .optimize = wasm_optimize,
-        .strip = if (wasm_optimize == .small or wasm_optimize == .fast) true else null,
-        .unwind_tables = if (wasm_optimize == .small) .none else null,
+        .strip = wasm_strip,
+        .unwind_tables = wasm_unwind,
         .link_libc = false,
-        .imports = &.{
-            .{ .name = "zts_core", .module = core_mod },
-            .{ .name = "zts_rpc", .module = rpc_mod },
-            .{ .name = "zts_tauri", .module = tauri_mod },
-            .{ .name = "zts_wasm", .module = wasm_mod },
-        },
+        .imports = &.{ .{ .name = "zts_core", .module = wasm_deps.core }, .{ .name = "zts_rpc", .module = wasm_deps.rpc }, .{ .name = "zts_tauri", .module = wasm_deps.tauri }, .{ .name = "zts_wasm", .module = wasm_deps.wasm } },
     });
-    const wasm_app_exe = b.addExecutable(.{
-        .name = "zts_ssg_app",
-        .root_module = wasm_app_mod,
-    });
+    const wasm_app_exe = b.addExecutable(.{ .name = "zts_ssg_app", .root_module = wasm_app_mod });
     // Zig 0.17 only forwards `export` / `@export` symbols into the wasm export section under
     // `-rdynamic`; without it the linker keeps just `memory` + `_start`.
     wasm_app_exe.rdynamic = true;
+    wasm_app_exe.entry = .disabled;
 
     // Native copy of the very same spec (`std.testing.allocator` zero-leak lifecycle proof).
     const wasm_app_native_mod = b.createModule(.{
@@ -480,20 +487,12 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .unwind_tables = unwind_tables,
         .link_libc = false,
-        .imports = &.{
-            .{ .name = "zts_core", .module = core_mod },
-            .{ .name = "zts_rpc", .module = rpc_mod },
-            .{ .name = "zts_tauri", .module = tauri_mod },
-            .{ .name = "zts_wasm", .module = wasm_mod },
-        },
+        .imports = &.{ .{ .name = "zts_core", .module = core_mod }, .{ .name = "zts_rpc", .module = rpc_mod }, .{ .name = "zts_tauri", .module = tauri_mod }, .{ .name = "zts_wasm", .module = wasm_mod } },
     });
     const wasm_app_native_tests = b.addTest(.{ .root_module = wasm_app_native_mod });
 
     // Inbound SSG: generate an `zts_web.Assets` module from a multi-page frontend build tree.
-    const embedded_frontend = embedFrontendDir(b, web_mod, .{
-        .src_dir = b.path("tests/ssg/fixtures/site"),
-        .module_name = "embedded_frontend",
-    });
+    const embedded_frontend = embedFrontendDir(b, web_mod, .{ .src_dir = b.path("tests/ssg/fixtures/site"), .module_name = "embedded_frontend" });
     const embedded_consumer_mod = b.createModule(.{
         .root_source_file = b.path("tests/ssg/embedded_consumer.zig"),
         .target = target,
@@ -501,10 +500,7 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .unwind_tables = unwind_tables,
         .link_libc = false,
-        .imports = &.{
-            .{ .name = "zts_web", .module = web_mod },
-            .{ .name = "embedded_frontend", .module = embedded_frontend.module },
-        },
+        .imports = &.{ .{ .name = "zts_web", .module = web_mod }, .{ .name = "embedded_frontend", .module = embedded_frontend.module } },
     });
     const embedded_consumer_tests = b.addTest(.{ .root_module = embedded_consumer_mod });
 
@@ -516,15 +512,9 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .unwind_tables = unwind_tables,
         .link_libc = false,
-        .imports = &.{
-            .{ .name = "zts_web", .module = web_mod },
-            .{ .name = "zts_ssg", .module = ssg_mod },
-        },
+        .imports = &.{ .{ .name = "zts_web", .module = web_mod }, .{ .name = "zts_ssg", .module = ssg_mod } },
     });
-    const export_demo_exe = b.addExecutable(.{
-        .name = "zts_ssg_export_demo",
-        .root_module = export_demo_mod,
-    });
+    const export_demo_exe = b.addExecutable(.{ .name = "zts_ssg_export_demo", .root_module = export_demo_mod });
 
     const run_export = b.addRunArtifact(export_demo_exe);
     run_export.addArg("--wasm");
@@ -705,19 +695,16 @@ pub fn build(b: *std.Build) void {
     const counter_schema_mod = b.createModule(.{
         .root_source_file = b.path("examples/counter/src/bindings_schema.zig"),
         .target = b.graph.host,
-        .optimize = .debug,
-        .imports = &.{
-            .{ .name = "zts_core", .module = core_mod },
-            .{ .name = "zts_rpc", .module = rpc_mod },
-            .{ .name = "zts_tauri", .module = tauri_mod },
-            .{ .name = "zts_wasm", .module = wasm_mod },
-        },
+        .optimize = .safe,
+        .imports = &.{ .{ .name = "zts_core", .module = core_mod }, .{ .name = "zts_rpc", .module = rpc_mod }, .{ .name = "zts_tauri", .module = tauri_mod }, .{ .name = "zts_wasm", .module = wasm_mod } },
     });
     const bindings_path = "examples/counter/web/bindings.gen.ts";
+    const tsgen_runner = zts_build.tsgenRunner(b, counter_schema_mod, null);
 
     const tsgen = zts_build.tsgenBindings(b, .{
         .schema_mod = counter_schema_mod,
         .output_path = bindings_path,
+        .runner = tsgen_runner,
     });
     const tsgen_step = b.step("tsgen", "Regenerate examples/counter/web/bindings.gen.ts from the counter schema");
     tsgen_step.dependOn(tsgen.step);
@@ -726,6 +713,7 @@ pub fn build(b: *std.Build) void {
         .schema_mod = counter_schema_mod,
         .output_path = bindings_path,
         .check = true,
+        .runner = tsgen_runner,
     });
     const check_bindings_step = b.step("check-bindings", "Fail when bindings.gen.ts is out of date");
     check_bindings_step.dependOn(check_bindings.step);

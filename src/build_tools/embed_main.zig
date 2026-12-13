@@ -15,6 +15,7 @@ const Allocator = std.mem.Allocator;
 
 const assets = @import("assets.zig");
 
+/// CLI entry point for build-time frontend asset staging, gzipping, and depfile emission.
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = init.gpa;
@@ -27,6 +28,7 @@ pub fn main(init: std.process.Init) !void {
 
     var src_path: ?[]const u8 = null;
     var out_path: ?[]const u8 = null;
+    var depfile_path: ?[]const u8 = null;
     var gzip = true;
     var csp = true;
 
@@ -39,6 +41,9 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--out") and i + 1 < args.len) {
             i += 1;
             out_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--depfile") and i + 1 < args.len) {
+            i += 1;
+            depfile_path = args[i];
         } else if (std.mem.eql(u8, arg, "--gzip")) {
             gzip = true;
         } else if (std.mem.eql(u8, arg, "--no-gzip")) {
@@ -65,19 +70,20 @@ pub fn main(init: std.process.Init) !void {
 
     var path_list: std.ArrayListUnmanaged([]const u8) = .empty;
     var byte_list: std.ArrayListUnmanaged([]const u8) = .empty;
+    var dep_list: std.ArrayListUnmanaged([]const u8) = .empty;
 
     var walker = try src_dir.walk(arena);
     defer walker.deinit();
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file) continue;
         // POSIX-normalized so Windows drive letters / backslashes never leak into generated code.
-        const normalized = try arena.dupe(u8, entry.path);
-        for (normalized) |*ch| {
-            if (ch.* == '\\') ch.* = '/';
-        }
+        const normalized = try normalizeSlashes(arena, entry.path);
         const bytes = try src_dir.readFileAlloc(io, entry.path, arena, .unlimited);
         try path_list.append(arena, normalized);
         try byte_list.append(arena, bytes);
+        if (depfile_path != null) {
+            try dep_list.append(arena, try joinDepPath(arena, src_dir_path, normalized));
+        }
     }
 
     const inputs = try arena.alloc(assets.Input, path_list.items.len);
@@ -112,6 +118,19 @@ pub fn main(init: std.process.Init) !void {
 
     try out_dir.writeFile(io, .{ .sub_path = "assets_manifest.zig", .data = bundle.manifest });
 
+    if (depfile_path) |dp| {
+        std.mem.sort([]const u8, dep_list.items, {}, struct {
+            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lessThan);
+        if (std.mem.lastIndexOfAny(u8, dp, "/\\")) |slash| {
+            if (slash > 0) try cwd.createDirPath(io, dp[0..slash]);
+        }
+        const dep_bytes = try formatDepFile(arena, dep_list.items);
+        try cwd.writeFile(io, .{ .sub_path = dp, .data = dep_bytes });
+    }
+
     std.debug.print(
         "OK build-tools embed files={d} raw={d} gzip={d} csp={d} gz={d}\n",
         .{ inputs.len, raw_bytes, gzip_count, bundle.csp_hashes.len, gzip_bytes },
@@ -124,4 +143,74 @@ fn writeStaged(io: Io, out_dir: Io.Dir, arena: Allocator, path: []const u8, byte
         if (slash > 0) try out_dir.createDirPath(io, staged[0..slash]);
     }
     try out_dir.writeFile(io, .{ .sub_path = staged, .data = bytes });
+}
+
+fn normalizeSlashes(allocator: Allocator, path: []const u8) Allocator.Error![]u8 {
+    const out = try allocator.dupe(u8, path);
+    for (out) |*ch| {
+        if (ch.* == '\\') ch.* = '/';
+    }
+    return out;
+}
+
+fn joinDepPath(allocator: Allocator, src_dir_path: []const u8, entry_path: []const u8) Allocator.Error![]u8 {
+    const norm_src = try normalizeSlashes(allocator, src_dir_path);
+    defer allocator.free(norm_src);
+    if (norm_src.len == 0) return try allocator.dupe(u8, entry_path);
+    var end = norm_src.len;
+    while (end > 1 and norm_src[end - 1] == '/') : (end -= 1) {}
+    const prefix = norm_src[0..end];
+    if (std.mem.eql(u8, prefix, "/")) return std.fmt.allocPrint(allocator, "/{s}", .{entry_path});
+    return std.fmt.allocPrint(allocator, "{s}/{s}", .{ prefix, entry_path });
+}
+
+fn writeEscapedDepPath(w: *Io.Writer, path: []const u8) Io.Writer.Error!void {
+    for (path) |ch| switch (ch) {
+        ' ' => try w.writeAll("\\ "),
+        '#' => try w.writeAll("\\#"),
+        '$' => try w.writeAll("$$"),
+        else => try w.writeByte(ch),
+    };
+}
+
+fn formatDepFile(allocator: Allocator, dep_paths: []const []const u8) ![]u8 {
+    var aw: Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    try w.writeAll("assets_manifest.zig:");
+    for (dep_paths) |p| {
+        try w.writeByte(' ');
+        try writeEscapedDepPath(w, p);
+    }
+    try w.writeByte('\n');
+    return try aw.toOwnedSlice();
+}
+
+test "joinDepPath normalizes slashes and avoids double slash" {
+    const testing = std.testing;
+    const p1 = try joinDepPath(testing.allocator, "tests/ssg/fixtures/site", "index.html");
+    defer testing.allocator.free(p1);
+    try testing.expectEqualStrings("tests/ssg/fixtures/site/index.html", p1);
+
+    const p2 = try joinDepPath(testing.allocator, "tests/ssg/fixtures/site/", "assets/app.js");
+    defer testing.allocator.free(p2);
+    try testing.expectEqualStrings("tests/ssg/fixtures/site/assets/app.js", p2);
+
+    const p3 = try joinDepPath(testing.allocator, "dist\\\\", "sub/a.css");
+    defer testing.allocator.free(p3);
+    try testing.expectEqualStrings("dist/sub/a.css", p3);
+
+    const p4 = try joinDepPath(testing.allocator, "/", "index.html");
+    defer testing.allocator.free(p4);
+    try testing.expectEqualStrings("/index.html", p4);
+}
+
+test "formatDepFile escapes spaces, hashes and dollars per Make/DepTokenizer rules" {
+    const testing = std.testing;
+    const dep = try formatDepFile(testing.allocator, &.{
+        "site/a b.css",
+        "site/v#1$2.js",
+    });
+    defer testing.allocator.free(dep);
+    try testing.expectEqualStrings("assets_manifest.zig: site/a\\ b.css site/v\\#1$$2.js\n", dep);
 }

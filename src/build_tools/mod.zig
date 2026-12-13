@@ -29,6 +29,7 @@ const Build = std.Build;
 // embedFrontend
 // ============================================================================
 
+/// Options for `embedFrontend`.
 pub const EmbedOptions = struct {
     /// Frontend build output directory (`Vite dist/`, `Astro dist/`, `Next.js out/`, …).
     src_dir: Build.LazyPath,
@@ -42,8 +43,17 @@ pub const EmbedOptions = struct {
     csp: bool = true,
     /// Where `embed_main.zig` lives (`null` = `src/build_tools/embed_main.zig`, this repo).
     runner_source: ?Build.LazyPath = null,
+    /// Target for the generated module (`null` = inherit `web_mod.resolved_target`).
+    target: ?Build.ResolvedTarget = null,
+    /// Optimization mode for the generated module (`null` = inherit `web_mod.optimize`).
+    optimize: ?std.builtin.Optimize = null,
+    /// Strip debug info in the generated module (`null` = inherit `web_mod.strip`).
+    strip: ?bool = null,
+    /// Unwind tables setting for the generated module (`null` = inherit `web_mod.unwind_tables`).
+    unwind_tables: ?std.builtin.UnwindTables = null,
 };
 
+/// Result returned by `embedFrontend`.
 pub const EmbeddedFrontend = struct {
     /// The generation step: depend on it before using `module`.
     run: *Build.Step.Run,
@@ -58,20 +68,21 @@ pub fn embedFrontend(b: *Build, opts: EmbedOptions) EmbeddedFrontend {
     const runner = embedRunner(b, opts.runner_source orelse b.path("src/build_tools/embed_main.zig"));
 
     const run = b.addRunArtifact(runner);
-    // The runner writes a whole directory tree (`assets_manifest.zig` + staged `files/**`).
-    // Zig does not verify output *directories*, so force execution to keep the tree present.
-    run.has_side_effects = true;
     run.addArg("--src");
     run.addDirectoryArg(opts.src_dir);
     run.addArg("--out");
     const generated_dir = run.addOutputDirectoryArg(opts.module_name);
+    run.addArg("--depfile");
+    _ = run.addDepFileOutputArg("embed.d");
     if (!opts.gzip) run.addArg("--no-gzip");
     if (!opts.csp) run.addArg("--no-csp");
 
     const module = b.createModule(.{
         .root_source_file = generated_dir.path(b, "assets_manifest.zig"),
-        .target = b.graph.host,
-        .optimize = .debug,
+        .target = opts.target orelse opts.web_mod.resolved_target,
+        .optimize = opts.optimize orelse opts.web_mod.optimize,
+        .strip = opts.strip orelse opts.web_mod.strip,
+        .unwind_tables = opts.unwind_tables orelse opts.web_mod.unwind_tables,
         .link_libc = false,
         .imports = &.{
             .{ .name = "zts_web", .module = opts.web_mod },
@@ -87,7 +98,7 @@ pub fn embedRunner(b: *Build, source: Build.LazyPath) *Build.Step.Compile {
     const module = b.createModule(.{
         .root_source_file = source,
         .target = b.graph.host,
-        .optimize = .debug,
+        .optimize = .safe,
         .link_libc = false,
     });
     return b.addExecutable(.{ .name = "zts_embed_frontend", .root_module = module });
@@ -97,6 +108,7 @@ pub fn embedRunner(b: *Build, source: Build.LazyPath) *Build.Step.Compile {
 // tsgenBindings
 // ============================================================================
 
+/// Options for `tsgenBindings`.
 pub const TsgenOptions = struct {
     /// Module exposing `pub const Schema = zts_rpc.Schema(...)` (wire its own imports yourself).
     schema_mod: *Build.Module,
@@ -106,30 +118,40 @@ pub const TsgenOptions = struct {
     check: bool = false,
     /// Where `tsgen_main.zig` lives (`null` = `src/build_tools/tsgen_main.zig`, this repo).
     runner_source: ?Build.LazyPath = null,
+    /// Prebuilt `zts_tsgen` executable (`null` = compile via `tsgenRunner`).
+    runner: ?*Build.Step.Compile = null,
 };
 
+/// Result returned by `tsgenBindings`.
 pub const TsgenResult = struct {
     /// Add this as a dependency of whatever needs the bindings.
     step: *Build.Step,
+    /// Underlying `Run` step executing `zts_tsgen`.
     run: *Build.Step.Run,
+    /// Path of the generated `.ts` relative to the build root.
     output_path: []const u8,
 };
+
+/// Builds the `zts_tsgen` runner executable once so `tsgen` and `check-bindings` can share it.
+pub fn tsgenRunner(b: *Build, schema_mod: *Build.Module, runner_source: ?Build.LazyPath) *Build.Step.Compile {
+    const runner_module = b.createModule(.{
+        .root_source_file = runner_source orelse b.path("src/build_tools/tsgen_main.zig"),
+        .target = b.graph.host,
+        .optimize = .safe,
+        .link_libc = false,
+        .imports = &.{
+            .{ .name = "app_schema", .module = schema_mod },
+        },
+    });
+    return b.addExecutable(.{ .name = "zts_tsgen", .root_module = runner_module });
+}
 
 /// Generates `bindings.gen.ts` from the app's `zts_rpc` schema at build time.
 ///
 /// With `.check = true` nothing is written: the generator compares its output against the file on
 /// disk and fails the build when they differ (what CI runs).
 pub fn tsgenBindings(b: *Build, opts: TsgenOptions) TsgenResult {
-    const runner_module = b.createModule(.{
-        .root_source_file = opts.runner_source orelse b.path("src/build_tools/tsgen_main.zig"),
-        .target = b.graph.host,
-        .optimize = .debug,
-        .link_libc = false,
-        .imports = &.{
-            .{ .name = "app_schema", .module = opts.schema_mod },
-        },
-    });
-    const runner = b.addExecutable(.{ .name = "zts_tsgen", .root_module = runner_module });
+    const runner = opts.runner orelse tsgenRunner(b, opts.schema_mod, opts.runner_source);
 
     const run = b.addRunArtifact(runner);
     run.addArg(opts.output_path);

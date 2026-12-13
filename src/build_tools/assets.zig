@@ -16,8 +16,9 @@ const Allocator = std.mem.Allocator;
 const flate = std.compress.flate;
 const testing = std.testing;
 
+/// Build-time asset embedding options.
 pub const Options = struct {
-    /// Emit a gzip twin for every asset.
+    /// Emit a gzip twin for every compressible asset.
     gzip: bool = true,
     /// Extract `sha256-…` hashes from inline `<script>` / `<style>` bodies.
     csp: bool = true,
@@ -25,20 +26,24 @@ pub const Options = struct {
     level: flate.Compress.Options = .default,
 };
 
+/// Single asset input file to stage into the generated manifest.
 pub const Input = struct {
     /// POSIX path relative to the frontend build directory (`"assets/app.js"`).
     path: []const u8,
+    /// Raw file contents.
     bytes: []const u8,
 };
 
+/// Generated gzip twins, CSP hashes, and rendered `assets_manifest.zig` source.
 pub const Output = struct {
-    /// Index-aligned with the sorted input list; `null` when gzip was disabled.
+    /// Index-aligned with the input list; `null` when gzip was disabled or skipped.
     gzip: []?[]u8,
     /// `sha256-<base64>` per inline script/style, sorted and de-duplicated.
     csp_hashes: [][]u8,
     /// The rendered `assets_manifest.zig`.
     manifest: []u8,
 
+    /// Releases all buffers owned by `Output`.
     pub fn deinit(self: *Output, allocator: Allocator) void {
         for (self.gzip) |maybe| if (maybe) |gz| allocator.free(gz);
         allocator.free(self.gzip);
@@ -68,6 +73,44 @@ pub fn gunzipAlloc(allocator: Allocator, compressed: []const u8) ![]u8 {
     var window: [flate.max_window_len]u8 = undefined;
     var decompress = flate.Decompress.init(&source, .gzip, &window);
     return try decompress.reader.allocRemaining(allocator, .unlimited);
+}
+
+/// Returns `true` when `path` may benefit from a pre-compressed `.gz` twin.
+///
+/// HTML (head-injected at serve time) and already-compressed / media / font / binary formats
+/// return `false` based on a case-insensitive extension check on the basename after the last `/`.
+pub fn shouldGzip(path: []const u8) bool {
+    const slash = std.mem.lastIndexOfScalar(u8, path, '/');
+    const base = if (slash) |idx| path[idx + 1 ..] else path;
+    const dot = std.mem.lastIndexOfScalar(u8, base, '.') orelse return true;
+    const ext = base[dot..];
+    const skip_exts = [_][]const u8{
+        ".html", ".htm",
+        ".png",  ".jpg",
+        ".jpeg", ".webp",
+        ".avif", ".gif",
+        ".ico",  ".jxl",
+        ".heic", ".heif",
+        ".woff", ".woff2",
+        ".mp3",  ".mp4",
+        ".m4a",  ".m4v",
+        ".webm", ".ogg",
+        ".oga",  ".ogv",
+        ".opus", ".aac",
+        ".flac", ".mkv",
+        ".mov",  ".avi",
+        ".gz",   ".gzip",
+        ".br",   ".zst",
+        ".zstd", ".zip",
+        ".xz",   ".bz2",
+        ".7z",   ".rar",
+        ".lz4",  ".pdf",
+        ".wasm",
+    };
+    for (skip_exts) |skip| {
+        if (std.ascii.eqlIgnoreCase(ext, skip)) return false;
+    }
+    return true;
 }
 
 /// SHA-256 of `bytes`, lowercase hex (64 bytes).
@@ -210,6 +253,7 @@ fn appendUnique(allocator: Allocator, list: *std.ArrayListUnmanaged([]u8), hash:
 pub const Entry = struct {
     /// POSIX path relative to the frontend build directory.
     path: []const u8,
+    /// Raw asset payload.
     bytes: []const u8,
     /// gzip twin (may be `null`).
     gzip: ?[]const u8 = null,
@@ -243,6 +287,7 @@ pub fn build(allocator: Allocator, inputs: []const Input, opts: Options) !Output
 
     if (opts.gzip) {
         for (order) |index| {
+            if (!shouldGzip(inputs[index].path) or inputs[index].bytes.len <= 24) continue;
             const twin = try gzipAlloc(allocator, inputs[index].bytes, opts.level);
             if (twin.len >= inputs[index].bytes.len) {
                 // Incompressible payload: keep the raw bytes only (a `.gz` twin would be larger).
@@ -332,27 +377,41 @@ pub fn renderManifest(
         const hex = sha256Hex(inputs[index].bytes);
         try w.print("    \"{s}\",\n", .{hex[0..]});
     }
-    try w.writeAll(
-        \\};
-        \\
-        \\/// gzip twin per entry (index-aligned with `entries`); `null` = serve the raw bytes.
-        \\pub const gzip_entries: []const ?[]const u8 = &.{
-        \\
-    );
+    try w.writeAll("};\n\n");
+    var has_gzip = false;
     for (order) |index| {
         if (gzip[index] != null) {
-            const staged = try stagedPath(allocator, inputs[index].path, true);
-            defer allocator.free(staged);
-            try w.writeAll("    @embedFile(");
-            try writeZigString(w, staged);
-            try w.writeAll("),\n");
-        } else {
-            try w.writeAll("    null,\n");
+            has_gzip = true;
+            break;
         }
     }
+    if (has_gzip) {
+        try w.writeAll(
+            \\/// gzip twin per entry (index-aligned with `entries`); `null` = serve the raw bytes.
+            \\pub const gzip_entries: []const ?[]const u8 = &.{
+            \\
+        );
+        for (order) |index| {
+            if (gzip[index] != null) {
+                const staged = try stagedPath(allocator, inputs[index].path, true);
+                defer allocator.free(staged);
+                try w.writeAll("    @embedFile(");
+                try writeZigString(w, staged);
+                try w.writeAll("),\n");
+            } else {
+                try w.writeAll("    null,\n");
+            }
+        }
+        try w.writeAll("};\n\n");
+    } else {
+        try w.writeAll(
+            \\/// gzip twin per entry (empty when gzip is disabled or all assets are raw-only).
+            \\pub const gzip_entries: []const ?[]const u8 = &.{};
+            \\
+            \\
+        );
+    }
     try w.writeAll(
-        \\};
-        \\
         \\/// `sha256-<base64>` of every inline <script> / <style>, ready for a CSP header.
         \\pub const csp_hashes: []const []const u8 = &.{
         \\
@@ -507,7 +566,8 @@ test "manifest is sorted, hashed, compressed and quoted safely" {
     try testing.expect(std.mem.indexOf(u8, first, "\"/a/b.js\"") != null);
     try testing.expect(std.mem.indexOf(u8, first, "with\\\"quote.txt") != null);
 
-    // `z-last.html` is compressible, `with"quote.txt` is tiny (skipped: the twin would be bigger).
+    // `z-last.html` is HTML (never gzipped), `a/b.js` compresses, `with"quote.txt` is tiny (<= 24 bytes).
+    try testing.expect(out.gzip[0] == null);
     try testing.expect(out.gzip[1] != null);
     try testing.expect(out.gzip[2] == null);
     const restored = try gunzipAlloc(testing.allocator, out.gzip[1].?);
@@ -531,10 +591,63 @@ test "duplicate paths are rejected" {
 }
 
 test "gzip and csp can be disabled independently" {
-    const inputs = [_]Input{.{ .path = "index.html", .bytes = "<style>a{}</style><style>a{}</style><style>a{}</style><style>a{}</style>" }};
+    const inputs = [_]Input{.{ .path = "assets/app.js", .bytes = "console.log(1);\nconsole.log(1);\nconsole.log(1);\nconsole.log(1);\n" }};
     var plain = try build(testing.allocator, &inputs, .{ .gzip = false, .csp = false });
     defer plain.deinit(testing.allocator);
     try testing.expect(plain.gzip[0] == null);
     try testing.expectEqual(@as(usize, 0), plain.csp_hashes.len);
     try testing.expect(std.mem.indexOf(u8, plain.manifest, "pub const csp_hashes") != null);
+    try testing.expect(std.mem.indexOf(u8, plain.manifest, "pub const gzip_entries: []const ?[]const u8 = &.{};") != null);
+    try testing.expect(std.mem.indexOf(u8, plain.manifest, ".gz\"") == null);
+}
+
+test "shouldGzip filters html, media, fonts, archives and binaries case-insensitively" {
+    const skipped = [_][]const u8{
+        "index.html",    "about/index.HTM", "UPPER.HTML",
+        "img/logo.png",  "img/photo.JPG",   "img/pic.jpeg",
+        "img/hero.webp", "img/next.AVIF",   "img/anim.gif",
+        "favicon.ico",   "img/raw.jxl",     "img/cam.heic",
+        "img/cam2.HEIF", "fonts/a.woff",    "fonts/b.WOFF2",
+        "audio/a.mp3",   "video/a.mp4",     "audio/a.m4a",
+        "video/a.m4v",   "video/a.webm",    "audio/a.ogg",
+        "audio/a.oga",   "video/a.ogv",     "audio/a.opus",
+        "audio/a.aac",   "audio/a.flac",    "video/a.mkv",
+        "video/a.mov",   "video/a.avi",     "dist/a.gz",
+        "dist/a.gzip",   "dist/a.br",       "dist/a.zst",
+        "dist/a.zstd",   "dist/a.zip",      "dist/a.xz",
+        "dist/a.bz2",    "dist/a.7z",       "dist/a.rar",
+        "dist/a.lz4",    "docs/manual.PDF", "bin/app.wasm",
+    };
+    for (skipped) |p| try testing.expect(!shouldGzip(p));
+
+    const kept = [_][]const u8{
+        "assets/style.css", "assets/app.JS",        "data/config.json",
+        "icons/sprite.svg", "robots.txt",           "feed.xml",
+        "app.js.map",       "manifest.webmanifest", "dir.html/app.js",
+        "dir.png/README",   "",
+    };
+    for (kept) |p| try testing.expect(shouldGzip(p));
+}
+
+test "build skips gzip for large html and <=24 byte assets, omitting gzip_entries when all null" {
+    const big_html = comptime blk: {
+        var acc: []const u8 = "<html><body>";
+        for (0..16) |_| acc = acc ++ "<p>hello world</p>";
+        break :blk acc ++ "</body></html>";
+    };
+    const big_png = comptime blk: {
+        var acc: []const u8 = "";
+        for (0..8) |_| acc = acc ++ "PNG_FAKE_REPETITIVE_";
+        break :blk acc;
+    };
+    const inputs = [_]Input{
+        .{ .path = "index.html", .bytes = big_html },
+        .{ .path = "tiny.txt", .bytes = "012345678901234567890123" }, // exactly 24 bytes
+        .{ .path = "logo.png", .bytes = big_png },
+    };
+    var out = try build(testing.allocator, &inputs, .{});
+    defer out.deinit(testing.allocator);
+    for (out.gzip) |maybe| try testing.expect(maybe == null);
+    try testing.expect(std.mem.indexOf(u8, out.manifest, "pub const gzip_entries: []const ?[]const u8 = &.{};") != null);
+    try testing.expect(std.mem.indexOf(u8, out.manifest, ".gz\"") == null);
 }

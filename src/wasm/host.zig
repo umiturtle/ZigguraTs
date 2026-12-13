@@ -11,6 +11,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
 
 const foundation = @import("zts_foundation");
 const core = @import("zts_core");
@@ -19,29 +20,102 @@ const is_wasm = builtin.cpu.arch.isWasm();
 
 extern "zts_host" fn zts_host_eval_js(ptr: [*]const u8, len: usize) void;
 
+/// Formats a panic message and optional return address into a browser-safe `console.error(...)`
+/// JavaScript call inside `buf` without using `std.fmt`.
+///
+/// Reserves space for the closing `");"` (and optional `" at 0x<hex>"`) so truncated messages
+/// always terminate cleanly as valid JavaScript.
+pub fn formatPanicScript(buf: []u8, msg: []const u8, first_trace_addr: ?usize) []const u8 {
+    const prefix = "console.error(\"Z-TS WASM PANIC: ";
+    const trace_prefix = " at 0x";
+    const close = "\");";
+
+    var hex_buf: [@sizeOf(usize) * 2]u8 = undefined;
+    var hex_slice: []const u8 = "";
+    if (first_trace_addr) |addr| {
+        if (addr == 0) {
+            hex_buf[0] = '0';
+            hex_slice = hex_buf[0..1];
+        } else {
+            const digits = "0123456789abcdef";
+            var v = addr;
+            var i: usize = hex_buf.len;
+            while (v > 0) {
+                i -= 1;
+                hex_buf[i] = digits[v & 0xf];
+                v >>= 4;
+            }
+            hex_slice = hex_buf[i..];
+        }
+    }
+
+    const suffix_len = (if (first_trace_addr != null) trace_prefix.len + hex_slice.len else 0) + close.len;
+    if (buf.len < prefix.len + suffix_len) {
+        if (buf.len >= close.len) {
+            const avail = buf.len - close.len;
+            const n = @min(prefix.len, avail);
+            @memcpy(buf[0..n], prefix[0..n]);
+            @memcpy(buf[n .. n + close.len], close);
+            return buf[0 .. n + close.len];
+        }
+        return buf[0..0];
+    }
+
+    var pos: usize = 0;
+    @memcpy(buf[0..prefix.len], prefix);
+    pos += prefix.len;
+
+    const msg_limit = buf.len - suffix_len;
+    for (msg) |c| {
+        switch (c) {
+            '"' => {
+                if (pos + 2 > msg_limit) break;
+                buf[pos] = '\\';
+                buf[pos + 1] = '"';
+                pos += 2;
+            },
+            '\\' => {
+                if (pos + 2 > msg_limit) break;
+                buf[pos] = '\\';
+                buf[pos + 1] = '\\';
+                pos += 2;
+            },
+            '\n' => {
+                if (pos + 2 > msg_limit) break;
+                buf[pos] = '\\';
+                buf[pos + 1] = 'n';
+                pos += 2;
+            },
+            '\r' => {},
+            else => {
+                if (pos + 1 > msg_limit) break;
+                buf[pos] = c;
+                pos += 1;
+            },
+        }
+    }
+
+    if (first_trace_addr != null) {
+        @memcpy(buf[pos .. pos + trace_prefix.len], trace_prefix);
+        pos += trace_prefix.len;
+        @memcpy(buf[pos .. pos + hex_slice.len], hex_slice);
+        pos += hex_slice.len;
+    }
+
+    @memcpy(buf[pos .. pos + close.len], close);
+    pos += close.len;
+    return buf[0..pos];
+}
+
 /// Reports a panic message to the browser console before trapping.
 /// Zig's default freestanding panic handler cannot print, so this makes wasm crashes debuggable.
 pub fn reportPanic(msg: []const u8, first_trace_addr: ?usize) noreturn {
     if (is_wasm) {
         var buf: [640]u8 = undefined;
-        var fbs = std.Io.Writer.fixed(&buf);
-        const w = &fbs;
-        w.writeAll("console.error(\"Z-TS WASM PANIC: ") catch {};
-        for (msg) |c| {
-            switch (c) {
-                '"' => w.writeAll("\\\"") catch {},
-                '\\' => w.writeAll("\\\\") catch {},
-                '\n' => w.writeAll("\\n") catch {},
-                '\r' => {},
-                else => w.writeByte(c) catch {},
-            }
+        const script = formatPanicScript(&buf, msg, first_trace_addr);
+        if (script.len > 0) {
+            zts_host_eval_js(script.ptr, script.len);
         }
-        if (first_trace_addr) |addr| {
-            w.writeAll(" at 0x") catch {};
-            w.print("{x}", .{addr}) catch {};
-        }
-        w.writeAll("\");") catch {};
-        zts_host_eval_js(fbs.buffered().ptr, fbs.buffered().len);
     }
     @trap();
 }
@@ -55,27 +129,33 @@ pub const EvalHook = struct {
     callFn: *const fn (ctx: ?*anyopaque, script: []const u8) void,
 };
 
-/// `zts_core.Host` for the browser: it records everything (`RecordingHost`) except `eval`, which has
-/// to reach real JavaScript. That is what lets the same plugin code run in a tab and in a test.
+/// `zts_core.Host` for the browser / WebAssembly runtime.
+/// Tracks active window handles in a zero-log `HandlePool` and dispatches JS directly with zero
+/// steady-state allocations on `evalJs`.
 pub const WasmHost = struct {
-    /// Allocator for the backing host.
+    /// Allocator for window handle tracking and transient title sync JS formatting.
     allocator: Allocator,
-    /// Records window calls so plugin behaviour is observable in tests.
-    backing: core.RecordingHost,
+    /// Active window handles tracked without logging every call.
+    windows: foundation.HandlePool(void, .window) = .empty,
+    /// Whether `requestQuit` has been called.
+    quit_requested: bool = false,
+    /// Number of `wakeup` calls observed.
+    wakeups: usize = 0,
+    /// Number of `startWindowDrag` calls observed.
+    drag_count: usize = 0,
     /// Optional custom hook (used in native unit tests; defaults to `zts_host_eval_js` on Wasm).
     eval_hook: ?EvalHook = null,
 
-    /// Creates a host that records everything and evals through the default hook.
+    /// Creates a browser/Wasm host with empty window tracking.
     pub fn init(allocator: Allocator) WasmHost {
         return .{
             .allocator = allocator,
-            .backing = core.RecordingHost.init(allocator),
         };
     }
 
-    /// Frees the backing host's windows and eval log.
+    /// Frees the window handle pool.
     pub fn deinit(self: *WasmHost) void {
-        self.backing.deinit();
+        self.windows.deinit(self.allocator);
     }
 
     /// The `core.Host` view of `self`.
@@ -88,7 +168,7 @@ pub const WasmHost = struct {
 
     /// Whether a plugin asked the app to exit.
     pub fn quitRequested(self: *const WasmHost) bool {
-        return self.backing.quit_requested;
+        return self.quit_requested;
     }
 
     fn dispatchJs(self: *WasmHost, script: []const u8) void {
@@ -140,99 +220,229 @@ pub const WasmHost = struct {
     }
 
     fn vWakeup(ptr: ?*anyopaque) void {
-        cast(ptr).backing.host().wakeup();
+        cast(ptr).wakeups += 1;
     }
 
     fn vRequestQuit(ptr: ?*anyopaque) void {
         const self = cast(ptr);
-        self.backing.host().requestQuit();
+        self.quit_requested = true;
         self.dispatchJs("if(typeof window!==\"undefined\"&&window.__ZTS_ON_QUIT__){window.__ZTS_ON_QUIT__();}");
     }
 
     fn vCreateWindow(ptr: ?*anyopaque, spec: core.WindowSpec) core.HostError!core.WindowId {
         const self = cast(ptr);
-        const wid = try self.backing.host().createWindow(spec);
+        const wid = self.windows.acquire(self.allocator, {}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.WindowNotFound,
+        };
+        errdefer _ = self.windows.release(wid) catch {};
         try self.syncDocumentTitle(spec.title);
         return wid;
     }
 
     fn vCloseWindow(ptr: ?*anyopaque, win: core.WindowId) core.HostError!void {
-        return cast(ptr).backing.host().closeWindow(win);
+        _ = cast(ptr).windows.release(win) catch return error.WindowNotFound;
     }
 
     fn vSetWindowTitle(ptr: ?*anyopaque, win: core.WindowId, title: []const u8) core.HostError!void {
         const self = cast(ptr);
-        try self.backing.host().setWindowTitle(win, title);
+        if (!self.windows.contains(win)) return error.WindowNotFound;
         try self.syncDocumentTitle(title);
     }
 
     fn vSetWindowSize(ptr: ?*anyopaque, win: core.WindowId, size: core.LogicalSize) core.HostError!void {
-        return cast(ptr).backing.host().setWindowSize(win, size);
+        _ = size;
+        if (!cast(ptr).windows.contains(win)) return error.WindowNotFound;
     }
 
     fn vSetWindowMinSize(ptr: ?*anyopaque, win: core.WindowId, size: ?core.LogicalSize) core.HostError!void {
-        return cast(ptr).backing.host().setWindowMinSize(win, size);
+        _ = size;
+        if (!cast(ptr).windows.contains(win)) return error.WindowNotFound;
     }
 
     fn vSetWindowMaxSize(ptr: ?*anyopaque, win: core.WindowId, size: ?core.LogicalSize) core.HostError!void {
-        return cast(ptr).backing.host().setWindowMaxSize(win, size);
+        _ = size;
+        if (!cast(ptr).windows.contains(win)) return error.WindowNotFound;
     }
 
     fn vSetWindowPosition(ptr: ?*anyopaque, win: core.WindowId, pos: core.LogicalPoint) core.HostError!void {
-        return cast(ptr).backing.host().setWindowPosition(win, pos);
+        _ = pos;
+        if (!cast(ptr).windows.contains(win)) return error.WindowNotFound;
     }
 
     fn vSetWindowResizable(ptr: ?*anyopaque, win: core.WindowId, resizable: bool) core.HostError!void {
-        return cast(ptr).backing.host().setWindowResizable(win, resizable);
+        _ = resizable;
+        if (!cast(ptr).windows.contains(win)) return error.WindowNotFound;
     }
 
     fn vSetWindowMinimized(ptr: ?*anyopaque, win: core.WindowId, minimized: bool) core.HostError!void {
-        return cast(ptr).backing.host().setWindowMinimized(win, minimized);
+        _ = minimized;
+        if (!cast(ptr).windows.contains(win)) return error.WindowNotFound;
     }
 
     fn vSetWindowMaximized(ptr: ?*anyopaque, win: core.WindowId, maximized: bool) core.HostError!void {
-        return cast(ptr).backing.host().setWindowMaximized(win, maximized);
+        _ = maximized;
+        if (!cast(ptr).windows.contains(win)) return error.WindowNotFound;
     }
 
     fn vSetWindowFullscreen(ptr: ?*anyopaque, win: core.WindowId, fullscreen: bool) core.HostError!void {
-        return cast(ptr).backing.host().setWindowFullscreen(win, fullscreen);
+        _ = fullscreen;
+        if (!cast(ptr).windows.contains(win)) return error.WindowNotFound;
     }
 
     fn vSetWindowVisible(ptr: ?*anyopaque, win: core.WindowId, visible: bool) core.HostError!void {
-        return cast(ptr).backing.host().setWindowVisible(win, visible);
+        _ = visible;
+        if (!cast(ptr).windows.contains(win)) return error.WindowNotFound;
     }
 
     fn vSetWindowDecorations(ptr: ?*anyopaque, win: core.WindowId, decorations: bool) core.HostError!void {
-        return cast(ptr).backing.host().setWindowDecorations(win, decorations);
+        _ = decorations;
+        if (!cast(ptr).windows.contains(win)) return error.WindowNotFound;
     }
 
     fn vSetWindowAlwaysOnTop(ptr: ?*anyopaque, win: core.WindowId, on_top: bool) core.HostError!void {
-        return cast(ptr).backing.host().setWindowAlwaysOnTop(win, on_top);
+        _ = on_top;
+        if (!cast(ptr).windows.contains(win)) return error.WindowNotFound;
     }
 
     fn vSetWindowFocus(ptr: ?*anyopaque, win: core.WindowId) core.HostError!void {
-        return cast(ptr).backing.host().setWindowFocus(win);
+        if (!cast(ptr).windows.contains(win)) return error.WindowNotFound;
     }
 
     fn vApplyWindowExtras(ptr: ?*anyopaque, win: core.WindowId, extras: core.WindowExtrasSnapshot) core.HostError!void {
-        return cast(ptr).backing.host().applyWindowExtras(win, extras);
+        _ = extras;
+        if (!cast(ptr).windows.contains(win)) return error.WindowNotFound;
     }
 
     fn vStartWindowDrag(ptr: ?*anyopaque, win: core.WindowId) core.HostError!void {
-        return cast(ptr).backing.host().startWindowDrag(win);
+        const self = cast(ptr);
+        if (!self.windows.contains(win)) return error.WindowNotFound;
+        self.drag_count += 1;
     }
 
     fn vEvalJs(ptr: ?*anyopaque, win: core.WindowId, script: []const u8) core.HostError!void {
         const self = cast(ptr);
-        try self.backing.host().evalJs(win, script);
+        if (!self.windows.contains(win)) return error.WindowNotFound;
         self.dispatchJs(script);
     }
 
     fn vNavigate(ptr: ?*anyopaque, win: core.WindowId, url: []const u8) core.HostError!void {
-        return cast(ptr).backing.host().navigate(win, url);
+        _ = url;
+        if (!cast(ptr).windows.contains(win)) return error.WindowNotFound;
     }
 
     fn vOpenDevtools(ptr: ?*anyopaque, win: core.WindowId) core.HostError!void {
-        return cast(ptr).backing.host().openDevtools(win);
+        if (!cast(ptr).windows.contains(win)) return error.WindowNotFound;
     }
 };
+
+test "WasmHost tracks windows, validates WindowNotFound, and syncs title" {
+    const Capture = struct {
+        last_buf: [256]u8 = undefined,
+        last_len: usize = 0,
+        calls: usize = 0,
+
+        fn onEval(ctx: ?*anyopaque, script: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const n = @min(script.len, self.last_buf.len);
+            @memcpy(self.last_buf[0..n], script[0..n]);
+            self.last_len = n;
+            self.calls += 1;
+        }
+    };
+
+    var cap: Capture = .{};
+    var wh = WasmHost.init(testing.allocator);
+    defer wh.deinit();
+    wh.eval_hook = .{ .ctx = &cap, .callFn = Capture.onEval };
+
+    const h = wh.host();
+    const spec: core.WindowSpec = .{ .label = "main", .title = "Init" };
+    const wid = try h.createWindow(spec);
+    try testing.expectEqual(@as(usize, 1), cap.calls);
+    try testing.expectEqualStrings("if(typeof document!==\"undefined\"){document.title=\"Init\";}", cap.last_buf[0..cap.last_len]);
+
+    try h.setWindowTitle(wid, "Next \"Title\"");
+    try testing.expectEqual(@as(usize, 2), cap.calls);
+    try testing.expectEqualStrings("if(typeof document!==\"undefined\"){document.title=\"Next \\\"Title\\\"\";}", cap.last_buf[0..cap.last_len]);
+
+    try h.setWindowSize(wid, spec.size);
+    try h.startWindowDrag(wid);
+    try testing.expectEqual(@as(usize, 1), wh.drag_count);
+    h.wakeup();
+    try testing.expectEqual(@as(usize, 1), wh.wakeups);
+
+    try h.closeWindow(wid);
+    try testing.expectError(error.WindowNotFound, h.closeWindow(wid));
+    try testing.expectError(error.WindowNotFound, h.setWindowTitle(wid, "Closed"));
+    try testing.expectError(error.WindowNotFound, h.evalJs(wid, "1+1"));
+    try testing.expectError(error.WindowNotFound, h.setWindowSize(wid, spec.size));
+    try testing.expectError(error.WindowNotFound, h.startWindowDrag(wid));
+    try testing.expectError(error.WindowNotFound, h.navigate(wid, "https://example.com"));
+    try testing.expectError(error.WindowNotFound, h.openDevtools(wid));
+}
+
+test "WasmHost evalJs is zero-allocation and requestQuit invokes hook" {
+    const Capture = struct {
+        last_buf: [256]u8 = undefined,
+        last_len: usize = 0,
+        calls: usize = 0,
+
+        fn onEval(ctx: ?*anyopaque, script: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const n = @min(script.len, self.last_buf.len);
+            @memcpy(self.last_buf[0..n], script[0..n]);
+            self.last_len = n;
+            self.calls += 1;
+        }
+    };
+
+    var cap: Capture = .{};
+    var wh = WasmHost.init(testing.allocator);
+    defer wh.deinit();
+    wh.eval_hook = .{ .ctx = &cap, .callFn = Capture.onEval };
+
+    const h = wh.host();
+    const wid = try h.createWindow(.{ .label = "main", .title = "ZeroAlloc" });
+
+    // Swap in failing_allocator to prove steady-state evalJs, wakeup, drag, and requestQuit do 0 allocations.
+    wh.allocator = testing.failing_allocator;
+    defer wh.allocator = testing.allocator;
+
+    var i: usize = 0;
+    while (i < 100) : (i += 1) {
+        try h.evalJs(wid, "window.__tick=1;");
+        h.wakeup();
+    }
+    try h.startWindowDrag(wid);
+    try testing.expect(!wh.quitRequested());
+    h.requestQuit();
+    try testing.expect(wh.quitRequested());
+    try testing.expectEqualStrings(
+        "if(typeof window!==\"undefined\"&&window.__ZTS_ON_QUIT__){window.__ZTS_ON_QUIT__();}",
+        cap.last_buf[0..cap.last_len],
+    );
+    try testing.expectEqual(@as(usize, 102), cap.calls);
+}
+
+test "formatPanicScript escapes characters, formats hex trace addr, and closes cleanly on truncation" {
+    var buf: [640]u8 = undefined;
+
+    const plain = formatPanicScript(&buf, "bad \"quote\" \\ slash\nline\rskip", null);
+    try testing.expectEqualStrings(
+        "console.error(\"Z-TS WASM PANIC: bad \\\"quote\\\" \\\\ slash\\nlineskip\");",
+        plain,
+    );
+
+    const zero_addr = formatPanicScript(&buf, "oom", 0);
+    try testing.expectEqualStrings("console.error(\"Z-TS WASM PANIC: oom at 0x0\");", zero_addr);
+
+    const hex_addr = formatPanicScript(&buf, "boom", 0xdeadbeef);
+    try testing.expectEqualStrings("console.error(\"Z-TS WASM PANIC: boom at 0xdeadbeef\");", hex_addr);
+
+    // Tight buffer (54 bytes: 32 prefix + 10 msg + 11 suffix + 1 spare) stops cleanly before `\"` (needs 2 bytes).
+    var small: [54]u8 = undefined;
+    const truncated = formatPanicScript(&small, "1234567890\"abcdef", 0x1a);
+    try testing.expectEqualStrings("console.error(\"Z-TS WASM PANIC: 1234567890 at 0x1a\");", truncated);
+    try testing.expect(std.mem.endsWith(u8, truncated, " at 0x1a\");"));
+}
