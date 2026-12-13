@@ -165,10 +165,9 @@ fn joinDepPath(allocator: Allocator, src_dir_path: []const u8, entry_path: []con
 }
 
 fn writeEscapedDepPath(w: *Io.Writer, path: []const u8) Io.Writer.Error!void {
+    // `std.Build.Cache.DepTokenizer` only unescapes `\ ` inside prerequisite tokens (`#` and `$` are literal).
     for (path) |ch| switch (ch) {
         ' ' => try w.writeAll("\\ "),
-        '#' => try w.writeAll("\\#"),
-        '$' => try w.writeAll("$$"),
         else => try w.writeByte(ch),
     };
 }
@@ -205,12 +204,38 @@ test "joinDepPath normalizes slashes and avoids double slash" {
     try testing.expectEqualStrings("/index.html", p4);
 }
 
-test "formatDepFile escapes spaces, hashes and dollars per Make/DepTokenizer rules" {
+test "formatDepFile escapes spaces only and round-trips through std.Build.Cache.DepTokenizer" {
     const testing = std.testing;
-    const dep = try formatDepFile(testing.allocator, &.{
+    const expected = [_][]const u8{
         "site/a b.css",
         "site/v#1$2.js",
-    });
+        "site/v #1$2.js",
+    };
+    const dep = try formatDepFile(testing.allocator, &expected);
     defer testing.allocator.free(dep);
-    try testing.expectEqualStrings("assets_manifest.zig: site/a\\ b.css site/v\\#1$$2.js\n", dep);
+    try testing.expectEqualStrings(
+        "assets_manifest.zig: site/a\\ b.css site/v#1$2.js site/v\\ #1$2.js\n",
+        dep,
+    );
+
+    var tok: std.Build.Cache.DepTokenizer = .{ .bytes = dep };
+    const first = tok.next().?;
+    try testing.expectEqualStrings("assets_manifest.zig", first.target);
+
+    var resolved: std.ArrayList(u8) = .empty;
+    defer resolved.deinit(testing.allocator);
+    for (expected) |want| {
+        const token = tok.next().?;
+        const got = switch (token) {
+            .prereq => |bytes| bytes,
+            .prereq_must_resolve => blk: {
+                resolved.clearRetainingCapacity();
+                try token.resolve(testing.allocator, &resolved);
+                break :blk resolved.items;
+            },
+            else => return error.UnexpectedDepToken,
+        };
+        try testing.expectEqualStrings(want, got);
+    }
+    try testing.expect(tok.next() == null);
 }

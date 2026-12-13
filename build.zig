@@ -718,17 +718,23 @@ pub fn build(b: *std.Build) void {
     const check_bindings_step = b.step("check-bindings", "Fail when bindings.gen.ts is out of date");
     check_bindings_step.dependOn(check_bindings.step);
 
-    // `src/build_tools/assets.zig` is std-only, so its tests run on every host.
-    const build_tools_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/build_tools/assets.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = strip,
-            .unwind_tables = unwind_tables,
-            .link_libc = false,
-        }),
-    });
+    // `src/build_tools/{assets,embed_main}.zig` are std-only, so their tests run on every host.
+    const build_tools_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/build_tools/assets.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
+        .link_libc = false,
+    }) });
+    const embed_main_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/build_tools/embed_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
+        .link_libc = false,
+    }) });
 
     // Documentation site (`M5-06`): the Markdown renderer and the site builder are std-only, so
     // their tests run everywhere; `zig build docs` renders docs/**/*.md into zig-out/docs.
@@ -850,6 +856,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(wasm_tests).step);
     test_step.dependOn(&b.addRunArtifact(ssg_tests).step);
     test_step.dependOn(&b.addRunArtifact(build_tools_tests).step);
+    test_step.dependOn(&b.addRunArtifact(embed_main_tests).step);
     test_step.dependOn(&b.addRunArtifact(cli_tests).step);
     test_step.dependOn(&b.addRunArtifact(bundler_tests).step);
     test_step.dependOn(&b.addRunArtifact(docsite_tests).step);
