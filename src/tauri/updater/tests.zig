@@ -107,7 +107,8 @@ test "updater fails closed: tampered bytes, wrong key, bad sha256, downgrade, ba
         var mock: Mock = .{ .urls = urls, .bodies = &.{ m, "NEW-BINARY-BYTEZ" } };
         var state = makeState(&mock, fx.pubkey());
         defer state.deinit();
-        _ = (try state.check()).?;
+        const info = (try state.check(testing.allocator)).?;
+        defer info.deinit(testing.allocator);
         try testing.expectError(error.BadSignature, state.downloadAndInstall());
         try testing.expectEqual(@as(usize, 0), mock.installed);
     }
@@ -118,7 +119,8 @@ test "updater fails closed: tampered bytes, wrong key, bad sha256, downgrade, ba
         var other: Fx = .{ .kp = verify.testKeyPair(8) };
         var state = makeState(&mock, other.pubkey());
         defer state.deinit();
-        _ = (try state.check()).?;
+        const info = (try state.check(testing.allocator)).?;
+        defer info.deinit(testing.allocator);
         try testing.expectError(error.BadSignature, state.downloadAndInstall());
         try testing.expectEqual(@as(usize, 0), mock.installed);
     }
@@ -128,7 +130,8 @@ test "updater fails closed: tampered bytes, wrong key, bad sha256, downgrade, ba
         var mock: Mock = .{ .urls = urls, .bodies = &.{ m, artefact } };
         var state = makeState(&mock, fx.pubkey());
         defer state.deinit();
-        _ = (try state.check()).?;
+        const info = (try state.check(testing.allocator)).?;
+        defer info.deinit(testing.allocator);
         try testing.expectError(error.ChecksumMismatch, state.downloadAndInstall());
         try testing.expectEqual(@as(usize, 0), mock.installed);
     }
@@ -138,7 +141,7 @@ test "updater fails closed: tampered bytes, wrong key, bad sha256, downgrade, ba
         var mock: Mock = .{ .urls = urls, .bodies = &.{ m, artefact } };
         var state = makeState(&mock, fx.pubkey());
         defer state.deinit();
-        try testing.expect((try state.check()) == null);
+        try testing.expect((try state.check(testing.allocator)) == null);
         state.pending = .{ .version = "1.0.0", .current_version = "1.2.0", .target = "t", .download_url = "https://dl/app", .signature = good_sig };
         try testing.expectError(error.Downgrade, state.downloadAndInstall());
         try testing.expectEqual(@as(usize, 0), mock.installed);
@@ -148,18 +151,18 @@ test "updater fails closed: tampered bytes, wrong key, bad sha256, downgrade, ba
         var mock: Mock = .{ .urls = &.{"https://cdn/latest.json"}, .bodies = &.{"{not json"} };
         var state = makeState(&mock, fx.pubkey());
         defer state.deinit();
-        try testing.expectError(error.InvalidManifest, state.check());
+        try testing.expectError(error.InvalidManifest, state.check(testing.allocator));
         mock.bodies = &.{"{\"version\":\"9.0.0\",\"platforms\":{\"windows-x86_64\":{\"url\":\"u\",\"signature\":\"s\"}}}"};
-        try testing.expectError(error.TargetNotFound, state.check());
+        try testing.expectError(error.TargetNotFound, state.check(testing.allocator));
         mock.bodies = &.{"{\"version\":\"latest\",\"platforms\":{}}"};
-        try testing.expectError(error.InvalidVersion, state.check());
+        try testing.expectError(error.InvalidVersion, state.check(testing.allocator));
         mock.urls = &.{};
         mock.bodies = &.{};
-        try testing.expectError(error.ConnectionFailed, state.check());
+        try testing.expectError(error.ConnectionFailed, state.check(testing.allocator));
         state.options.pubkey = "garbage";
-        try testing.expectError(error.InvalidPublicKey, state.check());
+        try testing.expectError(error.InvalidPublicKey, state.check(testing.allocator));
         state.options.transport = null;
-        try testing.expectError(error.Unsupported, state.check());
+        try testing.expectError(error.Unsupported, state.check(testing.allocator));
     }
 }
 
@@ -173,8 +176,10 @@ fn oomScenario(alloc: std.mem.Allocator, mock: *Mock, pubkey: []const u8) !void 
         .installer = mock.installer(),
     });
     defer state.deinit();
-    _ = (try state.check()).?;
-    _ = (try state.check()).?; // replaces the pending update without leaking the first
+    const info1 = (try state.check(alloc)).?;
+    info1.deinit(alloc);
+    const info2 = (try state.check(alloc)).?; // replaces the pending update without leaking the first
+    info2.deinit(alloc);
     try state.downloadAndInstall();
 }
 
@@ -205,4 +210,219 @@ test "updater dispatches through rpc.Schema" {
     defer r2.deinit();
     try testing.expectEqual(@as(u16, 200), r2.http_code);
     try testing.expectEqual(@as(usize, 1), mock.installed);
+}
+
+test "updater concurrent check() + downloadAndInstall() has 0 UAF, 0 leaks, and preserves newer pending_gen" {
+    var fx1: Fx = .{ .kp = verify.testKeyPair(7) };
+    const bin_130 = "BINARY-V130";
+    const m_130 = try fx1.manifest("1.3.0", try fx1.signature(bin_130), "");
+
+    var fx2: Fx = .{ .kp = verify.testKeyPair(7) };
+    const bin_140 = "BINARY-V140";
+    var m_140_buf: [2048]u8 = undefined;
+    const m_140 = try std.fmt.bufPrint(&m_140_buf,
+        \\{{"version":"1.4.0","notes":"Newer","platforms":{{"linux-x86_64":
+        \\{{"url":"https://dl/app140","signature":"{s}"}}}}}}
+    , .{try fx2.signature(bin_140)});
+
+    const ConcurrentFixture = struct {
+        manifest_idx: std.atomic.Value(u8) = .init(0),
+        download_entered: std.atomic.Value(bool) = .init(false),
+        newer_checked: std.atomic.Value(bool) = .init(false),
+        m1: []const u8,
+        m2: []const u8,
+        b1: []const u8,
+        b2: []const u8,
+        installed_130: usize = 0,
+        installed_140: usize = 0,
+
+        fn get(ctx: ?*anyopaque, a: std.mem.Allocator, url: []const u8, _: usize) up.TransportError![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.eql(u8, url, "https://cdn/latest.json")) {
+                const idx = self.manifest_idx.load(.acquire);
+                return a.dupe(u8, if (idx == 0) self.m1 else self.m2);
+            }
+            if (std.mem.eql(u8, url, "https://dl/app")) {
+                // Signal check() thread and wait until pending_arena for 1.3.0 is replaced by 1.4.0.
+                self.download_entered.store(true, .release);
+                while (!self.newer_checked.load(.acquire)) std.Thread.yield() catch {};
+                return a.dupe(u8, self.b1);
+            }
+            if (std.mem.eql(u8, url, "https://dl/app140")) {
+                return a.dupe(u8, self.b2);
+            }
+            return error.ConnectionFailed;
+        }
+
+        fn install(ctx: ?*anyopaque, bytes: []const u8, version: []const u8) up.InstallError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.eql(u8, version, "1.3.0") and std.mem.eql(u8, bytes, self.b1)) {
+                self.installed_130 += 1;
+            } else if (std.mem.eql(u8, version, "1.4.0") and std.mem.eql(u8, bytes, self.b2)) {
+                self.installed_140 += 1;
+            } else {
+                return error.InstallFailed;
+            }
+        }
+    };
+
+    var cf: ConcurrentFixture = .{ .m1 = m_130, .m2 = m_140, .b1 = bin_130, .b2 = bin_140 };
+    var state = up.UpdaterState.init(testing.allocator, testing.io, .{
+        .current_version = "1.2.0",
+        .target = "linux-x86_64",
+        .endpoints = &.{"https://cdn/latest.json"},
+        .pubkey = fx1.pubkey(),
+        .transport = .{ .ctx = &cf, .vtable = &.{ .get = ConcurrentFixture.get } },
+        .installer = .{ .ctx = &cf, .install = ConcurrentFixture.install },
+    });
+    defer state.deinit();
+
+    const first = (try state.check(testing.allocator)).?;
+    defer first.deinit(testing.allocator);
+    try testing.expectEqualStrings("1.3.0", first.version);
+
+    // Switch manifest to 1.4.0 for the concurrent check() thread while downloadAndInstall() runs 1.3.0.
+    cf.manifest_idx.store(1, .release);
+
+    const ThreadCtx = struct {
+        state: *up.UpdaterState,
+        cf: *ConcurrentFixture,
+        err_seen: std.atomic.Value(bool) = .init(false),
+
+        fn checker(tc: *@This()) void {
+            while (!tc.cf.download_entered.load(.acquire)) std.Thread.yield() catch {};
+            const info = (tc.state.check(testing.allocator) catch {
+                tc.err_seen.store(true, .release);
+                tc.cf.newer_checked.store(true, .release);
+                return;
+            }) orelse {
+                tc.err_seen.store(true, .release);
+                tc.cf.newer_checked.store(true, .release);
+                return;
+            };
+            defer info.deinit(testing.allocator);
+            if (!std.mem.eql(u8, info.version, "1.4.0")) tc.err_seen.store(true, .release);
+            tc.cf.newer_checked.store(true, .release);
+        }
+    };
+    var tc: ThreadCtx = .{ .state = &state, .cf = &cf };
+    const th = try std.Thread.spawn(.{}, ThreadCtx.checker, .{&tc});
+    try state.downloadAndInstall();
+    th.join();
+
+    try testing.expect(!tc.err_seen.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), cf.installed_130);
+    // pending_gen changed during 1.3.0 install, so 1.4.0 must STILL be pending.
+    try testing.expect(state.pending != null);
+    try testing.expectEqualStrings("1.4.0", state.pending.?.version);
+
+    try state.downloadAndInstall();
+    try testing.expectEqual(@as(usize, 1), cf.installed_140);
+    try testing.expect(state.pending == null);
+}
+
+test "updater streaming path (get_stream + begin_staged) survives every OOM without leaks and aborts cleanly" {
+    const StreamMock = struct {
+        manifest_bytes: []const u8,
+        payload_bytes: []const u8,
+        aborted: usize = 0,
+        committed: usize = 0,
+        staged_slot: Staged = undefined,
+
+        const StreamMockAlias = @This();
+        const Staged = struct {
+            parent: *StreamMockAlias,
+            written: usize = 0,
+            fn write(ctx: ?*anyopaque, chunk: []const u8) up.InstallError!void {
+                const s: *@This() = @ptrCast(@alignCast(ctx.?));
+                s.written += chunk.len;
+            }
+            fn commit(ctx: ?*anyopaque) up.InstallError!void {
+                const s: *@This() = @ptrCast(@alignCast(ctx.?));
+                s.parent.committed += 1;
+            }
+            fn abort(ctx: ?*anyopaque) void {
+                const s: *@This() = @ptrCast(@alignCast(ctx.?));
+                s.parent.aborted += 1;
+            }
+        };
+
+        fn get(ctx: ?*anyopaque, a: std.mem.Allocator, url: []const u8, _: usize) up.TransportError![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.eql(u8, url, "https://cdn/latest.json")) return a.dupe(u8, self.manifest_bytes);
+            return error.ConnectionFailed;
+        }
+
+        fn getStream(ctx: ?*anyopaque, url: []const u8, max_bytes: usize, sink: up.ChunkSink) up.UpdaterError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (!std.mem.eql(u8, url, "https://dl/app")) return error.ConnectionFailed;
+            if (self.payload_bytes.len > max_bytes) return error.TooLarge;
+            var i: usize = 0;
+            while (i < self.payload_bytes.len) {
+                const end = @min(i + 5, self.payload_bytes.len);
+                try sink.write(sink.ctx, self.payload_bytes[i..end]);
+                i = end;
+            }
+        }
+
+        fn install(_: ?*anyopaque, _: []const u8, _: []const u8) up.InstallError!void {
+            return error.InstallFailed;
+        }
+
+        fn beginStaged(ctx: ?*anyopaque, _: []const u8) up.InstallError!up.StagedFile {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.staged_slot = .{ .parent = self };
+            return .{
+                .ctx = &self.staged_slot,
+                .vtable = &.{ .write = Staged.write, .commit = Staged.commit, .abort = Staged.abort },
+            };
+        }
+    };
+
+    const Scenario = struct {
+        fn run(alloc: std.mem.Allocator, sm: *StreamMock, pubkey: []const u8) !void {
+            var state = up.UpdaterState.init(alloc, testing.io, .{
+                .current_version = "1.2.0",
+                .target = "linux-x86_64",
+                .endpoints = &.{"https://cdn/latest.json"},
+                .pubkey = pubkey,
+                .transport = .{
+                    .ctx = sm,
+                    .vtable = &.{ .get = StreamMock.get, .get_stream = StreamMock.getStream },
+                },
+                .installer = .{
+                    .ctx = sm,
+                    .install = StreamMock.install,
+                    .begin_staged = StreamMock.beginStaged,
+                },
+            });
+            defer state.deinit();
+            const info = (try state.check(alloc)).?;
+            info.deinit(alloc);
+            try state.downloadAndInstall();
+        }
+    };
+
+    var fx: Fx = .{ .kp = verify.testKeyPair(7) };
+    const m = try fx.manifest("1.3.0", try fx.signature(artefact), "");
+    var sm: StreamMock = .{ .manifest_bytes = m, .payload_bytes = artefact, .staged_slot = undefined };
+    try testing.checkAllAllocationFailures(testing.allocator, Scenario.run, .{ &sm, fx.pubkey() });
+    try testing.expectEqual(@as(usize, 1), sm.committed);
+
+    // Tampered stream must call abort() and never commit().
+    var bad_sm: StreamMock = .{ .manifest_bytes = m, .payload_bytes = "TAMPERED-PAYLOAD", .staged_slot = undefined };
+    var bad_state = up.UpdaterState.init(testing.allocator, testing.io, .{
+        .current_version = "1.2.0",
+        .target = "linux-x86_64",
+        .endpoints = &.{"https://cdn/latest.json"},
+        .pubkey = fx.pubkey(),
+        .transport = .{ .ctx = &bad_sm, .vtable = &.{ .get = StreamMock.get, .get_stream = StreamMock.getStream } },
+        .installer = .{ .ctx = &bad_sm, .install = StreamMock.install, .begin_staged = StreamMock.beginStaged },
+    });
+    defer bad_state.deinit();
+    const info = (try bad_state.check(testing.allocator)).?;
+    defer info.deinit(testing.allocator);
+    try testing.expectError(error.BadSignature, bad_state.downloadAndInstall());
+    try testing.expectEqual(@as(usize, 0), bad_sm.committed);
+    try testing.expectEqual(@as(usize, 1), bad_sm.aborted);
 }

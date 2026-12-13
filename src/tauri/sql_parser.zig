@@ -10,6 +10,9 @@ const testing = std.testing;
 const sql = @import("sql.zig");
 const Value = sql.Value;
 
+/// Maximum expression nesting depth accepted by the parser and engine.
+pub const max_expr_depth: usize = 64;
+
 /// Lexer / parser failure. The engine reports all of them as `error.QueryFailed`.
 pub const ParseError = error{
     /// Unexpected character, token or end of input.
@@ -244,6 +247,7 @@ const Parser = struct {
     toks: []const Token,
     pos: usize = 0,
     next_qmark: usize = 0,
+    depth: usize = 0,
 
     fn peek(p: *Parser) Token {
         return p.toks[p.pos];
@@ -422,18 +426,37 @@ const Parser = struct {
 
     fn expr(p: *Parser) ParseError!*const Expr {
         var l = try p.andExpr();
-        while (p.acceptKw("OR")) l = try p.node(.{ .or_ = .{ l, try p.andExpr() } });
+        var chained: usize = 0;
+        defer p.depth -= chained;
+        while (p.acceptKw("OR")) {
+            if (p.depth >= max_expr_depth) return error.Syntax;
+            p.depth += 1;
+            chained += 1;
+            l = try p.node(.{ .or_ = .{ l, try p.andExpr() } });
+        }
         return l;
     }
 
     fn andExpr(p: *Parser) ParseError!*const Expr {
         var l = try p.notExpr();
-        while (p.acceptKw("AND")) l = try p.node(.{ .and_ = .{ l, try p.notExpr() } });
+        var chained: usize = 0;
+        defer p.depth -= chained;
+        while (p.acceptKw("AND")) {
+            if (p.depth >= max_expr_depth) return error.Syntax;
+            p.depth += 1;
+            chained += 1;
+            l = try p.node(.{ .and_ = .{ l, try p.notExpr() } });
+        }
         return l;
     }
 
     fn notExpr(p: *Parser) ParseError!*const Expr {
-        if (p.acceptKw("NOT")) return p.node(.{ .not = try p.notExpr() });
+        if (p.acceptKw("NOT")) {
+            if (p.depth >= max_expr_depth) return error.Syntax;
+            p.depth += 1;
+            defer p.depth -= 1;
+            return p.node(.{ .not = try p.notExpr() });
+        }
         return p.predicate();
     }
 
@@ -473,6 +496,9 @@ const Parser = struct {
         const t = p.advance();
         switch (t.tag) {
             .lparen => {
+                if (p.depth >= max_expr_depth) return error.Syntax;
+                p.depth += 1;
+                defer p.depth -= 1;
                 const e = try p.expr();
                 try p.expect(.rparen);
                 return e;

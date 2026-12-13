@@ -41,8 +41,14 @@ pub const TransportError = error{
     Network,
 };
 
+/// Error returned when an `Installer` fails to stage or swap an update.
+pub const InstallError = error{
+    /// The installer rejected or failed to stage/swap the artefact.
+    InstallFailed,
+};
+
 /// Every error `plugin:updater` commands return.
-pub const UpdaterError = verify.VerifyError || TransportError || error{
+pub const UpdaterError = verify.VerifyError || TransportError || InstallError || error{
     /// No transport or installer is installed, or no endpoint is configured.
     Unsupported,
     /// The manifest is not valid JSON or lacks required fields.
@@ -53,8 +59,6 @@ pub const UpdaterError = verify.VerifyError || TransportError || error{
     NoPendingUpdate,
     /// The candidate is not strictly newer than the running version.
     Downgrade,
-    /// The installer rejected the artefact.
-    InstallFailed,
 };
 
 /// Pluggable byte fetcher (HTTPS client, file reader, or a mock).
@@ -64,11 +68,63 @@ pub const Transport = struct {
     /// Transport callbacks.
     vtable: *const VTable,
 
+    /// Byte sink invoked sequentially for each downloaded chunk during `get_stream`.
+    pub const ChunkSink = struct {
+        /// Opaque sink state.
+        ctx: ?*anyopaque,
+        /// Consumes the next chunk of downloaded bytes.
+        write: *const fn (ctx: ?*anyopaque, chunk: []const u8) UpdaterError!void,
+    };
+
     /// Callbacks backing a `Transport`.
     pub const VTable = struct {
         /// Downloads `url` into memory owned by `allocator`, failing with `TooLarge` past `max_bytes`.
         get: *const fn (ctx: ?*anyopaque, allocator: Allocator, url: []const u8, max_bytes: usize) TransportError![]u8,
+        /// Optional streaming download hook; streams chunks into `sink` without buffering the payload.
+        get_stream: ?*const fn (ctx: ?*anyopaque, url: []const u8, max_bytes: usize, sink: Transport.ChunkSink) UpdaterError!void = null,
     };
+};
+
+/// Alias for `Transport.ChunkSink`.
+pub const ChunkSink = Transport.ChunkSink;
+
+/// Handle to a staged on-disk artefact stream opened via `Installer.begin_staged`.
+///
+/// Ownership contract:
+/// - Call `write` zero or more times to append bytes to the staging file.
+/// - Finish with EXACTLY ONE of `commit()` or `abort()`.
+/// - `commit()` consumes the `StagedFile` and releases all resources on BOTH success and
+///   failure; callers must NOT call `abort()` after invoking `commit()`.
+pub const StagedFile = struct {
+    /// Opaque staged-file session pointer.
+    ctx: ?*anyopaque,
+    /// Staging callbacks.
+    vtable: *const VTable,
+
+    /// Callbacks backing a `StagedFile`.
+    pub const VTable = struct {
+        /// Appends `chunk` to the staged artefact.
+        write: *const fn (ctx: ?*anyopaque, chunk: []const u8) InstallError!void,
+        /// Flushes, syncs, atomically swaps the staged artefact, and frees session state (even on failure).
+        commit: *const fn (ctx: ?*anyopaque) InstallError!void,
+        /// Discards the staged artefact and frees session state without modifying the target.
+        abort: *const fn (ctx: ?*anyopaque) void,
+    };
+
+    /// Appends `chunk` to the staged artefact.
+    pub fn write(self: StagedFile, chunk: []const u8) InstallError!void {
+        return self.vtable.write(self.ctx, chunk);
+    }
+
+    /// Atomically swaps the staged artefact into place and frees the session (on success or failure).
+    pub fn commit(self: StagedFile) InstallError!void {
+        return self.vtable.commit(self.ctx);
+    }
+
+    /// Discards the staged artefact and frees the session.
+    pub fn abort(self: StagedFile) void {
+        self.vtable.abort(self.ctx);
+    }
 };
 
 /// Receives the verified artefact (writes it to disk, swaps the binary, schedules a restart...).
@@ -76,7 +132,10 @@ pub const Installer = struct {
     /// Opaque installer state.
     ctx: ?*anyopaque,
     /// Installs `bytes` (already verified) as `version`.
-    install: *const fn (ctx: ?*anyopaque, bytes: []const u8, version: []const u8) error{InstallFailed}!void,
+    install: *const fn (ctx: ?*anyopaque, bytes: []const u8, version: []const u8) InstallError!void,
+    /// Optional streaming staging hook; paired with `Transport.VTable.get_stream`, downloads stream
+    /// to disk in O(1) RAM before verification completes and `commit()` swaps the target.
+    begin_staged: ?*const fn (ctx: ?*anyopaque, version: []const u8) InstallError!StagedFile = null,
 };
 
 /// Construction options for `UpdaterState`.
@@ -125,6 +184,47 @@ pub const UpdateInfo = struct {
     signature: []const u8,
     /// Optional hex SHA-256 of the artefact.
     sha256: ?[]const u8 = null,
+
+    /// Deep-copies all slices of `self` into `allocator`.
+    pub fn clone(self: UpdateInfo, allocator: Allocator) Allocator.Error!UpdateInfo {
+        const version = try allocator.dupe(u8, self.version);
+        errdefer allocator.free(version);
+        const current_version = try allocator.dupe(u8, self.current_version);
+        errdefer allocator.free(current_version);
+        const notes = if (self.notes) |n| try allocator.dupe(u8, n) else null;
+        errdefer if (notes) |n| allocator.free(n);
+        const pub_date = if (self.pub_date) |d| try allocator.dupe(u8, d) else null;
+        errdefer if (pub_date) |d| allocator.free(d);
+        const target = try allocator.dupe(u8, self.target);
+        errdefer allocator.free(target);
+        const download_url = try allocator.dupe(u8, self.download_url);
+        errdefer allocator.free(download_url);
+        const signature = try allocator.dupe(u8, self.signature);
+        errdefer allocator.free(signature);
+        const sha256 = if (self.sha256) |h| try allocator.dupe(u8, h) else null;
+        return .{
+            .version = version,
+            .current_version = current_version,
+            .notes = notes,
+            .pub_date = pub_date,
+            .target = target,
+            .download_url = download_url,
+            .signature = signature,
+            .sha256 = sha256,
+        };
+    }
+
+    /// Frees slices previously allocated by `clone` using the same `allocator`.
+    pub fn deinit(self: UpdateInfo, allocator: Allocator) void {
+        allocator.free(self.version);
+        allocator.free(self.current_version);
+        if (self.notes) |n| allocator.free(n);
+        if (self.pub_date) |d| allocator.free(d);
+        allocator.free(self.target);
+        allocator.free(self.download_url);
+        allocator.free(self.signature);
+        if (self.sha256) |h| allocator.free(h);
+    }
 };
 
 /// Runtime state for `plugin:updater`.
@@ -133,12 +233,14 @@ pub const UpdaterState = struct {
     allocator: Allocator,
     /// IO token used by `mu`.
     io: Io,
-    /// Guards `pending`.
+    /// Guards `pending`, `pending_arena`, and `pending_gen`.
     mu: Io.Mutex = .init,
     /// Configuration.
     options: Options,
     /// Update found by the last `check`; its strings live in `pending_arena`.
     pending: ?UpdateInfo = null,
+    /// Monotonic generation incremented each time `pending` is replaced.
+    pending_gen: u64 = 0,
     /// Owns the strings of `pending`.
     pending_arena: std.heap.ArenaAllocator,
 
@@ -160,8 +262,9 @@ pub const UpdaterState = struct {
     }
 
     /// Fetches the manifests in order and records the first newer update for this target.
-    /// Returns `null` when the app is up to date (an older manifest is never offered).
-    pub fn check(self: *UpdaterState) UpdaterError!?UpdateInfo {
+    /// Returns a caller-owned `UpdateInfo` allocated in `allocator` (free with `UpdateInfo.deinit`),
+    /// or `null` when the app is up to date (an older manifest is never offered).
+    pub fn check(self: *UpdaterState, allocator: Allocator) UpdaterError!?UpdateInfo {
         const transport = self.options.transport orelse return error.Unsupported;
         _ = try verify.parsePublicKey(self.options.pubkey);
         _ = try verify.parseVersion(self.options.current_version);
@@ -175,12 +278,12 @@ pub const UpdaterState = struct {
                 continue;
             };
             defer self.allocator.free(bytes);
-            return self.adoptManifest(bytes);
+            return self.adoptManifest(allocator, bytes);
         }
         return last_err;
     }
 
-    fn adoptManifest(self: *UpdaterState, bytes: []const u8) UpdaterError!?UpdateInfo {
+    fn adoptManifest(self: *UpdaterState, allocator: Allocator, bytes: []const u8) UpdaterError!?UpdateInfo {
         var parsed = std.json.parseFromSlice(Manifest, self.allocator, bytes, .{ .ignore_unknown_fields = true }) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidManifest;
         defer parsed.deinit();
@@ -204,29 +307,102 @@ pub const UpdaterState = struct {
         };
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
+        // Clone into caller allocator before swapping so OOM preserves previous pending state.
+        const caller_info = try info.clone(allocator);
         self.pending_arena.deinit();
         self.pending_arena = arena;
         self.pending = info;
-        return info;
+        self.pending_gen +%= 1;
+        return caller_info;
     }
 
     /// Downloads, verifies (version, optional SHA-256, Ed25519) and installs the pending update.
-    /// The installer is never called unless every check passed.
+    /// The installer never commits unless every check passed.
     pub fn downloadAndInstall(self: *UpdaterState) UpdaterError!void {
         const transport = self.options.transport orelse return error.Unsupported;
         const installer = self.options.installer orelse return error.Unsupported;
-        const info = self.pending orelse return error.NoPendingUpdate;
+
+        var info_arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer info_arena.deinit();
+        var info: UpdateInfo = undefined;
+        var gen: u64 = 0;
+        {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            const pending = self.pending orelse return error.NoPendingUpdate;
+            info = try pending.clone(info_arena.allocator());
+            gen = self.pending_gen;
+        }
+
         if (!try verify.isNewer(self.options.current_version, info.version)) return error.Downgrade;
         const pk = try verify.parsePublicKey(self.options.pubkey);
+        var sv = try verify.StreamVerifier.init(pk, info.signature, info.sha256);
+
+        if (transport.vtable.get_stream) |get_stream| {
+            if (installer.begin_staged) |begin_staged| {
+                try self.streamDownloadAndInstall(transport.ctx, get_stream, installer.ctx, begin_staged, &info, &sv);
+                self.clearPendingIfGen(gen);
+                return;
+            }
+        }
+
         const bytes = try transport.vtable.get(transport.ctx, self.allocator, info.download_url, self.options.max_download_bytes);
         defer self.allocator.free(bytes);
-        if (info.sha256) |hex| try verify.verifySha256(bytes, hex);
-        try verify.verifySignature(pk, bytes, info.signature);
-        try installer.install(installer.ctx, bytes, info.version);
+        sv.update(bytes);
+        try sv.finish();
+        if (installer.begin_staged) |begin_staged| {
+            const staged = try begin_staged(installer.ctx, info.version);
+            var settled = false;
+            errdefer if (!settled) staged.abort();
+            try staged.write(bytes);
+            settled = true;
+            try staged.commit();
+        } else {
+            try installer.install(installer.ctx, bytes, info.version);
+        }
+        self.clearPendingIfGen(gen);
+    }
+
+    fn streamDownloadAndInstall(
+        self: *UpdaterState,
+        transport_ctx: ?*anyopaque,
+        get_stream: *const fn (ctx: ?*anyopaque, url: []const u8, max_bytes: usize, sink: ChunkSink) UpdaterError!void,
+        installer_ctx: ?*anyopaque,
+        begin_staged: *const fn (ctx: ?*anyopaque, version: []const u8) InstallError!StagedFile,
+        info: *const UpdateInfo,
+        sv: *verify.StreamVerifier,
+    ) UpdaterError!void {
+        const staged = try begin_staged(installer_ctx, info.version);
+        var settled = false;
+        errdefer if (!settled) staged.abort();
+
+        const StreamCtx = struct {
+            sv: *verify.StreamVerifier,
+            staged: StagedFile,
+
+            fn write(ctx_ptr: ?*anyopaque, chunk: []const u8) UpdaterError!void {
+                const sc: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
+                sc.sv.update(chunk);
+                try sc.staged.write(chunk);
+            }
+        };
+        var stream_ctx: StreamCtx = .{ .sv = sv, .staged = staged };
+        try get_stream(transport_ctx, info.download_url, self.options.max_download_bytes, .{
+            .ctx = &stream_ctx,
+            .write = StreamCtx.write,
+        });
+        try sv.finish();
+        settled = true;
+        try staged.commit();
+    }
+
+    fn clearPendingIfGen(self: *UpdaterState, gen: u64) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        self.pending = null;
-        _ = self.pending_arena.reset(.free_all);
+        if (self.pending_gen == gen) {
+            self.pending = null;
+            _ = self.pending_arena.reset(.free_all);
+        }
     }
 };
 
@@ -238,8 +414,8 @@ pub const UpdaterCommands = struct {
     pub const RpcState = UpdaterState;
 
     /// Checks the endpoints; returns the update metadata or `null` when up to date.
-    pub fn check(_: *rpc.Ctx, state: *UpdaterState) UpdaterError!?UpdateInfo {
-        return state.check();
+    pub fn check(ctx: *rpc.Ctx, state: *UpdaterState) UpdaterError!?UpdateInfo {
+        return state.check(ctx.scratch);
     }
 
     /// Downloads, verifies and installs the update found by `check`.

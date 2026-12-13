@@ -19,7 +19,7 @@ const updater = @import("mod.zig");
 const std_http = std.http;
 
 /// Size of the transfer buffer used to read the response body off the socket.
-pub const chunk_size = 4096;
+pub const chunk_size = 16 * 1024;
 
 /// Default number of redirects `std.http.Client` may follow on its own for a manifest URL.
 pub const default_max_redirects: u16 = 5;
@@ -52,12 +52,17 @@ pub const StdUpdaterTransport = struct {
 
     /// Type-erases the transport for `updater.Options.transport`.
     pub fn transport(self: *StdUpdaterTransport) updater.Transport {
-        return .{ .ctx = self, .vtable = &.{ .get = getThunk } };
+        return .{ .ctx = self, .vtable = &.{ .get = getThunk, .get_stream = getStreamThunk } };
     }
 
     fn getThunk(ctx: ?*anyopaque, allocator: Allocator, url: []const u8, max_bytes: usize) updater.TransportError![]u8 {
         const self: *StdUpdaterTransport = @ptrCast(@alignCast(ctx.?));
         return self.get(allocator, url, max_bytes);
+    }
+
+    fn getStreamThunk(ctx: ?*anyopaque, url: []const u8, max_bytes: usize, sink: updater.ChunkSink) updater.UpdaterError!void {
+        const self: *StdUpdaterTransport = @ptrCast(@alignCast(ctx.?));
+        return self.getStream(url, max_bytes, sink);
     }
 
     /// Downloads `url` into a freshly allocated slice owned by `allocator`.
@@ -94,6 +99,43 @@ pub const StdUpdaterTransport = struct {
             try out.append(chunk[0..n]);
         }
         return out.finish();
+    }
+
+    /// Streams `url` directly into `sink` using stack buffers with zero full-payload RAM allocation.
+    ///
+    /// Enforces both `Content-Length <= max_bytes` and streamed `total <= max_bytes` before forwarding
+    /// bytes to `sink`, rejects non-`2xx` statuses with `error.HttpStatus`, and leaves no socket open.
+    pub fn getStream(
+        self: *StdUpdaterTransport,
+        url: []const u8,
+        max_bytes: usize,
+        sink: updater.ChunkSink,
+    ) updater.UpdaterError!void {
+        const uri = parseUrl(url) orelse return error.Network;
+        var request = self.client.request(.GET, uri, .{
+            .redirect_behavior = redirectBehavior(self.max_redirects),
+        }) catch |err| return mapError(err);
+        defer request.deinit();
+        errdefer if (request.connection) |conn| {
+            conn.closing = true;
+        };
+        request.sendBodiless() catch |err| return mapError(err);
+        var response = request.receiveHead(&.{}) catch |err| return mapError(err);
+        if (!isSuccess(@intCast(@backingInt(response.head.status)))) return error.HttpStatus;
+        if (response.head.content_length) |declared| {
+            if (declared > max_bytes) return error.TooLarge;
+        }
+        var transfer: [chunk_size]u8 = undefined;
+        const reader = response.reader(&transfer);
+        var chunk: [chunk_size]u8 = undefined;
+        var total: usize = 0;
+        while (true) {
+            const n = reader.readSliceShort(&chunk) catch |err| return mapReadError(err, &response);
+            if (n == 0) break;
+            if (n > max_bytes - total) return error.TooLarge;
+            total += n;
+            try sink.write(sink.ctx, chunk[0..n]);
+        }
     }
 };
 
@@ -197,6 +239,22 @@ test "StdUpdaterTransport rejects bad URLs, non-2xx statuses and redirect policy
     defer transport.deinit();
     try testing.expectError(error.Network, transport.get(testing.allocator, "ftp://example.com/x", 1024));
     try testing.expectError(error.Network, transport.get(testing.allocator, "file:///etc/passwd", 1024));
+
+    const DummySink = struct {
+        called: bool = false,
+        fn write(ctx: ?*anyopaque, _: []const u8) updater.UpdaterError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.called = true;
+        }
+    };
+    var sink_state: DummySink = .{};
+    const sink: updater.ChunkSink = .{ .ctx = &sink_state, .write = DummySink.write };
+    try testing.expect(transport.transport().vtable.get_stream != null);
+    try testing.expectEqual(@as(usize, 16 * 1024), chunk_size);
+    try testing.expectError(error.Network, transport.getStream("ftp://example.com/x", 1024, sink));
+    try testing.expectError(error.Network, transport.getStream("file:///etc/passwd", 1024, sink));
+    try testing.expect(!sink_state.called);
+
     try testing.expect(!isSuccess(199));
     try testing.expect(isSuccess(200) and isSuccess(204) and isSuccess(299));
     try testing.expect(!isSuccess(300) and !isSuccess(404) and !isSuccess(500));

@@ -15,7 +15,9 @@
 //! placeholder count is checked against `values` before the driver ever sees a query.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 const testing = std.testing;
 
 const rpc = @import("zts_rpc");
@@ -37,6 +39,8 @@ pub const SqlError = error{
     TooManyParameters,
     /// The driver rejected or failed the statement.
     QueryFailed,
+    /// Persisting the database file failed.
+    PersistFailed,
     /// Allocation failed.
     OutOfMemory,
 };
@@ -204,18 +208,22 @@ pub fn placeholderCount(query: []const u8) usize {
 pub const SqlState = struct {
     /// Owns the connection-table keys.
     allocator: Allocator,
+    /// I/O implementation used for mutex synchronization.
+    io: Io,
     /// The engine.
     driver: SqlDriver,
     /// Which URLs `load` accepts.
     scope: SqlScope = .{},
     /// Upper bound on bound values per statement.
     max_params: u16 = 999,
+    /// Guards `conns` and serializes driver calls (lock order: `SqlState.mu` -> driver lock).
+    mu: Io.Mutex = .init,
     /// Loaded URL → driver connection id.
     conns: std.StringHashMapUnmanaged(u32) = .empty,
 
     /// Creates state with no open connections.
-    pub fn init(allocator: Allocator, driver: SqlDriver, scope: SqlScope) SqlState {
-        return .{ .allocator = allocator, .driver = driver, .scope = scope };
+    pub fn init(allocator: Allocator, io: Io, driver: SqlDriver, scope: SqlScope) SqlState {
+        return .{ .allocator = allocator, .io = io, .driver = driver, .scope = scope };
     }
 
     /// Closes every connection and frees the table.
@@ -228,6 +236,8 @@ pub const SqlState = struct {
     /// Opens `url` (idempotent) after the scope check.
     pub fn load(self: *SqlState, url: []const u8) SqlError!void {
         const path = try self.scope.check(url);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
         if (self.conns.contains(url)) return;
         const key = try self.allocator.dupe(u8, url);
         errdefer self.allocator.free(key);
@@ -245,18 +255,24 @@ pub const SqlState = struct {
 
     /// Runs a write statement on a loaded connection.
     pub fn execute(self: *SqlState, url: []const u8, query: []const u8, values: []const Value) SqlError!ExecResult {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
         const id = try self.prepare(url, query, values);
         return self.driver.vtable.execute(self.driver.ctx, id, query, values);
     }
 
     /// Runs a query on a loaded connection; rows are allocated from `allocator`.
     pub fn select(self: *SqlState, allocator: Allocator, url: []const u8, query: []const u8, values: []const Value) SqlError!ResultSet {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
         const id = try self.prepare(url, query, values);
         return self.driver.vtable.select(self.driver.ctx, id, allocator, query, values);
     }
 
     /// Closes one connection; `false` when it was not loaded.
     pub fn close(self: *SqlState, url: []const u8) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
         const kv = self.conns.fetchRemove(url) orelse return false;
         self.driver.vtable.close(self.driver.ctx, kv.value);
         self.allocator.free(kv.key);
@@ -265,12 +281,21 @@ pub const SqlState = struct {
 
     /// Closes every connection.
     pub fn closeAll(self: *SqlState) void {
+        _ = self.closeAllReturningHad();
+    }
+
+    /// Closes every connection and reports whether at least one was open.
+    pub fn closeAllReturningHad(self: *SqlState) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const had = self.conns.count() > 0;
         var it = self.conns.iterator();
         while (it.next()) |e| {
             self.driver.vtable.close(self.driver.ctx, e.value_ptr.*);
             self.allocator.free(e.key_ptr.*);
         }
         self.conns.clearRetainingCapacity();
+        return had;
     }
 };
 
@@ -304,16 +329,14 @@ pub const Commands = struct {
     pub fn close(ctx: *rpc.Ctx, state: *SqlState, args: struct { db: ?[]const u8 = null }) bool {
         _ = ctx;
         if (args.db) |db| return state.close(db);
-        const had = state.conns.count() > 0;
-        state.closeAll();
-        return had;
+        return state.closeAllReturningHad();
     }
 };
 
 /// Deterministic toy engine for tests and headless demos. Understands exactly:
 /// `CREATE TABLE t (a, b)`, `INSERT INTO t VALUES (?, $2, NULL)`, `SELECT * FROM t`,
 /// `DELETE FROM t`. Owns every stored byte; `deinit` releases everything.
-pub const InMemorySqlDriver = struct {
+pub const InMemorySqlDriver = if (builtin.is_test) struct {
     /// Allocator for tables, rows and cells.
     allocator: Allocator,
     /// Connection slots; `null` once closed.
@@ -356,12 +379,23 @@ pub const InMemorySqlDriver = struct {
     fn openImpl(ctx: ?*anyopaque, path: []const u8) SqlError!u32 {
         _ = path;
         const self = cast(ctx);
-        try self.conns.ensureUnusedCapacity(self.allocator, 1);
+        var free_slot: ?u32 = null;
+        for (self.conns.items, 0..) |slot, i| {
+            if (slot == null) {
+                free_slot = @intCast(i);
+                break;
+            }
+        }
+        if (free_slot == null) try self.conns.ensureUnusedCapacity(self.allocator, 1);
         const conn = try self.allocator.create(Conn);
         conn.* = .{};
-        self.conns.appendAssumeCapacity(conn);
         self.opened += 1;
         self.open_count += 1;
+        if (free_slot) |idx| {
+            self.conns.items[idx] = conn;
+            return idx;
+        }
+        self.conns.appendAssumeCapacity(conn);
         return @intCast(self.conns.items.len - 1);
     }
 
@@ -493,7 +527,7 @@ pub const InMemorySqlDriver = struct {
         }
         return rs;
     }
-};
+} else struct {};
 
 test {
     _ = @import("sql_parser.zig");
@@ -526,7 +560,7 @@ test "placeholderCount handles ?, $N and quoted text" {
 test "SqlState: load, execute, select, bind checks, close, 0 leaks" {
     var mem = InMemorySqlDriver.init(testing.allocator);
     defer mem.deinit();
-    var state = SqlState.init(testing.allocator, mem.driver(), .{});
+    var state = SqlState.init(testing.allocator, testing.io, mem.driver(), .{});
     state.max_params = 3;
     defer state.deinit();
 
@@ -556,7 +590,7 @@ test "SqlState: load, execute, select, bind checks, close, 0 leaks" {
 test "Commands over the wire: values decode, rows encode as objects" {
     var mem = InMemorySqlDriver.init(testing.allocator);
     defer mem.deinit();
-    var state = SqlState.init(testing.allocator, mem.driver(), .{ .allow = &.{"sqlite:app.db"} });
+    var state = SqlState.init(testing.allocator, testing.io, mem.driver(), .{ .allow = &.{"sqlite:app.db"} });
     defer state.deinit();
 
     const S = rpc.Schema(.{ .sql = Commands });
