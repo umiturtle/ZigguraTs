@@ -50,15 +50,11 @@ pub fn formatPanicScript(buf: []u8, msg: []const u8, first_trace_addr: ?usize) [
     }
 
     const suffix_len = (if (first_trace_addr != null) trace_prefix.len + hex_slice.len else 0) + close.len;
+    if (buf.len < prefix.len + close.len) return buf[0..0];
     if (buf.len < prefix.len + suffix_len) {
-        if (buf.len >= close.len) {
-            const avail = buf.len - close.len;
-            const n = @min(prefix.len, avail);
-            @memcpy(buf[0..n], prefix[0..n]);
-            @memcpy(buf[n .. n + close.len], close);
-            return buf[0 .. n + close.len];
-        }
-        return buf[0..0];
+        @memcpy(buf[0..prefix.len], prefix);
+        @memcpy(buf[prefix.len .. prefix.len + close.len], close);
+        return buf[0 .. prefix.len + close.len];
     }
 
     var pos: usize = 0;
@@ -233,7 +229,7 @@ pub const WasmHost = struct {
         const self = cast(ptr);
         const wid = self.windows.acquire(self.allocator, {}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return error.WindowNotFound,
+            else => return error.PlatformFailure,
         };
         errdefer _ = self.windows.release(wid) catch {};
         try self.syncDocumentTitle(spec.title);
@@ -445,4 +441,25 @@ test "formatPanicScript escapes characters, formats hex trace addr, and closes c
     const truncated = formatPanicScript(&small, "1234567890\"abcdef", 0x1a);
     try testing.expectEqualStrings("console.error(\"Z-TS WASM PANIC: 1234567890 at 0x1a\");", truncated);
     try testing.expect(std.mem.endsWith(u8, truncated, " at 0x1a\");"));
+}
+
+test "formatPanicScript returns empty on tiny buffers instead of slicing prefix" {
+    var buf0: [0]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), formatPanicScript(&buf0, "boom", null).len);
+
+    var buf3: [3]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), formatPanicScript(&buf3, "boom", null).len);
+
+    var buf10: [10]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), formatPanicScript(&buf10, "boom", 0xdeadbeef).len);
+
+    var buf17: [17]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), formatPanicScript(&buf17, "boom", null).len);
+
+    var buf34: [34]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), formatPanicScript(&buf34, "boom", null).len);
+
+    var buf35: [35]u8 = undefined;
+    const min_valid = formatPanicScript(&buf35, "boom", 0xdeadbeef);
+    try testing.expectEqualStrings("console.error(\"Z-TS WASM PANIC: \");", min_valid);
 }

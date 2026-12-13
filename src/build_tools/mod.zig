@@ -32,6 +32,9 @@ const Build = std.Build;
 /// Options for `embedFrontend`.
 pub const EmbedOptions = struct {
     /// Frontend build output directory (`Vite dist/`, `Astro dist/`, `Next.js out/`, …).
+    /// `--depfile` tracks modifications and deletions of existing files; when passing a static
+    /// directory directly via `b.path(...)`, adding a brand-new file alone does not invalidate
+    /// Zig's build cache (unlike generator outputs such as `addOutputDirectoryArg`).
     src_dir: Build.LazyPath,
     /// `zts_web` module, for the generated `web.Assets` table.
     web_mod: *Build.Module,

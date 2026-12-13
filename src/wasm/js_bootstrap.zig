@@ -76,7 +76,7 @@ pub fn writeScript(writer: *std.Io.Writer, opts: WasmBootstrapOptions) std.Io.Wr
 pub fn writeSharedRuntimeScript(writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try writer.writeAll(
         "(() => { if (typeof window === \"undefined\" && typeof globalThis !== \"undefined\") { globalThis.window = globalThis; } if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.__ztsReady) return;\n" ++
-            "const __cfg=window.__ZTS_BOOT__||{};const LABEL=__cfg.label||\"main\",WASM_URL=__cfg.wasmUrl||\"./_zts/app.wasm\",ASSET_BASE=__cfg.assetBase||\"./_zts/assets/\",SEP=__cfg.sep||\"/\",DELIM=__cfg.delim||\":\";\n",
+            "const __cfg=window.__ZTS_BOOT__??{};const LABEL=__cfg.label??\"main\",WASM_URL=__cfg.wasmUrl??\"./_zts/app.wasm\",ASSET_BASE=__cfg.assetBase??\"./_zts/assets/\",SEP=__cfg.sep??\"/\",DELIM=__cfg.delim??\":\";\n",
     );
     try writer.writeAll(wasm_runtime_js_body);
 }
@@ -398,7 +398,10 @@ test "external Wasm bootstrap splits tiny config tag from shared runtime script 
     try writeSharedRuntimeScript(&rt_aw.writer);
     const rt = rt_aw.written();
 
-    try testing.expect(std.mem.indexOf(u8, rt, "window.__ZTS_BOOT__") != null);
+    try testing.expect(std.mem.indexOf(u8, rt, "window.__ZTS_BOOT__??{}") != null);
+    try testing.expect(std.mem.indexOf(u8, rt, "__cfg.label??\"main\"") != null);
+    try testing.expect(std.mem.indexOf(u8, rt, "__cfg.assetBase??\"./_zts/assets/\"") != null);
+    try testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, rt, "__cfg.label||"));
     try testing.expect(std.mem.indexOf(u8, rt, "function ensureWasm(") != null);
     try testing.expect(std.mem.indexOf(u8, rt, "__TAURI_INTERNALS__") != null);
 }
