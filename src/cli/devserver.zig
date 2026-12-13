@@ -115,15 +115,15 @@ fn formatJoined(buf: *[Io.Dir.max_path_bytes]u8, scratch_gpa: Allocator, a: []co
 /// do not have to care where the project lives.
 pub const Snapshot = struct {
     stamps: std.StringHashMapUnmanaged(Stamp) = .empty,
+    /// True when map keys are owned by the snapshot's allocator (`scan`/`scanAgainst`);
+    /// false when backed by `rescan`'s arena.
+    owns_keys: bool = true,
 
     pub fn deinit(self: *Snapshot, gpa: Allocator) void {
-        var it = self.stamps.iterator();
-        while (it.next()) |entry| gpa.free(entry.key_ptr.*);
-        self.stamps.deinit(gpa);
-    }
-
-    /// Frees only the map storage; keys are owned by the caller's arena passed to [`rescan`].
-    pub fn deinitMap(self: *Snapshot, gpa: Allocator) void {
+        if (self.owns_keys) {
+            var it = self.stamps.iterator();
+            while (it.next()) |entry| gpa.free(entry.key_ptr.*);
+        }
         self.stamps.deinit(gpa);
     }
 
@@ -144,20 +144,25 @@ pub const Snapshot = struct {
     /// forges BOTH mtime and size is indistinguishable without a read — the same limitation the
     /// old stat-only detector had, and one no editor in practice hits.
     pub fn scanAgainst(gpa: Allocator, io: Io, project_dir: []const u8, subs: []const []const u8, previous: ?*const Snapshot) !Snapshot {
-        var self: Snapshot = .{};
+        var self: Snapshot = .{ .owns_keys = true };
         errdefer self.deinit(gpa);
-        try self.scanCore(gpa, gpa, gpa, io, project_dir, subs, previous, true);
+        try self.scanCore(gpa, gpa, gpa, io, project_dir, subs, previous);
         return self;
     }
 
     /// Re-populates `self` in place, retaining map capacity and storing keys in `key_arena`.
     pub fn rescan(self: *Snapshot, gpa: Allocator, key_arena: *std.heap.ArenaAllocator, io: Io, project_dir: []const u8, subs: []const []const u8, previous: ?*const Snapshot) !void {
+        if (self.owns_keys) {
+            var it = self.stamps.iterator();
+            while (it.next()) |entry| gpa.free(entry.key_ptr.*);
+            self.owns_keys = false;
+        }
         self.stamps.clearRetainingCapacity();
-        _ = key_arena.reset(.retain_capacity);
-        return self.scanCore(gpa, key_arena.allocator(), gpa, io, project_dir, subs, previous, false);
+        _ = key_arena.reset(.{ .retain_with_limit = 64 * 1024 });
+        return self.scanCore(gpa, key_arena.allocator(), gpa, io, project_dir, subs, previous);
     }
 
-    fn scanCore(self: *Snapshot, map_gpa: Allocator, key_alloc: Allocator, scratch_gpa: Allocator, io: Io, project_dir: []const u8, subs: []const []const u8, previous: ?*const Snapshot, owns_keys: bool) !void {
+    fn scanCore(self: *Snapshot, map_gpa: Allocator, key_alloc: Allocator, scratch_gpa: Allocator, io: Io, project_dir: []const u8, subs: []const []const u8, previous: ?*const Snapshot) !void {
         const cwd = Io.Dir.cwd();
         var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
         for (subs) |dir_path| {
@@ -171,7 +176,7 @@ pub const Snapshot = struct {
                 if (entry.kind != .file) continue;
                 const stat = handle.statFile(io, entry.path, .{}) catch continue;
                 const key = try watchKey(key_alloc, dir_path, entry.path);
-                errdefer if (owns_keys) key_alloc.free(key);
+                errdefer if (self.owns_keys) key_alloc.free(key);
                 try self.put(map_gpa, scratch_gpa, io, project_dir, key, statStamp(stat), previous);
             }
         }
@@ -182,7 +187,7 @@ pub const Snapshot = struct {
             defer if (full.owned) scratch_gpa.free(full.path);
             const stat = cwd.statFile(io, full.path, .{}) catch continue;
             const key = try key_alloc.dupe(u8, name);
-            errdefer if (owns_keys) key_alloc.free(key);
+            errdefer if (self.owns_keys) key_alloc.free(key);
             try self.put(map_gpa, scratch_gpa, io, project_dir, key, statStamp(stat), previous);
         }
     }
@@ -640,7 +645,7 @@ test "Snapshot.rescan double-buffers across unchanged and changed files with 0 l
     var arenas = [2]std.heap.ArenaAllocator{ .init(testing.allocator), .init(testing.allocator) };
     defer for (&arenas) |*a| a.deinit();
     var snaps: [2]Snapshot = .{ .{}, .{} };
-    defer for (&snaps) |*s| s.deinitMap(testing.allocator);
+    defer for (&snaps) |*s| s.deinit(testing.allocator);
     var diff_arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer diff_arena.deinit();
 
@@ -662,6 +667,10 @@ test "Snapshot.rescan double-buffers across unchanged and changed files with 0 l
 
     try snaps[0].rescan(testing.allocator, &arenas[0], io, root_dir, &subs, &snaps[1]);
     try testing.expectEqual(@as(usize, 0), (try snaps[1].changed(diff_arena.allocator(), &snaps[0])).len);
+
+    var owned_snap = try Snapshot.scan(testing.allocator, io, root_dir, &subs);
+    defer owned_snap.deinit(testing.allocator);
+    try owned_snap.rescan(testing.allocator, &arenas[0], io, root_dir, &subs, null);
 }
 
 test "isContentHashed covers Zig inputs but not web assets" {

@@ -495,7 +495,7 @@ fn runDev(io: Io, gpa: Allocator, arena: Allocator, opts: args_mod.Dev) !u8 {
     var snap_arenas = [2]std.heap.ArenaAllocator{ .init(gpa), .init(gpa) };
     defer for (&snap_arenas) |*a| a.deinit();
     var snaps: [2]devserver.Snapshot = .{ .{}, .{} };
-    defer for (&snaps) |*s| s.deinitMap(gpa);
+    defer for (&snaps) |*s| s.deinit(gpa);
     var active: usize = 0;
     try snaps[active].rescan(gpa, &snap_arenas[active], io, opts.dir, &watched, null);
     // Adaptive poll (still plain polling on every OS): 250 ms while idle, 50 ms for ~2 s after
@@ -528,11 +528,11 @@ fn runDev(io: Io, gpa: Allocator, arena: Allocator, opts: args_mod.Dev) !u8 {
 
     // Publish `v=1` last: a client that sees it knows the full build, the baseline snapshot and
     // the warmed compiler server are all ready. No startup work can swallow an early edit.
-    _ = loop_arena_state.reset(.retain_capacity);
+    _ = loop_arena_state.reset(.{ .retain_with_limit = 64 * 1024 });
     server.recordBuild(try rebuild(io, gpa, loop_arena, zig_path, opts.dir, true));
 
     while (true) {
-        _ = loop_arena_state.reset(.retain_capacity);
+        _ = loop_arena_state.reset(.{ .retain_with_limit = 64 * 1024 });
         const poll_ms: u32 = if (fast_polls > 0) 50 else 250;
         if (fast_polls > 0) fast_polls -= 1;
         io.sleep(.fromMilliseconds(poll_ms), .awake) catch return 0;
@@ -559,23 +559,21 @@ fn runDev(io: Io, gpa: Allocator, arena: Allocator, opts: args_mod.Dev) !u8 {
         const structural = try snaps[active].structural(loop_arena, &snaps[next]);
         if (changed.len > 0) fast_polls = 40;
 
-        // The import graph and the step list are build-graph state. Refresh them only when a
-        // build file or `src/` file changed (never on idle polls or `web/`-only edits).
+        // The import graph and the step list are build-graph state. Refresh them when a build file
+        // or `src/` file changed, or while the graph is incomplete (e.g. missing `@embedFile` asset).
         if (changed.len > 0) {
             var any_build_file = false;
             var any_src = false;
-            for ([_][]const []const u8{ changed, structural }) |list| {
-                for (list) |path| {
-                    if (incremental.isBuildFile(path)) any_build_file = true;
-                    if (std.mem.startsWith(u8, path, "src/")) any_src = true;
-                }
+            for (changed) |path| {
+                if (incremental.isBuildFile(path)) any_build_file = true;
+                if (std.mem.startsWith(u8, path, "src/")) any_src = true;
             }
             if (any_build_file) {
                 native_linkage = incremental.needsFullBuild(gpa, io, opts.dir);
                 check_step = !force_full and !native_linkage and
                     incremental.hasCheckStep(gpa, io, zig_path, opts.dir);
             }
-            if (any_build_file or any_src) {
+            if (any_build_file or any_src or !graph.complete) {
                 const fresh = incremental.Graph.build(gpa, io, opts.dir, "src/main.zig") catch
                     incremental.Graph{ .gpa = gpa, .complete = false };
                 graph.deinit();

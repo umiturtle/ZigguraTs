@@ -92,16 +92,22 @@ pub const Package = struct {
 };
 
 /// The executable and optional icons every layout needs.
+///
+/// Zero-copy borrow contract: [`appDir`], [`macApp`], [`debPayload`], and [`portable`] borrow
+/// `binary`, `icon_png`, and `extra[*].bytes` into [`Package`] entries with `owns_bytes = false`.
+/// Callers must keep those slices alive and unmodified until `Package.deinit` is called.
 pub const Payload = struct {
     /// File name under `usr/bin` / `Contents/MacOS`. Defaults to `app.name`.
     binary_name: []const u8 = "",
-    /// The executable itself.
+    /// The executable itself. Borrowed zero-copy (`owns_bytes = false`) until `Package.deinit`.
     binary: []const u8,
-    /// 256×256 (or any square) PNG used by the AppDir, the `.deb` and the dock.
+    /// 256×256 (or any square) PNG used by the AppDir, the `.deb` and the dock. Borrowed
+    /// zero-copy (`owns_bytes = false`) until `Package.deinit`.
     icon_png: ?[]const u8 = null,
     /// Multi-size `.ico` for the Windows executable.
     icon_ico: ?[]const u8 = null,
-    /// Files to append verbatim (`web/dist` payloads, licences, …). Paths are package-relative.
+    /// Files to append verbatim (`web/dist` payloads, licences, …). Paths are package-relative;
+    /// each `entry.bytes` slice is borrowed zero-copy (`owns_bytes = false`) until `Package.deinit`.
     extra: []const Entry = &.{},
 };
 
@@ -110,6 +116,8 @@ fn effectiveName(payload: Payload, app: App) []const u8 {
 }
 
 /// Linux AppDir: the layout AppImage tooling consumes (`AppRun`, root `.desktop`, `.DirIcon`).
+/// Borrows `payload.binary`, `payload.icon_png`, and `payload.extra[*].bytes` zero-copy; callers
+/// must not free or mutate those buffers until the returned [`Package`] is freed with `deinit`.
 pub fn appDir(allocator: Allocator, app: App, payload: Payload) Allocator.Error!Package {
     var builder = Builder.init(allocator);
     errdefer builder.deinit();
@@ -153,6 +161,8 @@ pub fn appDir(allocator: Allocator, app: App, payload: Payload) Allocator.Error!
 }
 
 /// macOS `.app` bundle (without the `.dmg` wrapper, which needs `hdiutil` and is a CLI concern).
+/// Borrows `payload.binary`, `payload.icon_png`, and `payload.extra[*].bytes` zero-copy; callers
+/// must not free or mutate those buffers until the returned [`Package`] is freed with `deinit`.
 pub fn macApp(allocator: Allocator, app: App, payload: Payload) Allocator.Error!Package {
     var builder = Builder.init(allocator);
     errdefer builder.deinit();
@@ -181,7 +191,8 @@ pub fn macApp(allocator: Allocator, app: App, payload: Payload) Allocator.Error!
 }
 
 /// The files a `.deb`'s `data.tar` carries. `usr/share/doc/<pkg>/copyright` is the only file
-/// Debian policy requires beyond the payload itself.
+/// Debian policy requires beyond the payload itself. Borrows `payload.binary`, `payload.icon_png`,
+/// and `payload.extra[*].bytes` zero-copy; keep those buffers alive and immutable until [`Package`] `deinit`.
 pub fn debPayload(allocator: Allocator, app: App, payload: Payload) Allocator.Error!Package {
     var builder = Builder.init(allocator);
     errdefer builder.deinit();
@@ -216,7 +227,8 @@ pub fn debPayload(allocator: Allocator, app: App, payload: Payload) Allocator.Er
 }
 
 /// Portable `<name>-<version>/` tree for hosts that cannot build the platform package (and for
-/// users who just want an archive).
+/// users who just want an archive). Borrows `payload.binary`, `payload.icon_png`, and
+/// `payload.extra[*].bytes` zero-copy; keep those buffers alive and immutable until [`Package`] `deinit`.
 pub fn portable(allocator: Allocator, app: App, payload: Payload) Allocator.Error!Package {
     var builder = Builder.init(allocator);
     errdefer builder.deinit();
