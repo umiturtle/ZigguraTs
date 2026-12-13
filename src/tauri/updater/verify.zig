@@ -80,8 +80,11 @@ pub fn parsePublicKey(text: []const u8) VerifyError!PublicKey {
 /// signature up front in `init()`, hashes/updates chunk-by-chunk in `update()`, and checks
 /// SHA-256 (first) then Ed25519 (raw, minisign `Ed`, or BLAKE2b-512 prehashed `ED`) in `finish()`.
 pub const StreamVerifier = struct {
+    /// Expected SHA-256 digest bytes when checksum verification is enabled.
     expected_sha256: ?[Sha256.digest_length]u8,
+    /// Incremental SHA-256 hasher state when checksum verification is enabled.
     sha256: ?Sha256,
+    /// Active signature verification mode (streaming Ed25519 or prehashed BLAKE2b-512).
     mode: Mode,
 
     const Mode = union(enum) {

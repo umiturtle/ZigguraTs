@@ -19,24 +19,37 @@ pub const max_expr_depth: usize = parser.max_expr_depth;
 
 /// Pre-bound expression tree with column names resolved to positional row indices.
 pub const BoundExpr = union(enum) {
+    /// Inline constant SQL value.
     literal: Value,
+    /// Zero-based positional bind parameter index.
     param: usize,
+    /// Zero-based positional column index in the target table row.
     column: usize,
+    /// Logical negation of the inner bound expression.
     not: *const BoundExpr,
+    /// Short-circuiting logical conjunction (`lhs AND rhs`).
     and_: [2]*const BoundExpr,
+    /// Short-circuiting logical disjunction (`lhs OR rhs`).
     or_: [2]*const BoundExpr,
+    /// Binary comparison (`=`, `!=`, `<`, `<=`, `>`, `>=`) under SQLite ordering.
     cmp: struct { op: parser.CmpOp, l: *const BoundExpr, r: *const BoundExpr },
+    /// Null-check predicate (`IS NULL` / `IS NOT NULL`).
     is_null: struct { e: *const BoundExpr, negate: bool },
+    /// Case-insensitive wildcard match predicate (`LIKE` / `NOT LIKE`).
     like: struct { e: *const BoundExpr, pattern: *const BoundExpr, negate: bool },
 };
 
 /// Evaluation environment for bound expressions.
 pub const Env = struct {
+    /// Bound query parameter values aligned to AST parameter slots.
     params: []const Value,
+    /// Current table row values aligned to resolved column indices.
     row: []const Value = &.{},
 };
 
+/// Canonical SQL integer literal representing boolean `TRUE` (`1`).
 pub const true_v: Value = .{ .int = 1 };
+/// Canonical SQL integer literal representing boolean `FALSE` (`0`).
 pub const false_v: Value = .{ .int = 0 };
 
 /// Looks up `name` (case-insensitive ASCII) in `columns`.
