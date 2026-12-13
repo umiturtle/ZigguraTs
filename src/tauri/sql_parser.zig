@@ -464,6 +464,9 @@ const Parser = struct {
         const l = try p.operand();
         const t = p.peek();
         if (t.tag == .op) {
+            if (p.depth >= max_expr_depth) return error.Syntax;
+            p.depth += 1;
+            defer p.depth -= 1;
             p.pos += 1;
             const op: CmpOp = if (std.mem.eql(u8, t.text, "=") or std.mem.eql(u8, t.text, "=="))
                 .eq
@@ -482,12 +485,20 @@ const Parser = struct {
             return p.node(.{ .cmp = .{ .op = op, .l = l, .r = try p.operand() } });
         }
         if (p.acceptKw("IS")) {
+            if (p.depth >= max_expr_depth) return error.Syntax;
+            p.depth += 1;
+            defer p.depth -= 1;
             const negate = p.acceptKw("NOT");
             try p.expectKw("NULL");
             return p.node(.{ .is_null = .{ .e = l, .negate = negate } });
         }
         const negate = p.acceptKw("NOT");
-        if (p.acceptKw("LIKE")) return p.node(.{ .like = .{ .e = l, .pattern = try p.operand(), .negate = negate } });
+        if (p.acceptKw("LIKE")) {
+            if (p.depth >= max_expr_depth) return error.Syntax;
+            p.depth += 1;
+            defer p.depth -= 1;
+            return p.node(.{ .like = .{ .e = l, .pattern = try p.operand(), .negate = negate } });
+        }
         if (negate) return error.Syntax;
         return l;
     }

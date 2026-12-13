@@ -467,7 +467,7 @@ test "sql_parser + FileSqlDriver: recursion depth cap (>64), LIMIT/OFFSET bounds
         var pos = prefix.len;
         @memset(q_buf[pos .. pos + 64], '(');
         pos += 64;
-        const mid = "a = 1";
+        const mid = "1";
         @memcpy(q_buf[pos .. pos + mid.len], mid);
         pos += mid.len;
         @memset(q_buf[pos .. pos + 64], ')');
@@ -507,6 +507,31 @@ test "sql_parser + FileSqlDriver: recursion depth cap (>64), LIMIT/OFFSET bounds
         try testing.expectError(error.Syntax, sql_parser.parse(pa.allocator(), q_buf[0..pos]));
         try testing.expectError(error.QueryFailed, state.select(testing.allocator, "sqlite::memory:", q_buf[0..pos], &.{}));
     }
+    // Predicate (cmp / IS NULL / LIKE) counts toward max_expr_depth in parser too:
+    // 63 chained NOTs + predicate (depth 64) succeeds; 64 chained NOTs + predicate fails parse with Syntax.
+    for ([_][]const u8{ "a = 1", "a IS NULL", "a LIKE 'x%'" }) |pred| {
+        const prefix = "SELECT a FROM t WHERE ";
+        @memcpy(q_buf[0..prefix.len], prefix);
+        var pos = prefix.len;
+        for (0..63) |_| {
+            @memcpy(q_buf[pos .. pos + 4], "NOT ");
+            pos += 4;
+        }
+        @memcpy(q_buf[pos .. pos + pred.len], pred);
+        const ok_rs = try state.select(testing.allocator, "sqlite::memory:", q_buf[0 .. pos + pred.len], &.{});
+        ok_rs.deinit(testing.allocator);
+
+        var pos64 = prefix.len;
+        for (0..64) |_| {
+            @memcpy(q_buf[pos64 .. pos64 + 4], "NOT ");
+            pos64 += 4;
+        }
+        @memcpy(q_buf[pos64 .. pos64 + pred.len], pred);
+        var pa: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer pa.deinit();
+        try testing.expectError(error.Syntax, sql_parser.parse(pa.allocator(), q_buf[0 .. pos64 + pred.len]));
+        try testing.expectError(error.QueryFailed, state.select(testing.allocator, "sqlite::memory:", q_buf[0 .. pos64 + pred.len], &.{}));
+    }
 
     // Negative / oversized / non-integer LIMIT and OFFSET.
     try testing.expectError(error.QueryFailed, state.select(testing.allocator, "sqlite::memory:", "SELECT a FROM t LIMIT -1", &.{}));
@@ -515,4 +540,66 @@ test "sql_parser + FileSqlDriver: recursion depth cap (>64), LIMIT/OFFSET bounds
     try testing.expectError(error.QueryFailed, state.select(testing.allocator, "sqlite::memory:", "SELECT a FROM t LIMIT ?", &.{.{ .int = -5 }}));
     try testing.expectError(error.QueryFailed, state.select(testing.allocator, "sqlite::memory:", "SELECT a FROM t LIMIT ?", &.{.{ .float = 1.5 }}));
     try testing.expectError(error.QueryFailed, state.select(testing.allocator, "sqlite::memory:", "SELECT a FROM t LIMIT 1 OFFSET ?", &.{.{ .int = -2 }}));
+}
+
+test "FileSqlDriver: rollbackDb reload failure poisons Db without overwriting valid/existing disk file, and UPDATE blocks maxInt(i53)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 1. UPDATE PK to std.math.maxInt(i53) is rejected, keeping auto-ID INSERT working.
+    {
+        var drv = FileSqlDriver.init(testing.allocator, testing.io, tmp.dir);
+        defer drv.deinit();
+        var state = SqlState.init(testing.allocator, testing.io, drv.driver(), .{ .allow = &.{"sqlite:pk.db"} });
+        defer state.deinit();
+        try state.load("sqlite:pk.db");
+        _ = try state.execute("sqlite:pk.db", "CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT)", &.{});
+        _ = try state.execute("sqlite:pk.db", "INSERT INTO items (id, v) VALUES (1, 'a')", &.{});
+        try testing.expectError(error.QueryFailed, state.execute("sqlite:pk.db", "UPDATE items SET id = ?", &.{.{ .int = std.math.maxInt(i53) }}));
+        const r = try state.execute("sqlite:pk.db", "INSERT INTO items (v) VALUES ('b')", &.{});
+        try testing.expectEqual(@as(i53, 2), r.last_insert_id);
+    }
+
+    // 2. When persist() AND rollbackDb() reload both fail, Db becomes poisoned (refuses later execute/select/close writes).
+    {
+        var drv1 = FileSqlDriver.init(testing.allocator, testing.io, tmp.dir);
+        defer drv1.deinit();
+        var s1 = SqlState.init(testing.allocator, testing.io, drv1.driver(), .{ .allow = &.{"sqlite:poison.db"} });
+        defer s1.deinit();
+        try s1.load("sqlite:poison.db");
+        _ = try s1.execute("sqlite:poison.db", "CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT)", &.{});
+        _ = try s1.execute("sqlite:poison.db", "INSERT INTO items VALUES (1, 'ok')", &.{});
+        _ = s1.close("sqlite:poison.db");
+    }
+
+    {
+        var drv2 = FileSqlDriver.init(testing.allocator, testing.io, tmp.dir);
+        defer drv2.deinit();
+        var s2 = SqlState.init(testing.allocator, testing.io, drv2.driver(), .{ .allow = &.{"sqlite:poison.db"} });
+        defer s2.deinit();
+        try s2.load("sqlite:poison.db");
+
+        // Replace on-disk file with corrupt sentinel bytes so reload fails, and block 64 tmp names so persist fails.
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "poison.db", .data = "SENTINEL-UNTOUCHED" });
+        const start_seq = drv2.temp_seq;
+        var names: [64][32]u8 = undefined;
+        var name_slices: [64][]const u8 = undefined;
+        for (0..64) |i| {
+            name_slices[i] = try std.fmt.bufPrint(&names[i], "poison.db.tmp.{d}", .{start_seq +% @as(u32, @intCast(i))});
+            try tmp.dir.writeFile(testing.io, .{ .sub_path = name_slices[i], .data = "lock" });
+        }
+        errdefer for (name_slices) |nm| tmp.dir.deleteFile(testing.io, nm) catch {};
+
+        try testing.expectError(error.PersistFailed, s2.execute("sqlite:poison.db", "UPDATE items SET v = 'new' WHERE id = 1", &.{}));
+
+        // Remove temp blockers; poisoned Db must still refuse execute, select, re-open, and skip persist on close.
+        for (name_slices) |nm| tmp.dir.deleteFile(testing.io, nm) catch {};
+        try testing.expectError(error.PersistFailed, s2.execute("sqlite:poison.db", "INSERT INTO items VALUES (2, 'x')", &.{}));
+        try testing.expectError(error.PersistFailed, s2.select(testing.allocator, "sqlite:poison.db", "SELECT * FROM items", &.{}));
+        _ = s2.close("sqlite:poison.db");
+
+        const disk = try tmp.dir.readFileAlloc(testing.io, "poison.db", testing.allocator, .limited(256));
+        defer testing.allocator.free(disk);
+        try testing.expectEqualStrings("SENTINEL-UNTOUCHED", disk);
+    }
 }

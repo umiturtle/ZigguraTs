@@ -57,6 +57,8 @@ pub const UpdaterError = verify.VerifyError || TransportError || InstallError ||
     TargetNotFound,
     /// `download_and_install` was called without a successful `check`.
     NoPendingUpdate,
+    /// Another `download_and_install` invocation is already in flight.
+    InstallInProgress,
     /// The candidate is not strictly newer than the running version.
     Downgrade,
 };
@@ -241,6 +243,8 @@ pub const UpdaterState = struct {
     pending: ?UpdateInfo = null,
     /// Monotonic generation incremented each time `pending` is replaced.
     pending_gen: u64 = 0,
+    /// Whether a `downloadAndInstall` call is currently running.
+    installing: bool = false,
     /// Owns the strings of `pending`.
     pending_arena: std.heap.ArenaAllocator,
 
@@ -329,9 +333,16 @@ pub const UpdaterState = struct {
         {
             self.mu.lockUncancelable(self.io);
             defer self.mu.unlock(self.io);
+            if (self.installing) return error.InstallInProgress;
             const pending = self.pending orelse return error.NoPendingUpdate;
             info = try pending.clone(info_arena.allocator());
             gen = self.pending_gen;
+            self.installing = true;
+        }
+        defer {
+            self.mu.lockUncancelable(self.io);
+            self.installing = false;
+            self.mu.unlock(self.io);
         }
 
         if (!try verify.isNewer(self.options.current_version, info.version)) return error.Downgrade;

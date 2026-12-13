@@ -145,7 +145,7 @@ const StagedSession = struct {
 
         if (self.backup_path) |backup_path| {
             if (fileExists(io, self.target_path)) {
-                try copyAtomic(self.allocator, io, self.target_path, backup_path);
+                try copyAtomic(self.allocator, io, self.target_path, backup_path, self.make_executable);
             }
         }
 
@@ -195,7 +195,7 @@ fn createUniqueTemp(allocator: Allocator, io: Io, base_path: []const u8) !TempFi
 
 /// Copies `src_path` to a unique temp file next to `dst_path`, syncs, and atomically renames it
 /// over `dst_path` so `src_path` (`target_path`) stays live and unmodified during the entire backup.
-fn copyAtomic(allocator: Allocator, io: Io, src_path: []const u8, dst_path: []const u8) !void {
+fn copyAtomic(allocator: Allocator, io: Io, src_path: []const u8, dst_path: []const u8, make_executable: bool) !void {
     const src = try Io.Dir.cwd().openFile(io, src_path, .{});
     defer src.close(io);
 
@@ -218,6 +218,14 @@ fn copyAtomic(allocator: Allocator, io: Io, src_path: []const u8, dst_path: []co
             try dw.interface.writeAll(chunk[0..n]);
         }
         try dw.interface.flush();
+        if (build_options.os.tag != .windows) {
+            if (src.stat(io)) |st| {
+                tmp.file.setPermissions(io, st.permissions) catch {};
+            } else |_| {}
+            if (make_executable) {
+                try tmp.file.setPermissions(io, executable_mode);
+            }
+        }
         try tmp.file.sync(io);
         tmp.file.close(io);
         file_closed = true;
@@ -281,6 +289,10 @@ test "AtomicFileInstaller writes, swaps and backs up a real file atomically" {
     try installer.install("NEW-BINARY", "1.2.3");
     try expectFileContents(&tmp, "app", "NEW-BINARY");
     try expectFileContents(&tmp, "app.bak", "OLD");
+    if (comptime Io.File.Permissions.has_executable_bit) {
+        const bak_stat = try tmp.dir.statFile(testing.io, "app.bak", .{});
+        try testing.expect(bak_stat.permissions.toMode() & 0o111 != 0);
+    }
     try expectNoTempFiles(&tmp);
 
     // Second install overwrites the target and refreshes the backup.

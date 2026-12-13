@@ -192,8 +192,8 @@ const Buffer = struct {
 
     /// Appends `bytes`, failing with `TooLarge` before growing past `max`.
     fn append(self: *Buffer, bytes: []const u8) error{ TooLarge, OutOfMemory }!void {
+        if (bytes.len > self.max - self.len) return error.TooLarge;
         const needed = self.len + bytes.len;
-        if (needed > self.max) return error.TooLarge;
         if (needed > self.data.len) {
             self.data = try self.allocator.realloc(self.data, @min(self.max, @max(self.data.len * 2, needed)));
         }

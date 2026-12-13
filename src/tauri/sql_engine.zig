@@ -57,6 +57,7 @@ const Db = struct {
     path: ?[]u8,
     refs: u32 = 1,
     dirty: bool = false,
+    poisoned: bool = false,
     tables: std.ArrayList(Table) = .empty,
 
     fn find(db: *Db, name: []const u8) ?usize {
@@ -139,6 +140,7 @@ pub const FileSqlDriver = struct {
         if (!memory) for (self.conns.items) |slot| {
             const db = slot orelse continue;
             if (db.path != null and std.mem.eql(u8, db.path.?, path)) {
+                if (db.poisoned) return error.PersistFailed;
                 if (db.refs == std.math.maxInt(u32)) return error.QueryFailed;
                 db.refs += 1;
                 return self.assignSlot(free_slot, db);
@@ -166,7 +168,7 @@ pub const FileSqlDriver = struct {
         self.conns.items[id] = null;
         db.refs -= 1;
         if (db.refs > 0) return;
-        if (db.dirty) {
+        if (db.dirty and !db.poisoned) {
             self.persist(db) catch {};
             db.dirty = false;
         }
@@ -202,6 +204,7 @@ pub const FileSqlDriver = struct {
         defer self.mu.unlock(self.io);
 
         const db = try self.getDb(id);
+        if (db.poisoned) return error.PersistFailed;
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -252,15 +255,25 @@ pub const FileSqlDriver = struct {
     }
 
     fn rollbackDb(self: *FileSqlDriver, db: *Db) void {
-        for (db.tables.items) |*t| self.freeTable(t);
-        db.tables.clearRetainingCapacity();
-        db.dirty = false;
-        if (db.path != null) {
-            self.load(db) catch {
-                for (db.tables.items) |*t| self.freeTable(t);
-                db.tables.clearRetainingCapacity();
-            };
+        if (db.path == null) {
+            for (db.tables.items) |*t| self.freeTable(t);
+            db.tables.clearRetainingCapacity();
+            db.dirty = false;
+            return;
         }
+        var reloaded: Db = .{ .path = db.path };
+        self.load(&reloaded) catch {
+            for (reloaded.tables.items) |*t| self.freeTable(t);
+            reloaded.tables.deinit(self.allocator);
+            db.dirty = false;
+            db.poisoned = true;
+            return;
+        };
+        for (db.tables.items) |*t| self.freeTable(t);
+        db.tables.deinit(self.allocator);
+        db.tables = reloaded.tables;
+        db.dirty = false;
+        db.poisoned = false;
     }
 
     fn create(self: *FileSqlDriver, db: *Db, name: []const u8, defs: []const parser.ColumnDef, if_not_exists: bool) SqlError!bool {
@@ -388,6 +401,7 @@ pub const FileSqlDriver = struct {
             try new_ids.ensureTotalCapacity(a, matched_u32);
             for (0..matched.items.len) |k| {
                 const new_id = new_vals.items[k * sets.len + rowid_set_pos].int;
+                if (new_id >= std.math.maxInt(i53)) return error.QueryFailed;
                 if (new_ids.contains(new_id)) return error.QueryFailed;
                 if (t.rowid_index.contains(new_id) and !replaced_ids.contains(new_id)) return error.QueryFailed;
                 new_ids.putAssumeCapacity(new_id, {});
@@ -449,6 +463,7 @@ pub const FileSqlDriver = struct {
         defer self.mu.unlock(self.io);
 
         const db = try self.getDb(id);
+        if (db.poisoned) return error.PersistFailed;
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
         const a = arena.allocator();

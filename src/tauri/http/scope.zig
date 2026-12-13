@@ -127,9 +127,14 @@ fn isPrivateV4(b: [4]u8) bool {
 
 fn isPrivateV6(b: [16]u8) bool {
     const zero10 = std.mem.allEqual(u8, b[0..10], 0);
-    if (zero10 and b[10] == 0xff and b[11] == 0xff) return isPrivateV4(b[12..16].*); // ::ffff:a.b.c.d
+    if (zero10 and b[10] == 0xff and b[11] == 0xff) return isPrivateV4(b[12..16].*); // ::ffff:a.b.c.d (IPv4-mapped)
     if (zero10 and b[10] == 0 and b[11] == 0) return true; // ::, ::1, ::a.b.c.d (deprecated)
-    if (b[0] == 0x00 and b[1] == 0x64 and b[2] == 0xff and b[3] == 0x9b) return isPrivateV4(b[12..16].*); // NAT64
+    if (std.mem.allEqual(u8, b[0..8], 0) and b[8] == 0xff and b[9] == 0xff and b[10] == 0 and b[11] == 0) return true; // ::ffff:0:0/96 SIIT
+    if (b[0] == 0x00 and b[1] == 0x64 and b[2] == 0xff and b[3] == 0x9b) {
+        if (b[4] == 0x00 and b[5] == 0x01) return true; // 64:ff9b:1::/48 RFC 8215 local-use NAT64
+        if (std.mem.allEqual(u8, b[4..12], 0)) return isPrivateV4(b[12..16].*); // 64:ff9b::/96 RFC 6052 well-known NAT64
+    }
+    if (b[0] == 0x20 and b[1] == 0x02) return true; // 2002::/16 6to4
     return b[0] & 0xfe == 0xfc or (b[0] == 0xfe and b[1] & 0xc0 == 0x80) or b[0] == 0xff;
 }
 
@@ -177,6 +182,7 @@ pub fn isPrivateHost(host_in: []const u8) bool {
     var lower: [256]u8 = undefined;
     if (host.len > lower.len) return true;
     const h = std.ascii.lowerString(&lower, host);
+    if (h[0] == '.' or h[h.len - 1] == '.' or std.mem.indexOf(u8, h, "..") != null) return true;
     if (std.mem.eql(u8, h, "localhost") or std.mem.endsWith(u8, h, ".localhost")) return true;
 
     var it = std.mem.splitScalar(u8, h, '.');
@@ -242,11 +248,13 @@ test "HttpScope deny wins, empty allow fails closed, case-insensitive host" {
 
 test "isPrivateHost covers loopback, private, mapped, mixed hex/octal/shorthand and >256B fail-closed" {
     const blocked = [_][]const u8{
-        "localhost",        "LOCALHOST.",      "a.localhost",        "127.0.0.1",  "10.1.2.3",       "172.16.0.1",
-        "192.168.1.1",      "169.254.169.254", "0.0.0.0",            "100.64.0.1", "[::1]",          "[::]",
-        "[fe80::1]",        "[fd00::1]",       "[::ffff:127.0.0.1]", "2130706433", "0x7f.1",         "017.0.0.1",
-        "[64:ff9b::a00:1]", "127.0x0.0.1",     "0x7f.0.0.1",         "0X7F.0.0.1", "0177.0.0.1",     "127.01.0.1",
-        "127.1",            "0x7f000001",      "127..0.1",           "..",         "[fe80::1%eth0]",
+        "localhost",           "LOCALHOST.",           "a.localhost",        "127.0.0.1",      "10.1.2.3",             "172.16.0.1",
+        "192.168.1.1",         "169.254.169.254",      "0.0.0.0",            "100.64.0.1",     "[::1]",                "[::]",
+        "[fe80::1]",           "[fd00::1]",            "[::ffff:127.0.0.1]", "2130706433",     "0x7f.1",               "017.0.0.1",
+        "[64:ff9b::a00:1]",    "127.0x0.0.1",          "0x7f.0.0.1",         "0X7F.0.0.1",     "0177.0.0.1",           "127.01.0.1",
+        "127.1",               "0x7f000001",           "127..0.1",           "..",             "[fe80::1%eth0]",       "localhost..",
+        "a.localhost..",       ".example.com",         "example..com",       "[64:ff9b:1::1]", "[64:ff9b:1::8.8.8.8]", "[2002::1]",
+        "[2002:0808:0808::1]", "[::ffff:0:127.0.0.1]", "[::ffff:0:8.8.8.8]",
     };
     for (blocked) |h| if (!isPrivateHost(h)) {
         std.debug.print("not blocked: {s}\n", .{h});
@@ -256,9 +264,9 @@ test "isPrivateHost covers loopback, private, mapped, mixed hex/octal/shorthand 
     try testing.expect(isPrivateHost(&long_host));
 
     const public = [_][]const u8{
-        "example.com",     "8.8.8.8",          "93.184.216.34", "172.32.0.1",
-        "[2001:db8::1]",   "[::ffff:8.8.8.8]", "1password.com", "0x.example.com",
-        "127.example.com", "0x1.example.com",
+        "example.com",     "example.com.",     "8.8.8.8",       "93.184.216.34",  "172.32.0.1",
+        "[2001:db8::1]",   "[::ffff:8.8.8.8]", "1password.com", "0x.example.com", "127.example.com",
+        "0x1.example.com",
     };
     for (public) |h| try testing.expect(!isPrivateHost(h));
 }
@@ -268,6 +276,9 @@ test "isPrivateIp and isSameOrigin match expected SSRF and origin boundaries" {
     try testing.expect(isPrivateIp(try net.IpAddress.parse("10.0.0.1", 443)));
     try testing.expect(isPrivateIp(try net.IpAddress.parse("::1", 443)));
     try testing.expect(isPrivateIp(try net.IpAddress.parse("::ffff:127.0.0.1", 80)));
+    try testing.expect(isPrivateIp(try net.IpAddress.parse("64:ff9b:1::8.8.8.8", 443)));
+    try testing.expect(isPrivateIp(try net.IpAddress.parse("2002:0808:0808::1", 443)));
+    try testing.expect(isPrivateIp(try net.IpAddress.parse("::ffff:0:8.8.8.8", 443)));
     try testing.expect(!isPrivateIp(try net.IpAddress.parse("93.184.216.34", 443)));
     try testing.expect(!isPrivateIp(try net.IpAddress.parse("2001:db8::1", 443)));
     try testing.expect(!isPrivateIp(try net.IpAddress.parse("::ffff:8.8.8.8", 443)));

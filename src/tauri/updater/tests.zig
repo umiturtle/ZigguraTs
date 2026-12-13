@@ -426,3 +426,61 @@ test "updater streaming path (get_stream + begin_staged) survives every OOM with
     try testing.expectEqual(@as(usize, 0), bad_sm.committed);
     try testing.expectEqual(@as(usize, 1), bad_sm.aborted);
 }
+
+test "updater concurrent downloadAndInstall rejects second call with InstallInProgress and resets clean" {
+    var fx: Fx = .{ .kp = verify.testKeyPair(12) };
+    const m = try fx.manifest("2.0.0", try fx.signature(artefact), "");
+    const SlowMock = struct {
+        manifest_bytes: []const u8,
+        entered: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+        installed: usize = 0,
+
+        fn get(ctx: ?*anyopaque, a: std.mem.Allocator, url: []const u8, _: usize) up.TransportError![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.eql(u8, url, "https://cdn/latest.json")) return a.dupe(u8, self.manifest_bytes);
+            self.entered.store(true, .release);
+            while (!self.release.load(.acquire)) std.Thread.yield() catch {};
+            return a.dupe(u8, artefact);
+        }
+
+        fn install(ctx: ?*anyopaque, _: []const u8, _: []const u8) up.InstallError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.installed += 1;
+        }
+    };
+    var sm: SlowMock = .{ .manifest_bytes = m };
+    var state = up.UpdaterState.init(testing.allocator, testing.io, .{
+        .current_version = "1.2.0",
+        .target = "linux-x86_64",
+        .endpoints = &.{"https://cdn/latest.json"},
+        .pubkey = fx.pubkey(),
+        .transport = .{ .ctx = &sm, .vtable = &.{ .get = SlowMock.get } },
+        .installer = .{ .ctx = &sm, .install = SlowMock.install },
+    });
+    defer state.deinit();
+
+    const info = (try state.check(testing.allocator)).?;
+    defer info.deinit(testing.allocator);
+
+    const Runner = struct {
+        state: *up.UpdaterState,
+        err: ?up.UpdaterError = null,
+        fn run(r: *@This()) void {
+            r.state.downloadAndInstall() catch |e| {
+                r.err = e;
+            };
+        }
+    };
+    var r1: Runner = .{ .state = &state };
+    const t1 = try std.Thread.spawn(.{}, Runner.run, .{&r1});
+    while (!sm.entered.load(.acquire)) std.Thread.yield() catch {};
+
+    try testing.expectError(error.InstallInProgress, state.downloadAndInstall());
+    sm.release.store(true, .release);
+    t1.join();
+
+    try testing.expect(r1.err == null);
+    try testing.expectEqual(@as(usize, 1), sm.installed);
+    try testing.expectError(error.NoPendingUpdate, state.downloadAndInstall());
+}

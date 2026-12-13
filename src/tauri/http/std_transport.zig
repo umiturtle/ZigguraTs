@@ -202,6 +202,10 @@ pub const StdHttpTransport = struct {
             }) catch |err| return mapError(err);
         }
 
+        // IPv6-only DNS fallback: Zig 0.17.1 `Io.net.HostName.validate` rejects `:`, so an IPv6
+        // literal cannot be passed to `connectTcpOptions`. TCP/TLS handshake may reach the
+        // resolved peer before this check aborts transmission prior to writing any HTTP bytes
+        // (full IPv6 direct IP pinning is tracked in #108).
         const conn = self.client.connect(orig_host, port, protocol) catch |err| return mapError(err);
         if (self.block_private_hosts and scope.isPrivateIp(conn.stream_reader.stream.socket.address)) {
             conn.closing = true;
