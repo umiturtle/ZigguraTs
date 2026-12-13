@@ -14,6 +14,8 @@ const LoopbackServer = struct {
     port: u16,
     max_requests: usize,
     stopping: std.atomic.Value(bool) = .init(false),
+    stall_release: std.atomic.Value(bool) = .init(false),
+    accepted_count: std.atomic.Value(usize) = .init(0),
     thread: ?std.Thread = null,
 
     fn start(io: Io, max_requests: usize) !LoopbackServer {
@@ -33,6 +35,7 @@ const LoopbackServer = struct {
 
     fn stop(self: *LoopbackServer) void {
         self.stopping.store(true, .release);
+        self.stall_release.store(true, .release);
         const wake_addr: Io.net.IpAddress = .{ .ip4 = .loopback(self.port) };
         if (wake_addr.connect(self.io, .{ .mode = .stream, .protocol = .tcp })) |s| {
             var stream = s;
@@ -48,11 +51,12 @@ const LoopbackServer = struct {
             var stream = self.listener.accept(self.io) catch break;
             defer stream.close(self.io);
             if (self.stopping.load(.acquire)) break;
-            handleConn(self.io, &stream, self.port);
+            _ = self.accepted_count.fetchAdd(1, .acq_rel);
+            handleConn(self.io, &stream, self.port, &self.stall_release);
         }
     }
 
-    fn handleConn(io: Io, stream: *Io.net.Stream, port: u16) void {
+    fn handleConn(io: Io, stream: *Io.net.Stream, port: u16, stall_release: *std.atomic.Value(bool)) void {
         var rbuf: [4096]u8 = undefined;
         var wbuf: [4096]u8 = undefined;
         var reader = stream.reader(io, &rbuf);
@@ -96,6 +100,12 @@ const LoopbackServer = struct {
             var big: [4096]u8 = undefined;
             @memset(&big, 'Z');
             req.respond(&big, .{ .status = .ok, .keep_alive = false, .extra_headers = &close_hdr }) catch {};
+        } else if (std.mem.eql(u8, target, "/stall")) {
+            writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n") catch return;
+            writer.interface.flush() catch return;
+            while (!stall_release.load(.acquire)) {
+                io.sleep(.fromMilliseconds(1), .awake) catch break;
+            }
         } else {
             req.respond("not-found", .{ .status = .not_found, .keep_alive = false, .extra_headers = &close_hdr }) catch {};
         }
@@ -103,24 +113,27 @@ const LoopbackServer = struct {
 };
 
 test "StdHttpTransport: live loopback GET, POST echo, scope-checked redirect, size cap, and early close" {
-    var server = try LoopbackServer.start(testing.io, 5);
+    var server = try LoopbackServer.start(testing.io, 6);
     try server.spawn();
     defer server.stop();
 
     var transport = StdHttpTransport.init(testing.allocator, testing.io);
+    transport.block_private_hosts = false;
     defer transport.deinit();
 
     var allow_ok_buf: [64]u8 = undefined;
+    var allow_local_buf: [64]u8 = undefined;
     var allow_final_buf: [64]u8 = undefined;
     var allow_big_buf: [64]u8 = undefined;
     const allow_echo = try std.fmt.bufPrint(&allow_ok_buf, "http://127.0.0.1:{d}/echo", .{server.port});
+    const allow_local = try std.fmt.bufPrint(&allow_local_buf, "http://localhost:{d}/echo", .{server.port});
     const allow_redir = try std.fmt.bufPrint(&allow_final_buf, "http://127.0.0.1:{d}/redir-*", .{server.port});
     const allow_final = try std.fmt.bufPrint(&allow_big_buf, "http://127.0.0.1:{d}/final", .{server.port});
     var allow_big2_buf: [64]u8 = undefined;
     const allow_big = try std.fmt.bufPrint(&allow_big2_buf, "http://127.0.0.1:{d}/big", .{server.port});
 
     var state = HttpState.init(testing.allocator, testing.io, transport.transport(), .{
-        .allow = &.{ allow_echo, allow_redir, allow_final, allow_big },
+        .allow = &.{ allow_echo, allow_local, allow_redir, allow_final, allow_big },
         .block_private_hosts = false,
         .max_response_bytes = 2048,
     });
@@ -181,5 +194,120 @@ test "StdHttpTransport: live loopback GET, POST echo, scope-checked redirect, si
         try testing.expectError(error.ResponseTooLarge, state.storeBody(resp));
     }
 
+    // 5. DNS-resolved localhost with >32 headers exercises IP pinning and heap header scratch path.
+    {
+        var many_hdrs: [36][]const []const u8 = undefined;
+        const extra_pair = [_][]const u8{ "X-Extra", "val" };
+        for (0..35) |i| many_hdrs[i] = &extra_pair;
+        const token_pair = [_][]const u8{ "X-Test-Token", "pinned" };
+        many_hdrs[35] = &token_pair;
+        const rid = try state.createRequest(.{
+            .url = allow_local,
+            .method = "POST",
+            .headers = &many_hdrs,
+            .data = "dns-pin",
+        });
+        var final_url: []u8 = &.{};
+        const resp = try state.send(rid, &final_url);
+        defer testing.allocator.free(final_url);
+        try testing.expectEqual(@as(u16, 200), resp.status);
+        const body_rid = try state.storeBody(resp);
+        var buf: [256]u8 = undefined;
+        const n = try state.readBody(body_rid, &buf);
+        try testing.expectEqualStrings("POST|pinned|dns-pin", buf[0..n]);
+        try testing.expectEqual(@as(usize, 0), try state.readBody(body_rid, &buf));
+    }
+
+    try testing.expectEqual(@as(u32, 0), state.openHandles());
+}
+
+test "M6-37: default StdHttpTransport blocks 127.0.0.1 and localhost before server accepts connection" {
+    var server = try LoopbackServer.start(testing.io, 1);
+    try server.spawn();
+    defer server.stop();
+
+    var transport = StdHttpTransport.init(testing.allocator, testing.io);
+    defer transport.deinit();
+    try testing.expect(transport.block_private_hosts);
+
+    var url_v4_buf: [64]u8 = undefined;
+    var url_local_buf: [64]u8 = undefined;
+    var url_v6_buf: [64]u8 = undefined;
+    var url_dec_buf: [64]u8 = undefined;
+    var url_hex_buf: [64]u8 = undefined;
+    const url_v4 = try std.fmt.bufPrint(&url_v4_buf, "http://127.0.0.1:{d}/echo", .{server.port});
+    const url_local = try std.fmt.bufPrint(&url_local_buf, "http://localhost:{d}/echo", .{server.port});
+    const url_v6 = try std.fmt.bufPrint(&url_v6_buf, "http://[::1]:{d}/echo", .{server.port});
+    const url_dec = try std.fmt.bufPrint(&url_dec_buf, "http://2130706433:{d}/echo", .{server.port});
+    const url_hex = try std.fmt.bufPrint(&url_hex_buf, "http://0x7f.0.0.1:{d}/echo", .{server.port});
+
+    for ([_][]const u8{ url_v4, url_local, url_v6, url_dec, url_hex }) |target| {
+        const req: http.Request = .{ .method = "GET", .url = target, .headers = &.{}, .body = "", .timeout_ms = 0 };
+        try testing.expectError(error.PrivateAddressBlocked, transport.send(&req));
+    }
+
+    // Even if HttpScope disables block_private_hosts, StdHttpTransport still blocks before accept().
+    var state = HttpState.init(testing.allocator, testing.io, transport.transport(), .{
+        .allow = &.{"http://**"},
+        .block_private_hosts = false,
+    });
+    defer state.deinit();
+    for ([_][]const u8{ url_v4, url_local }) |target| {
+        const rid = try state.createRequest(.{ .url = target });
+        var final_url: []u8 = &.{};
+        try testing.expectError(error.PrivateAddressBlocked, state.send(rid, &final_url));
+    }
+
+    try testing.expectEqual(@as(usize, 0), server.accepted_count.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), state.openHandles());
+}
+
+test "M6-37: StdHttpTransport OpenBody.cancel unblocks live stalled socket readBody" {
+    var server = try LoopbackServer.start(testing.io, 1);
+    try server.spawn();
+    defer server.stop();
+
+    var transport = StdHttpTransport.init(testing.allocator, testing.io);
+    transport.block_private_hosts = false;
+    defer transport.deinit();
+
+    var url_buf: [64]u8 = undefined;
+    const stall_url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/stall", .{server.port});
+    var state = HttpState.init(testing.allocator, testing.io, transport.transport(), .{
+        .allow = &.{stall_url},
+        .block_private_hosts = false,
+    });
+    defer state.deinit();
+
+    const rid = try state.createRequest(.{ .url = stall_url });
+    var final_url: []u8 = &.{};
+    const resp = try state.send(rid, &final_url);
+    testing.allocator.free(final_url);
+    const body_rid = try state.storeBody(resp);
+
+    const ReaderCtx = struct {
+        state: *HttpState,
+        rid: u53,
+        result: http.HttpError!usize = 0,
+
+        fn run(c: *@This()) void {
+            var buf: [64]u8 = undefined;
+            c.result = c.state.readBody(c.rid, &buf);
+        }
+    };
+    var rctx: ReaderCtx = .{ .state = &state, .rid = body_rid };
+    const thread = try std.Thread.spawn(.{}, ReaderCtx.run, .{&rctx});
+    testing.io.sleep(.fromMilliseconds(5), .awake) catch {};
+
+    try state.closeBody(body_rid);
+    thread.join();
+    server.stall_release.store(true, .release);
+
+    if (rctx.result) |_| {
+        return error.TestUnexpectedResult;
+    } else |err| switch (err) {
+        error.Cancelled, error.BadResourceId => {},
+        else => return err,
+    }
     try testing.expectEqual(@as(u32, 0), state.openHandles());
 }

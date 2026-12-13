@@ -127,36 +127,86 @@ fn isPrivateV4(b: [4]u8) bool {
 
 fn isPrivateV6(b: [16]u8) bool {
     const zero10 = std.mem.allEqual(u8, b[0..10], 0);
-    if (zero10 and b[10] == 0xff and b[11] == 0xff) return isPrivateV4(b[12..16].*); // ::ffff:a.b.c.d
+    if (zero10 and b[10] == 0xff and b[11] == 0xff) return isPrivateV4(b[12..16].*); // ::ffff:a.b.c.d (IPv4-mapped)
     if (zero10 and b[10] == 0 and b[11] == 0) return true; // ::, ::1, ::a.b.c.d (deprecated)
-    if (b[0] == 0x00 and b[1] == 0x64 and b[2] == 0xff and b[3] == 0x9b) return isPrivateV4(b[12..16].*); // NAT64
+    if (std.mem.allEqual(u8, b[0..8], 0) and b[8] == 0xff and b[9] == 0xff and b[10] == 0 and b[11] == 0) return true; // ::ffff:0:0/96 SIIT
+    if (b[0] == 0x00 and b[1] == 0x64 and b[2] == 0xff and b[3] == 0x9b) {
+        if (b[4] == 0x00 and b[5] == 0x01) return true; // 64:ff9b:1::/48 RFC 8215 local-use NAT64
+        if (std.mem.allEqual(u8, b[4..12], 0)) return isPrivateV4(b[12..16].*); // 64:ff9b::/96 RFC 6052 well-known NAT64
+    }
+    if (b[0] == 0x20 and b[1] == 0x02) return true; // 2002::/16 6to4
     return b[0] & 0xfe == 0xfc or (b[0] == 0xfe and b[1] & 0xc0 == 0x80) or b[0] == 0xff;
+}
+
+/// Whether `addr` is a loopback, private, link-local, multicast, or reserved IP address.
+pub fn isPrivateIp(addr: net.IpAddress) bool {
+    return switch (addr) {
+        .ip4 => |ip4| isPrivateV4(ip4.bytes),
+        .ip6 => |ip6| isPrivateV6(ip6.bytes),
+    };
+}
+
+/// Strict Web Origin equality (`scheme`, ASCII-lowercased `host`, normalized default port).
+pub fn isSameOrigin(a: []const u8, b: []const u8) bool {
+    return core.url.isSameOrigin(a, b);
+}
+
+fn isNumericLabel(lbl: []const u8) bool {
+    if (lbl.len == 0) return false;
+    if (lbl.len > 2 and lbl[0] == '0' and lbl[1] == 'x') {
+        for (lbl[2..]) |c| if (!std.ascii.isHex(c)) return false;
+        return true;
+    }
+    for (lbl) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
 }
 
 /// Whether `host` names a loopback / private / link-local / reserved address, `localhost`,
 /// or an ambiguous numeric form (`2130706433`, `0x7f.1`, `017.0.0.1`) some resolvers accept.
-/// Transports that resolve DNS should also call this on the resolved address to stop rebinding.
+/// Transports that resolve DNS should also call `isPrivateIp` on resolved addresses to stop rebinding.
 pub fn isPrivateHost(host_in: []const u8) bool {
     var host = host_in;
     if (host.len > 0 and host[host.len - 1] == '.') host = host[0 .. host.len - 1];
     if (host.len == 0) return true;
     if (host[0] == '[') {
         if (host.len < 2 or host[host.len - 1] != ']') return true;
-        const a = net.Ip6Address.parse(host[1 .. host.len - 1], 0) catch return true;
+        const inner = host[1 .. host.len - 1];
+        const a = net.Ip6Address.parse(inner, 0) catch {
+            return switch (net.Ip6Address.Unresolved.parse(inner)) {
+                .success => |u| isPrivateV6(u.bytes),
+                else => true,
+            };
+        };
         return isPrivateV6(a.bytes);
     }
     var lower: [256]u8 = undefined;
-    if (host.len > lower.len) return false;
+    if (host.len > lower.len) return true;
     const h = std.ascii.lowerString(&lower, host);
+    if (h[0] == '.' or h[h.len - 1] == '.' or std.mem.indexOf(u8, h, "..") != null) return true;
     if (std.mem.eql(u8, h, "localhost") or std.mem.endsWith(u8, h, ".localhost")) return true;
-    if (net.Ip4Address.parse(h, 0)) |a| return isPrivateV4(a.bytes) else |_| {}
-    // Numeric-looking hosts that are not canonical dotted quads are refused outright.
-    if (std.ascii.isDigit(h[0])) {
-        var all_numeric = true;
-        for (h) |c| if (!std.ascii.isDigit(c) and c != '.') {
+
+    var it = std.mem.splitScalar(u8, h, '.');
+    var label_count: usize = 0;
+    var non_empty_count: usize = 0;
+    var all_numeric = true;
+    var has_hex_or_octal = false;
+    while (it.next()) |lbl| {
+        label_count += 1;
+        if (lbl.len == 0) continue;
+        non_empty_count += 1;
+        if (!isNumericLabel(lbl)) {
             all_numeric = false;
-        };
-        if (all_numeric or std.mem.startsWith(u8, h, "0x")) return true;
+            break;
+        }
+        if ((lbl.len > 2 and lbl[0] == '0' and lbl[1] == 'x') or (lbl.len > 1 and lbl[0] == '0')) {
+            has_hex_or_octal = true;
+        }
+    }
+    if (non_empty_count == 0) return true;
+    if (all_numeric) {
+        if (has_hex_or_octal or label_count != 4) return true;
+        const a = net.Ip4Address.parse(h, 0) catch return true;
+        return isPrivateV4(a.bytes);
     }
     return false;
 }
@@ -196,19 +246,47 @@ test "HttpScope deny wins, empty allow fails closed, case-insensitive host" {
     try testing.expectError(error.UrlNotAllowed, empty.checkUrl("https://example.com/"));
 }
 
-test "isPrivateHost covers loopback, private, mapped and numeric tricks" {
+test "isPrivateHost covers loopback, private, mapped, mixed hex/octal/shorthand and >256B fail-closed" {
     const blocked = [_][]const u8{
-        "localhost",        "LOCALHOST.",      "a.localhost",        "127.0.0.1",  "10.1.2.3", "172.16.0.1",
-        "192.168.1.1",      "169.254.169.254", "0.0.0.0",            "100.64.0.1", "[::1]",    "[::]",
-        "[fe80::1]",        "[fd00::1]",       "[::ffff:127.0.0.1]", "2130706433", "0x7f.1",   "017.0.0.1",
-        "[64:ff9b::a00:1]",
+        "localhost",           "LOCALHOST.",           "a.localhost",        "127.0.0.1",      "10.1.2.3",             "172.16.0.1",
+        "192.168.1.1",         "169.254.169.254",      "0.0.0.0",            "100.64.0.1",     "[::1]",                "[::]",
+        "[fe80::1]",           "[fd00::1]",            "[::ffff:127.0.0.1]", "2130706433",     "0x7f.1",               "017.0.0.1",
+        "[64:ff9b::a00:1]",    "127.0x0.0.1",          "0x7f.0.0.1",         "0X7F.0.0.1",     "0177.0.0.1",           "127.01.0.1",
+        "127.1",               "0x7f000001",           "127..0.1",           "..",             "[fe80::1%eth0]",       "localhost..",
+        "a.localhost..",       ".example.com",         "example..com",       "[64:ff9b:1::1]", "[64:ff9b:1::8.8.8.8]", "[2002::1]",
+        "[2002:0808:0808::1]", "[::ffff:0:127.0.0.1]", "[::ffff:0:8.8.8.8]",
     };
     for (blocked) |h| if (!isPrivateHost(h)) {
         std.debug.print("not blocked: {s}\n", .{h});
         return error.TestUnexpectedResult;
     };
-    const public = [_][]const u8{ "example.com", "8.8.8.8", "172.32.0.1", "[2001:db8::1]", "[::ffff:8.8.8.8]", "1password.com" };
+    const long_host: [257]u8 = @splat('a');
+    try testing.expect(isPrivateHost(&long_host));
+
+    const public = [_][]const u8{
+        "example.com",     "example.com.",     "8.8.8.8",       "93.184.216.34",  "172.32.0.1",
+        "[2001:db8::1]",   "[::ffff:8.8.8.8]", "1password.com", "0x.example.com", "127.example.com",
+        "0x1.example.com",
+    };
     for (public) |h| try testing.expect(!isPrivateHost(h));
+}
+
+test "isPrivateIp and isSameOrigin match expected SSRF and origin boundaries" {
+    try testing.expect(isPrivateIp(try net.IpAddress.parse("127.0.0.1", 80)));
+    try testing.expect(isPrivateIp(try net.IpAddress.parse("10.0.0.1", 443)));
+    try testing.expect(isPrivateIp(try net.IpAddress.parse("::1", 443)));
+    try testing.expect(isPrivateIp(try net.IpAddress.parse("::ffff:127.0.0.1", 80)));
+    try testing.expect(isPrivateIp(try net.IpAddress.parse("64:ff9b:1::8.8.8.8", 443)));
+    try testing.expect(isPrivateIp(try net.IpAddress.parse("2002:0808:0808::1", 443)));
+    try testing.expect(isPrivateIp(try net.IpAddress.parse("::ffff:0:8.8.8.8", 443)));
+    try testing.expect(!isPrivateIp(try net.IpAddress.parse("93.184.216.34", 443)));
+    try testing.expect(!isPrivateIp(try net.IpAddress.parse("2001:db8::1", 443)));
+    try testing.expect(!isPrivateIp(try net.IpAddress.parse("::ffff:8.8.8.8", 443)));
+
+    try testing.expect(isSameOrigin("https://example.com:443/a", "HTTPS://EXAMPLE.COM/b"));
+    try testing.expect(!isSameOrigin("https://example.com/a", "http://example.com/a"));
+    try testing.expect(!isSameOrigin("https://a.example.com/a", "https://b.example.com/a"));
+    try testing.expect(!isSameOrigin("https://example.com:8443/a", "https://example.com/a"));
 }
 
 test "redirect policy, Location resolution, methods and headers" {

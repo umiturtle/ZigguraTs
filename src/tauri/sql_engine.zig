@@ -12,21 +12,29 @@
 //! (`NULL` < numbers < text < blobs); any comparison with `NULL` is `NULL` (not true).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const sql = @import("sql.zig");
 const parser = @import("sql_parser.zig");
+const sql_eval = @import("sql_eval.zig");
 const Value = sql.Value;
 const SqlError = sql.SqlError;
 const Expr = parser.Expr;
+const BoundExpr = sql_eval.BoundExpr;
+const Env = sql_eval.Env;
 
 /// Leading bytes of every database file (format version 1).
 pub const file_magic = "ZTSSQL1\n";
 /// Largest database file `open` will read.
 pub const max_file_bytes: usize = 256 << 20;
 /// Step budget for one `LIKE` match (guards against pathological patterns).
-pub const like_step_limit: usize = 1 << 20;
+pub const like_step_limit: usize = sql_eval.like_step_limit;
+/// Maximum expression nesting depth accepted by the engine.
+pub const max_expr_depth: usize = sql_eval.max_expr_depth;
+/// ASCII case-insensitive `LIKE` matcher re-exported from [`sql_eval`](sql_eval.zig).
+pub const like = sql_eval.like;
 
 const Table = struct {
     name: []u8,
@@ -35,6 +43,8 @@ const Table = struct {
     rowid_col: ?u32 = null,
     next_id: i53 = 1,
     rows: std.ArrayList([]Value) = .empty,
+    /// Maps `INTEGER PRIMARY KEY` values to row indices in `rows`.
+    rowid_index: std.AutoHashMapUnmanaged(i53, usize) = .empty,
 
     fn column(t: *const Table, name: []const u8) ?usize {
         for (t.columns, 0..) |c, i| if (std.ascii.eqlIgnoreCase(c, name)) return i;
@@ -46,6 +56,8 @@ const Db = struct {
     /// `null` for `:memory:`.
     path: ?[]u8,
     refs: u32 = 1,
+    dirty: bool = false,
+    poisoned: bool = false,
     tables: std.ArrayList(Table) = .empty,
 
     fn find(db: *Db, name: []const u8) ?usize {
@@ -62,6 +74,10 @@ pub const FileSqlDriver = struct {
     io: Io,
     /// Directory that relative connection paths resolve against (not owned).
     base_dir: Io.Dir,
+    /// Guards all driver state (strict lock order: `SqlState.mu` -> `FileSqlDriver.mu`).
+    mu: Io.Mutex = .init,
+    /// Monotonic suffix for exclusive temporary dump files.
+    temp_seq: u32 = 0,
     /// Connection slots (`null` once closed); several may share one `Db`.
     conns: std.ArrayList(?*Db) = .empty,
 
@@ -70,10 +86,12 @@ pub const FileSqlDriver = struct {
         return .{ .allocator = allocator, .io = io, .base_dir = base_dir };
     }
 
-    /// Closes (and persists) every open connection, then frees the slot list.
+    /// Closes (and persists if dirty) every open connection, then frees the slot list.
     pub fn deinit(self: *FileSqlDriver) void {
-        for (self.conns.items, 0..) |c, i| if (c != null) closeImpl(self, @intCast(i));
+        self.mu.lockUncancelable(self.io);
+        for (self.conns.items, 0..) |c, i| if (c != null) self.closeLocked(@intCast(i));
         self.conns.deinit(self.allocator);
+        self.mu.unlock(self.io);
         self.* = undefined;
     }
 
@@ -95,17 +113,37 @@ pub const FileSqlDriver = struct {
 
     // ---- lifecycle -------------------------------------------------------------------------
 
+    fn findFreeSlot(self: *const FileSqlDriver) ?u32 {
+        for (self.conns.items, 0..) |slot, i| if (slot == null) return @intCast(i);
+        return null;
+    }
+
+    fn assignSlot(self: *FileSqlDriver, free_slot: ?u32, db: *Db) u32 {
+        if (free_slot) |idx| {
+            self.conns.items[idx] = db;
+            return idx;
+        }
+        self.conns.appendAssumeCapacity(db);
+        return @intCast(self.conns.items.len - 1);
+    }
+
     fn openImpl(ctx: ?*anyopaque, path: []const u8) SqlError!u32 {
         const self = cast(ctx);
         if (path.len == 0) return error.InvalidUrl;
-        try self.conns.ensureUnusedCapacity(self.allocator, 1);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const free_slot = self.findFreeSlot();
+        if (free_slot == null) try self.conns.ensureUnusedCapacity(self.allocator, 1);
+
         const memory = std.mem.eql(u8, path, ":memory:");
         if (!memory) for (self.conns.items) |slot| {
             const db = slot orelse continue;
             if (db.path != null and std.mem.eql(u8, db.path.?, path)) {
+                if (db.poisoned) return error.PersistFailed;
+                if (db.refs == std.math.maxInt(u32)) return error.QueryFailed;
                 db.refs += 1;
-                self.conns.appendAssumeCapacity(db);
-                return @intCast(self.conns.items.len - 1);
+                return self.assignSlot(free_slot, db);
             }
         };
         const db = try self.allocator.create(Db);
@@ -115,17 +153,25 @@ pub const FileSqlDriver = struct {
             db.path = try self.allocator.dupe(u8, path);
             try self.load(db);
         }
-        self.conns.appendAssumeCapacity(db);
-        return @intCast(self.conns.items.len - 1);
+        return self.assignSlot(free_slot, db);
     }
 
     fn closeImpl(ctx: ?*anyopaque, id: u32) void {
         const self = cast(ctx);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.closeLocked(id);
+    }
+
+    fn closeLocked(self: *FileSqlDriver, id: u32) void {
         const db = self.getDb(id) catch return;
         self.conns.items[id] = null;
         db.refs -= 1;
         if (db.refs > 0) return;
-        self.persist(db) catch {};
+        if (db.dirty and !db.poisoned) {
+            self.persist(db) catch {};
+            db.dirty = false;
+        }
         self.freeDb(db);
     }
 
@@ -137,6 +183,7 @@ pub const FileSqlDriver = struct {
     }
 
     fn freeTable(self: *FileSqlDriver, t: *Table) void {
+        t.rowid_index.deinit(self.allocator);
         for (t.rows.items) |row| self.freeRow(row);
         t.rows.deinit(self.allocator);
         for (t.columns) |c| self.allocator.free(c);
@@ -153,14 +200,23 @@ pub const FileSqlDriver = struct {
 
     fn executeImpl(ctx: ?*anyopaque, id: u32, query: []const u8, values: []const Value) SqlError!sql.ExecResult {
         const self = cast(ctx);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
         const db = try self.getDb(id);
+        if (db.poisoned) return error.PersistFailed;
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
-        const stmt = parser.parse(arena.allocator(), query) catch |e| return mapParse(e);
+        const a = arena.allocator();
+        const stmt = parser.parse(a, query) catch |e| return mapParse(e);
         const env: Env = .{ .params = values };
+        var mutated = false;
         const result: sql.ExecResult = switch (stmt) {
             .select => return .{},
-            .create => |c| try self.create(db, c.name, c.columns, c.if_not_exists),
+            .create => |c| blk: {
+                mutated = try self.create(db, c.name, c.columns, c.if_not_exists);
+                break :blk .{};
+            },
             .drop => |d| blk: {
                 const idx = db.find(d.name) orelse {
                     if (d.if_exists) return .{};
@@ -168,22 +224,61 @@ pub const FileSqlDriver = struct {
                 };
                 var t = db.tables.orderedRemove(idx);
                 self.freeTable(&t);
+                mutated = true;
                 break :blk .{};
             },
-            .insert => |s| try self.insert(db, s.name, s.columns, s.rows, env),
-            .update => |s| try self.update(db, s.name, s.sets, s.where, env),
-            .delete => |s| try self.delete(db, s.name, s.where, env),
+            .insert => |s| blk: {
+                const res = try self.insert(a, db, s.name, s.columns, s.rows, env);
+                mutated = res.rows_affected > 0;
+                break :blk res;
+            },
+            .update => |s| blk: {
+                const res = try self.update(a, db, s.name, s.sets, s.where, env);
+                mutated = res.rows_affected > 0;
+                break :blk res;
+            },
+            .delete => |s| blk: {
+                const res = try self.delete(a, db, s.name, s.where, env);
+                mutated = res.rows_affected > 0;
+                break :blk res;
+            },
         };
-        self.persist(db) catch |e| return switch (e) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => error.QueryFailed,
-        };
+        if (mutated) {
+            db.dirty = true;
+            self.persist(db) catch {
+                self.rollbackDb(db);
+                return error.PersistFailed;
+            };
+            db.dirty = false;
+        }
         return result;
     }
 
-    fn create(self: *FileSqlDriver, db: *Db, name: []const u8, defs: []const parser.ColumnDef, if_not_exists: bool) SqlError!sql.ExecResult {
+    fn rollbackDb(self: *FileSqlDriver, db: *Db) void {
+        if (db.path == null) {
+            for (db.tables.items) |*t| self.freeTable(t);
+            db.tables.clearRetainingCapacity();
+            db.dirty = false;
+            return;
+        }
+        var reloaded: Db = .{ .path = db.path };
+        self.load(&reloaded) catch {
+            for (reloaded.tables.items) |*t| self.freeTable(t);
+            reloaded.tables.deinit(self.allocator);
+            db.dirty = false;
+            db.poisoned = true;
+            return;
+        };
+        for (db.tables.items) |*t| self.freeTable(t);
+        db.tables.deinit(self.allocator);
+        db.tables = reloaded.tables;
+        db.dirty = false;
+        db.poisoned = false;
+    }
+
+    fn create(self: *FileSqlDriver, db: *Db, name: []const u8, defs: []const parser.ColumnDef, if_not_exists: bool) SqlError!bool {
         if (db.find(name) != null) {
-            if (if_not_exists) return .{};
+            if (if_not_exists) return false;
             return error.QueryFailed;
         }
         try db.tables.ensureUnusedCapacity(self.allocator, 1);
@@ -197,7 +292,7 @@ pub const FileSqlDriver = struct {
             if (d.rowid_alias and t.rowid_col == null) t.rowid_col = @intCast(i);
         }
         db.tables.appendAssumeCapacity(t);
-        return .{};
+        return true;
     }
 
     fn table(db: *Db, name: []const u8) SqlError!*Table {
@@ -205,13 +300,10 @@ pub const FileSqlDriver = struct {
         return &db.tables.items[idx];
     }
 
-    fn insert(self: *FileSqlDriver, db: *Db, name: []const u8, columns: ?[]const []const u8, rows: []const []const *const Expr, env: Env) SqlError!sql.ExecResult {
+    fn insert(self: *FileSqlDriver, a: Allocator, db: *Db, name: []const u8, columns: ?[]const []const u8, rows: []const []const *const Expr, env: Env) SqlError!sql.ExecResult {
         const t = try table(db, name);
-        // Map each supplied value to its target column index.
-        var arena: std.heap.ArenaAllocator = .init(self.allocator);
-        defer arena.deinit();
         const n = if (columns) |c| c.len else t.columns.len;
-        const targets = try arena.allocator().alloc(usize, n);
+        const targets = try a.alloc(usize, n);
         for (targets, 0..) |*dst, i| {
             dst.* = if (columns) |c| t.column(c[i]) orelse return error.QueryFailed else i;
             for (targets[0..i]) |prev| if (prev == dst.*) return error.QueryFailed;
@@ -220,6 +312,11 @@ pub const FileSqlDriver = struct {
         defer built.deinit(self.allocator);
         errdefer for (built.items) |r| self.freeRow(r);
         try built.ensureTotalCapacity(self.allocator, rows.len);
+
+        var seen_ids: std.AutoHashMapUnmanaged(i53, void) = .empty;
+        if (t.rowid_col != null and rows.len > 1) {
+            try seen_ids.ensureTotalCapacity(a, std.math.cast(u32, rows.len) orelse return error.OutOfMemory);
+        }
         var next_id = t.next_id;
         var last_id: i53 = 0;
         for (rows) |exprs| {
@@ -227,92 +324,131 @@ pub const FileSqlDriver = struct {
             const row = try self.allocator.alloc(Value, t.columns.len);
             @memset(row, .null);
             built.appendAssumeCapacity(row);
-            for (exprs, targets) |e, col| row[col] = try (try eval(e, env)).dupe(self.allocator);
+            for (exprs, targets) |e, col| {
+                const be = try sql_eval.bindExpr(a, e, &.{}, 0);
+                row[col] = try (try sql_eval.eval(be, env, 0)).dupe(self.allocator);
+            }
             var rid = next_id;
-            if (t.rowid_col) |rc| switch (row[rc]) {
-                .null => row[rc] = .{ .int = rid },
-                .int => |v| {
-                    rid = v;
-                    for (t.rows.items) |r| if (r[rc] == .int and r[rc].int == v) return error.QueryFailed;
-                    for (built.items[0 .. built.items.len - 1]) |r| if (r[rc].int == v) return error.QueryFailed;
-                },
-                else => return error.QueryFailed,
-            };
+            if (t.rowid_col) |rc| {
+                switch (row[rc]) {
+                    .null => row[rc] = .{ .int = rid },
+                    .int => |v| rid = v,
+                    else => return error.QueryFailed,
+                }
+                if (t.rowid_index.contains(rid) or (rows.len > 1 and seen_ids.contains(rid))) return error.QueryFailed;
+                if (rows.len > 1) seen_ids.putAssumeCapacity(rid, {});
+            }
             if (rid >= std.math.maxInt(i53)) return error.QueryFailed;
             next_id = @max(next_id, rid + 1);
             last_id = rid;
         }
-        try t.rows.appendSlice(self.allocator, built.items);
+        try t.rows.ensureUnusedCapacity(self.allocator, built.items.len);
+        if (t.rowid_col != null) {
+            try t.rowid_index.ensureUnusedCapacity(self.allocator, std.math.cast(u32, built.items.len) orelse return error.OutOfMemory);
+        }
+        const base = t.rows.items.len;
+        t.rows.appendSliceAssumeCapacity(built.items);
+        if (t.rowid_col) |rc| {
+            for (built.items, 0..) |row, i| t.rowid_index.putAssumeCapacity(row[rc].int, base + i);
+        }
         built.clearRetainingCapacity();
         t.next_id = next_id;
-        return .{ .rows_affected = @intCast(rows.len), .last_insert_id = last_id };
+        return .{ .rows_affected = std.math.cast(i53, rows.len) orelse return error.QueryFailed, .last_insert_id = last_id };
     }
 
-    fn update(self: *FileSqlDriver, db: *Db, name: []const u8, sets: []const parser.Assignment, where: ?*const Expr, env_in: Env) SqlError!sql.ExecResult {
+    fn update(self: *FileSqlDriver, a: Allocator, db: *Db, name: []const u8, sets: []const parser.Assignment, where: ?*const Expr, env_in: Env) SqlError!sql.ExecResult {
         const t = try table(db, name);
-        var arena: std.heap.ArenaAllocator = .init(self.allocator);
-        defer arena.deinit();
-        const targets = try arena.allocator().alloc(usize, sets.len);
-        for (sets, targets) |s, *dst| dst.* = t.column(s.column) orelse return error.QueryFailed;
-        // Phase 1: compute every new row (no mutation, so errors leave the table intact).
-        const Pending = struct { idx: usize, row: []Value };
-        var pending: std.ArrayList(Pending) = .empty;
-        defer pending.deinit(self.allocator);
-        errdefer for (pending.items) |p| self.freeRow(p.row);
+        const targets = try a.alloc(usize, sets.len);
+        const bound_sets = try a.alloc(*const BoundExpr, sets.len);
+        var updates_rowid = false;
+        var rowid_set_pos: usize = 0;
+        for (sets, targets, bound_sets, 0..) |s, *dst, *be, si| {
+            const col = t.column(s.column) orelse return error.QueryFailed;
+            dst.* = col;
+            be.* = try sql_eval.bindExpr(a, s.expr, t.columns, 0);
+            if (t.rowid_col) |rc| if (col == rc) {
+                updates_rowid = true;
+                rowid_set_pos = si;
+            };
+        }
+        const where_bound: ?*const BoundExpr = if (where) |w| try sql_eval.bindExpr(a, w, t.columns, 0) else null;
+
+        var matched: std.ArrayList(usize) = .empty;
+        var new_vals: std.ArrayList(Value) = .empty;
+        var committed = false;
+        errdefer if (!committed) for (new_vals.items) |v| v.free(self.allocator);
+
         for (t.rows.items, 0..) |old, idx| {
-            const env: Env = .{ .params = env_in.params, .table = t, .row = old };
-            if (where) |w| if (!truthy(try eval(w, env))) continue;
-            try pending.ensureUnusedCapacity(self.allocator, 1);
-            const row = try self.allocator.alloc(Value, old.len);
-            @memset(row, .null);
-            pending.appendAssumeCapacity(.{ .idx = idx, .row = row });
-            for (old, row, 0..) |v, *dst, col| {
-                const src = for (targets, sets) |tc, s| {
-                    if (tc == col) break try eval(s.expr, env);
-                } else v;
-                dst.* = try src.dupe(self.allocator);
-            }
-            if (t.rowid_col) |rc| if (row[rc] != .int) return error.QueryFailed;
-        }
-        // Verify INTEGER PRIMARY KEY uniqueness across updated and unchanged rows before mutating.
-        if (t.rowid_col) |rc| {
-            for (pending.items, 0..) |p, pi| {
-                const new_id = p.row[rc].int;
-                for (pending.items[0..pi]) |prev| {
-                    if (prev.row[rc].int == new_id) return error.QueryFailed;
-                }
-                for (t.rows.items, 0..) |existing, ridx| {
-                    const replaced = for (pending.items) |other| {
-                        if (other.idx == ridx) break true;
-                    } else false;
-                    if (!replaced and existing[rc] == .int and existing[rc].int == new_id) {
-                        return error.QueryFailed;
-                    }
-                }
+            const env: Env = .{ .params = env_in.params, .row = old };
+            if (where_bound) |w| if (!sql_eval.truthy(try sql_eval.eval(w, env, 0))) continue;
+            try matched.append(a, idx);
+            try new_vals.ensureUnusedCapacity(a, sets.len);
+            for (bound_sets, targets) |be, tc| {
+                const v = try sql_eval.eval(be, env, 0);
+                if (t.rowid_col) |rc| if (tc == rc and v != .int) return error.QueryFailed;
+                new_vals.appendAssumeCapacity(try v.dupe(self.allocator));
             }
         }
-        // Phase 2: commit.
-        for (pending.items) |p| {
-            self.freeRow(t.rows.items[p.idx]);
-            t.rows.items[p.idx] = p.row;
-            if (t.rowid_col) |rc| t.next_id = @max(t.next_id, p.row[rc].int +| 1);
+        if (matched.items.len == 0) return .{ .rows_affected = 0 };
+
+        if (updates_rowid) {
+            const rc = t.rowid_col.?;
+            const matched_u32 = std.math.cast(u32, matched.items.len) orelse return error.OutOfMemory;
+            var replaced_ids: std.AutoHashMapUnmanaged(i53, void) = .empty;
+            try replaced_ids.ensureTotalCapacity(a, matched_u32);
+            for (matched.items) |ridx| replaced_ids.putAssumeCapacity(t.rows.items[ridx][rc].int, {});
+            var new_ids: std.AutoHashMapUnmanaged(i53, void) = .empty;
+            try new_ids.ensureTotalCapacity(a, matched_u32);
+            for (0..matched.items.len) |k| {
+                const new_id = new_vals.items[k * sets.len + rowid_set_pos].int;
+                if (new_id >= std.math.maxInt(i53)) return error.QueryFailed;
+                if (new_ids.contains(new_id)) return error.QueryFailed;
+                if (t.rowid_index.contains(new_id) and !replaced_ids.contains(new_id)) return error.QueryFailed;
+                new_ids.putAssumeCapacity(new_id, {});
+            }
+            try t.rowid_index.ensureUnusedCapacity(self.allocator, matched_u32);
         }
-        const n = pending.items.len;
-        pending.clearRetainingCapacity();
-        return .{ .rows_affected = @intCast(n) };
+
+        committed = true;
+        if (updates_rowid) {
+            const rc = t.rowid_col.?;
+            for (matched.items) |ridx| _ = t.rowid_index.remove(t.rows.items[ridx][rc].int);
+        }
+        for (matched.items, 0..) |ridx, k| {
+            const row = t.rows.items[ridx];
+            const base = k * sets.len;
+            for (targets, 0..) |tc, j| {
+                row[tc].free(self.allocator);
+                row[tc] = new_vals.items[base + j];
+            }
+            if (updates_rowid) {
+                const new_id = row[t.rowid_col.?].int;
+                t.rowid_index.putAssumeCapacity(new_id, ridx);
+                t.next_id = @max(t.next_id, new_id +| 1);
+            }
+        }
+        return .{ .rows_affected = @intCast(matched.items.len) };
     }
 
-    fn delete(self: *FileSqlDriver, db: *Db, name: []const u8, where: ?*const Expr, env_in: Env) SqlError!sql.ExecResult {
+    fn delete(self: *FileSqlDriver, a: Allocator, db: *Db, name: []const u8, where: ?*const Expr, env_in: Env) SqlError!sql.ExecResult {
         const t = try table(db, name);
-        const doomed = try self.allocator.alloc(bool, t.rows.items.len);
-        defer self.allocator.free(doomed);
+        const where_bound: ?*const BoundExpr = if (where) |w| try sql_eval.bindExpr(a, w, t.columns, 0) else null;
+        const doomed = try a.alloc(bool, t.rows.items.len);
         for (t.rows.items, doomed) |row, *d| {
-            d.* = if (where) |w| truthy(try eval(w, .{ .params = env_in.params, .table = t, .row = row })) else true;
+            d.* = if (where_bound) |w| sql_eval.truthy(try sql_eval.eval(w, .{ .params = env_in.params, .row = row }, 0)) else true;
         }
         var kept: usize = 0;
-        for (t.rows.items, doomed) |row, d| {
-            if (d) self.freeRow(row) else {
+        for (t.rows.items, doomed, 0..) |row, d, orig_idx| {
+            if (d) {
+                if (t.rowid_col) |rc| _ = t.rowid_index.remove(row[rc].int);
+                self.freeRow(row);
+            } else {
                 t.rows.items[kept] = row;
+                if (kept != orig_idx) {
+                    if (t.rowid_col) |rc| if (t.rowid_index.getPtr(row[rc].int)) |ptr| {
+                        ptr.* = kept;
+                    };
+                }
                 kept += 1;
             }
         }
@@ -323,7 +459,11 @@ pub const FileSqlDriver = struct {
 
     fn selectImpl(ctx: ?*anyopaque, id: u32, allocator: Allocator, query: []const u8, values: []const Value) SqlError!sql.ResultSet {
         const self = cast(ctx);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
         const db = try self.getDb(id);
+        if (db.poisoned) return error.PersistFailed;
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -334,30 +474,51 @@ pub const FileSqlDriver = struct {
         const proj = try a.alloc(usize, if (s.columns) |c| c.len else t.columns.len);
         for (proj, 0..) |*dst, i| dst.* = if (s.columns) |c| t.column(c[i]) orelse return error.QueryFailed else i;
 
+        const where_bound: ?*const BoundExpr = if (s.where) |w| try sql_eval.bindExpr(a, w, t.columns, 0) else null;
+        const order_col: ?usize = if (s.order) |o| t.column(o.column) orelse return error.QueryFailed else null;
+        const const_env: Env = .{ .params = values };
+        const offset: usize = if (s.offset) |e| try sql_eval.count(try sql_eval.eval(try sql_eval.bindExpr(a, e, &.{}, 0), const_env, 0)) else 0;
+        const limit: ?usize = if (s.limit) |e| try sql_eval.count(try sql_eval.eval(try sql_eval.bindExpr(a, e, &.{}, 0), const_env, 0)) else null;
+        const stop_at: ?usize = if (order_col == null and limit != null) (if (limit.? == 0) @as(usize, 0) else offset +| limit.?) else null;
+
         var hits: std.ArrayList(usize) = .empty;
-        for (t.rows.items, 0..) |row, i| {
-            if (s.where) |w| if (!truthy(try eval(w, .{ .params = values, .table = t, .row = row }))) continue;
-            try hits.append(a, i);
+        var used_fast_path = false;
+        if (t.rowid_col) |rc| {
+            if (where_bound) |w| if (try sql_eval.matchRowidEq(w, rc, const_env)) |target| {
+                switch (target) {
+                    .int => |pk| {
+                        used_fast_path = true;
+                        if (t.rowid_index.get(pk)) |ri| try hits.append(a, ri);
+                    },
+                    .null, .text, .blob => used_fast_path = true,
+                    .float => {},
+                }
+            };
         }
-        if (s.order) |o| {
-            const col = t.column(o.column) orelse return error.QueryFailed;
+        if (!used_fast_path) {
+            for (t.rows.items, 0..) |row, i| {
+                if (stop_at) |cap| if (hits.items.len >= cap) break;
+                if (where_bound) |w| if (!sql_eval.truthy(try sql_eval.eval(w, .{ .params = values, .row = row }, 0))) continue;
+                try hits.append(a, i);
+            }
+        }
+        if (order_col) |col| {
             const SortCtx = struct {
                 rows: []const []Value,
                 col: usize,
                 desc: bool,
                 fn lessThan(c: @This(), x: usize, y: usize) bool {
-                    const ord = compare(c.rows[x][c.col], c.rows[y][c.col]);
+                    const ord = sql_eval.compare(c.rows[x][c.col], c.rows[y][c.col]);
                     if (ord == .eq) return x < y; // stable, deterministic
                     return if (c.desc) ord == .gt else ord == .lt;
                 }
             };
-            std.mem.sort(usize, hits.items, SortCtx{ .rows = t.rows.items, .col = col, .desc = o.desc }, SortCtx.lessThan);
+            std.mem.sort(usize, hits.items, SortCtx{ .rows = t.rows.items, .col = col, .desc = s.order.?.desc }, SortCtx.lessThan);
         }
-        const env: Env = .{ .params = values };
-        const offset: usize = if (s.offset) |e| try count(try eval(e, env)) else 0;
-        const limit: usize = if (s.limit) |e| try count(try eval(e, env)) else std.math.maxInt(usize);
         const start = @min(offset, hits.items.len);
-        const picked = hits.items[start..][0..@min(limit, hits.items.len - start)];
+        const avail = hits.items.len - start;
+        const take = if (limit) |lim| @min(lim, avail) else avail;
+        const picked = hits.items[start..][0..take];
 
         const cols = try allocator.alloc([]const u8, proj.len);
         @memset(cols, "");
@@ -395,7 +556,7 @@ pub const FileSqlDriver = struct {
             var t: Table = .{ .name = try self.allocator.dupe(u8, try r.take(try r.int(u32))), .columns = &.{} };
             errdefer self.freeTable(&t);
             const n_cols = try r.int(u32);
-            if (n_cols == 0 or n_cols > r.buf.len) return error.QueryFailed;
+            if (n_cols == 0 or n_cols > (r.buf.len - r.pos) / 4) return error.QueryFailed;
             const cols = try self.allocator.alloc([]u8, n_cols);
             @memset(cols, &.{});
             t.columns = cols;
@@ -405,9 +566,10 @@ pub const FileSqlDriver = struct {
             t.rowid_col = if (rc < 0) null else @intCast(rc);
             t.next_id = try r.int53();
             const n_rows = try r.int(u32);
-            if (n_rows > r.buf.len) return error.QueryFailed;
+            if (n_rows > (r.buf.len - r.pos) / n_cols) return error.QueryFailed;
             try t.rows.ensureTotalCapacity(self.allocator, n_rows);
-            for (0..n_rows) |_| {
+            if (t.rowid_col != null and n_rows > 0) try t.rowid_index.ensureTotalCapacity(self.allocator, n_rows);
+            for (0..n_rows) |ri| {
                 const row = try self.allocator.alloc(Value, n_cols);
                 @memset(row, .null);
                 t.rows.appendAssumeCapacity(row);
@@ -419,6 +581,11 @@ pub const FileSqlDriver = struct {
                     4 => .{ .blob = .init(try self.allocator.dupe(u8, try r.take(try r.int(u32)))) },
                     else => return error.QueryFailed,
                 };
+                if (t.rowid_col) |pk_col| {
+                    if (row[pk_col] != .int) return error.QueryFailed;
+                    if (t.rowid_index.contains(row[pk_col].int)) return error.QueryFailed;
+                    t.rowid_index.putAssumeCapacity(row[pk_col].int, ri);
+                }
             }
             db.tables.appendAssumeCapacity(t);
         }
@@ -427,46 +594,91 @@ pub const FileSqlDriver = struct {
 
     fn persist(self: *FileSqlDriver, db: *Db) !void {
         const path = db.path orelse return;
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(self.allocator);
-        const w: Writer = .{ .gpa = self.allocator, .out = &out };
-        try w.bytes(file_magic);
-        try w.int(u32, @intCast(db.tables.items.len));
-        for (db.tables.items) |t| {
-            try w.str(t.name);
-            try w.int(u32, @intCast(t.columns.len));
-            for (t.columns) |c| try w.str(c);
-            try w.int(i32, if (t.rowid_col) |rc| @intCast(rc) else -1);
-            try w.int(i64, t.next_id);
-            try w.int(u32, @intCast(t.rows.items.len));
-            for (t.rows.items) |row| for (row) |v| switch (v) {
-                .null => try w.int(u8, 0),
-                .int => |i| {
-                    try w.int(u8, 1);
-                    try w.int(i64, i);
-                },
-                .float => |f| {
-                    try w.int(u8, 2);
-                    try w.int(u64, @bitCast(f));
-                },
-                .text => |s| {
-                    try w.int(u8, 3);
-                    try w.str(s);
-                },
-                .blob => |b| {
-                    try w.int(u8, 4);
-                    try w.str(b.data);
-                },
-            };
-        }
         if (std.fs.path.dirname(path)) |dir| try self.base_dir.createDirPath(self.io, dir);
-        const tmp = try std.mem.concat(self.allocator, u8, &.{ path, ".tmp" });
-        defer self.allocator.free(tmp);
-        try self.base_dir.writeFile(self.io, .{ .sub_path = tmp, .data = out.items });
-        errdefer self.base_dir.deleteFile(self.io, tmp) catch {};
+
+        var tmp_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        var tmp_path: ?[]const u8 = null;
+        var file: Io.File = undefined;
+        var attempt: usize = 0;
+        while (attempt < 64) : (attempt += 1) {
+            const seq = self.temp_seq;
+            self.temp_seq +%= 1;
+            const candidate = std.fmt.bufPrint(&tmp_buf, "{s}.tmp.{d}", .{ path, seq }) catch return error.NameTooLong;
+            if (self.base_dir.createFile(self.io, candidate, .{ .exclusive = true, .truncate = true })) |created| {
+                tmp_path = candidate;
+                file = created;
+                break;
+            } else |err| switch (err) {
+                error.PathAlreadyExists => continue,
+                else => return err,
+            }
+        }
+        const tmp = tmp_path orelse return error.PathAlreadyExists;
+
+        var renamed = false;
+        errdefer if (!renamed) self.base_dir.deleteFile(self.io, tmp) catch {};
+        {
+            var file_closed = false;
+            errdefer if (!file_closed) file.close(self.io);
+
+            var buf: [8192]u8 = undefined;
+            var fw = file.writer(self.io, &buf);
+            try writeDb(.{ .out = &fw.interface }, db);
+            try fw.interface.flush();
+            try file.sync(self.io);
+            file.close(self.io);
+            file_closed = true;
+        }
         try self.base_dir.rename(tmp, self.base_dir, path, self.io);
+        renamed = true;
+        syncParentDir(self.base_dir, self.io, path);
     }
 };
+
+fn syncParentDir(base_dir: Io.Dir, io: Io, path: []const u8) void {
+    if (builtin.os.tag == .windows) return;
+    const parent_path = std.fs.path.dirname(path) orelse ".";
+    var parent_dir = base_dir.openDir(io, parent_path, .{ .iterate = true }) catch return;
+    defer parent_dir.close(io);
+    while (true) {
+        switch (std.posix.errno(std.posix.system.fsync(parent_dir.handle))) {
+            .INTR => continue,
+            else => return,
+        }
+    }
+}
+
+fn writeDb(w: BinWriter, db: *const Db) Io.Writer.Error!void {
+    try w.bytes(file_magic);
+    try w.int(u32, std.math.cast(u32, db.tables.items.len) orelse return error.WriteFailed);
+    for (db.tables.items) |t| {
+        try w.str(t.name);
+        try w.int(u32, std.math.cast(u32, t.columns.len) orelse return error.WriteFailed);
+        for (t.columns) |c| try w.str(c);
+        try w.int(i32, if (t.rowid_col) |rc| @intCast(rc) else -1);
+        try w.int(i64, t.next_id);
+        try w.int(u32, std.math.cast(u32, t.rows.items.len) orelse return error.WriteFailed);
+        for (t.rows.items) |row| for (row) |v| switch (v) {
+            .null => try w.int(u8, 0),
+            .int => |i| {
+                try w.int(u8, 1);
+                try w.int(i64, i);
+            },
+            .float => |f| {
+                try w.int(u8, 2);
+                try w.int(u64, @bitCast(f));
+            },
+            .text => |s| {
+                try w.int(u8, 3);
+                try w.str(s);
+            },
+            .blob => |b| {
+                try w.int(u8, 4);
+                try w.str(b.data);
+            },
+        };
+    }
+}
 
 const Reader = struct {
     buf: []const u8,
@@ -485,20 +697,19 @@ const Reader = struct {
     }
 };
 
-const Writer = struct {
-    gpa: Allocator,
-    out: *std.ArrayList(u8),
+const BinWriter = struct {
+    out: *Io.Writer,
 
-    fn bytes(w: Writer, b: []const u8) Allocator.Error!void {
-        try w.out.appendSlice(w.gpa, b);
+    fn bytes(w: BinWriter, b: []const u8) Io.Writer.Error!void {
+        try w.out.writeAll(b);
     }
-    fn int(w: Writer, comptime T: type, v: T) Allocator.Error!void {
+    fn int(w: BinWriter, comptime T: type, v: T) Io.Writer.Error!void {
         var buf: [@sizeOf(T)]u8 = undefined;
         std.mem.writeInt(T, &buf, v, .little);
         try w.bytes(&buf);
     }
-    fn str(w: Writer, s: []const u8) Allocator.Error!void {
-        try w.int(u32, @intCast(s.len));
+    fn str(w: BinWriter, s: []const u8) Io.Writer.Error!void {
+        try w.int(u32, std.math.cast(u32, s.len) orelse return error.WriteFailed);
         try w.bytes(s);
     }
 };
@@ -510,172 +721,6 @@ fn mapParse(e: parser.ParseError) SqlError {
     };
 }
 
-// ---- expression evaluation -----------------------------------------------------------------
-
-const Env = struct {
-    params: []const Value,
-    table: ?*const Table = null,
-    row: []const Value = &.{},
-};
-
-const true_v: Value = .{ .int = 1 };
-const false_v: Value = .{ .int = 0 };
-
-fn boolV(b: bool) Value {
-    return if (b) true_v else false_v;
-}
-
-fn truthy(v: Value) bool {
-    return switch (v) {
-        .int => |i| i != 0,
-        .float => |f| f != 0,
-        else => false,
-    };
-}
-
-fn count(v: Value) SqlError!usize {
-    if (v != .int or v.int < 0) return error.QueryFailed;
-    return @intCast(v.int);
-}
-
-fn rank(v: Value) u8 {
-    return switch (v) {
-        .null => 0,
-        .int, .float => 1,
-        .text => 2,
-        .blob => 3,
-    };
-}
-
-/// SQLite-style total order: NULL < numbers < text < blob.
-fn compare(a: Value, b: Value) std.math.Order {
-    const ra = rank(a);
-    const rb = rank(b);
-    if (ra != rb) return std.math.order(ra, rb);
-    return switch (a) {
-        .null => .eq,
-        .int => |x| switch (b) {
-            .int => |y| std.math.order(x, y),
-            else => std.math.order(@as(f64, @floatFromInt(x)), b.float),
-        },
-        .float => |x| std.math.order(x, switch (b) {
-            .int => |y| @as(f64, @floatFromInt(y)),
-            else => b.float,
-        }),
-        .text => |x| std.mem.order(u8, x, b.text),
-        .blob => |x| std.mem.order(u8, x.data, b.blob.data),
-    };
-}
-
-fn eval(e: *const Expr, env: Env) SqlError!Value {
-    switch (e.*) {
-        .literal => |v| return v,
-        .param => |i| return if (i < env.params.len) env.params[i] else error.QueryFailed,
-        .column => |name| {
-            const t = env.table orelse return error.QueryFailed;
-            return env.row[t.column(name) orelse return error.QueryFailed];
-        },
-        .not => |inner| {
-            const v = try eval(inner, env);
-            return if (v == .null) .null else boolV(!truthy(v));
-        },
-        .and_ => |p| {
-            const l = try eval(p[0], env);
-            const r = try eval(p[1], env);
-            if ((l != .null and !truthy(l)) or (r != .null and !truthy(r))) return false_v;
-            return if (l == .null or r == .null) .null else true_v;
-        },
-        .or_ => |p| {
-            const l = try eval(p[0], env);
-            const r = try eval(p[1], env);
-            if (truthy(l) or truthy(r)) return true_v;
-            return if (l == .null or r == .null) .null else false_v;
-        },
-        .cmp => |c| {
-            const l = try eval(c.l, env);
-            const r = try eval(c.r, env);
-            if (l == .null or r == .null) return .null;
-            const o = compare(l, r);
-            return boolV(switch (c.op) {
-                .eq => o == .eq,
-                .ne => o != .eq,
-                .lt => o == .lt,
-                .le => o != .gt,
-                .gt => o == .gt,
-                .ge => o != .lt,
-            });
-        },
-        .is_null => |n| return boolV(((try eval(n.e, env)) == .null) != n.negate),
-        .like => |l| {
-            var b1: [32]u8 = undefined;
-            var b2: [32]u8 = undefined;
-            const s = try likeText(try eval(l.e, env), &b1) orelse return .null;
-            const p = try likeText(try eval(l.pattern, env), &b2) orelse return .null;
-            return boolV((try like(s, p)) != l.negate);
-        },
-    }
-}
-
-fn likeText(v: Value, buf: []u8) SqlError!?[]const u8 {
-    return switch (v) {
-        .null => null,
-        .text => |t| t,
-        .int => |i| std.fmt.bufPrint(buf, "{d}", .{i}) catch unreachable,
-        .float => |f| std.fmt.bufPrint(buf, "{d}", .{f}) catch error.QueryFailed,
-        .blob => |b| b.data,
-    };
-}
-
-/// ASCII case-insensitive `LIKE` with `%` / `_`. Iterative single-backtrack matcher:
-/// O(len(s) * len(p)) worst case, additionally capped at `like_step_limit` steps.
-pub fn like(s: []const u8, p: []const u8) SqlError!bool {
-    var si: usize = 0;
-    var pi: usize = 0;
-    var star: ?usize = null;
-    var mark: usize = 0;
-    var steps: usize = 0;
-    while (si < s.len) {
-        steps += 1;
-        if (steps > like_step_limit) return error.QueryFailed;
-        if (pi < p.len and p[pi] == '%') {
-            star = pi;
-            pi += 1;
-            mark = si;
-        } else if (pi < p.len and (p[pi] == '_' or std.ascii.toLower(p[pi]) == std.ascii.toLower(s[si]))) {
-            pi += 1;
-            si += 1;
-        } else if (star) |st| {
-            pi = st + 1;
-            mark += 1;
-            si = mark;
-        } else return false;
-    }
-    while (pi < p.len and p[pi] == '%') pi += 1;
-    return pi == p.len;
-}
-
-test "like: wildcards, case folding, anchoring and the step budget" {
-    const t = std.testing;
-    try t.expect(try like("Hello World", "hello%"));
-    try t.expect(try like("Hello World", "%WORLD"));
-    try t.expect(try like("abc", "a_c"));
-    try t.expect(try like("", "%"));
-    try t.expect(!try like("abc", "ab"));
-    try t.expect(!try like("abc", "a_"));
-    try t.expect(try like("a%b", "a%b"));
-    var hay: [2500]u8 = undefined;
-    @memset(&hay, 'a');
-    var pat: [1002]u8 = undefined;
-    pat[0] = '%';
-    @memset(pat[1..1001], 'a');
-    pat[1001] = 'b';
-    try t.expectError(error.QueryFailed, like(&hay, &pat));
-}
-
-test "compare: SQLite ordering across types" {
-    const t = std.testing;
-    try t.expectEqual(std.math.Order.lt, compare(.null, .{ .int = 0 }));
-    try t.expectEqual(std.math.Order.eq, compare(.{ .int = 2 }, .{ .float = 2.0 }));
-    try t.expectEqual(std.math.Order.lt, compare(.{ .float = 9e9 }, .{ .text = "" }));
-    try t.expectEqual(std.math.Order.gt, compare(.{ .text = "b" }, .{ .text = "a" }));
+test {
+    _ = sql_eval;
 }

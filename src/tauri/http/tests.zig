@@ -3,6 +3,7 @@
 const std = @import("std");
 const testing = std.testing;
 const rpc = @import("zts_rpc");
+const acl = @import("../acl.zig");
 const http = @import("mod.zig");
 
 const Route = struct {
@@ -22,6 +23,23 @@ const Mock = struct {
     last_method: [8]u8 = undefined,
     last_method_len: usize = 0,
     streams: [8]Stream = undefined,
+    calls: [8]SentCall = undefined,
+    call_count: usize = 0,
+
+    const SentCall = struct {
+        url_len: usize = 0,
+        url_buf: [128]u8 = undefined,
+        header_count: usize = 0,
+        header_names: [8][32]u8 = undefined,
+        header_name_lens: [8]usize = undefined,
+
+        fn hasHeader(self: *const SentCall, name: []const u8) bool {
+            for (0..self.header_count) |i| {
+                if (std.ascii.eqlIgnoreCase(self.header_names[i][0..self.header_name_lens[i]], name)) return true;
+            }
+            return false;
+        }
+    };
 
     const Stream = struct { mock: *Mock, route: *const Route, next: usize = 0 };
 
@@ -34,6 +52,21 @@ const Mock = struct {
         self.sent += 1;
         self.last_method_len = req.method.len;
         @memcpy(self.last_method[0..req.method.len], req.method);
+        if (self.call_count < self.calls.len) {
+            var c = &self.calls[self.call_count];
+            c.* = .{};
+            const ulen = @min(req.url.len, c.url_buf.len);
+            @memcpy(c.url_buf[0..ulen], req.url[0..ulen]);
+            c.url_len = ulen;
+            for (req.headers) |h| {
+                if (c.header_count >= c.header_names.len) break;
+                const nlen = @min(h.name.len, c.header_names[c.header_count].len);
+                @memcpy(c.header_names[c.header_count][0..nlen], h.name[0..nlen]);
+                c.header_name_lens[c.header_count] = nlen;
+                c.header_count += 1;
+            }
+            self.call_count += 1;
+        }
         for (self.routes) |*r| {
             if (!std.mem.eql(u8, r.url, req.url)) continue;
             if (r.send_error) |e| return e;
@@ -503,4 +536,239 @@ test "M6-44: concurrent readBody and closeBody serialize body access and close e
         try testing.expectEqual(@as(usize, 1), c.load(.acquire));
     }
     try testing.expectEqual(@as(u32, 0), state.openHandles());
+}
+
+test "M6-37: HttpCommands.fetch and redirect hops enforce acl.scopeAllowsUrl" {
+    const routes = [_]Route{
+        .{ .url = "https://a.example.com/redir", .status = 302, .headers = &.{.{ .name = "Location", .value = "https://evil.example.com/steal" }} },
+        .{ .url = "https://evil.example.com/steal", .chunks = &.{"stolen"} },
+        .{ .url = "https://a.example.com/only-fetch", .chunks = &.{"ok"} },
+    };
+    var mock: Mock = .{ .routes = &routes };
+    var state = http.HttpState.init(testing.allocator, testing.io, mock.transport(), allow_all);
+    defer state.deinit();
+
+    var policy = try acl.Policy.init(testing.allocator, .{
+        .files = &.{.{
+            .file_name = "http.json",
+            .json =
+            \\{"identifier":"http-cap","windows":["main"],"permissions":[
+            \\  {"identifier":"http:allow-fetch","allow":[{"url":"https://a.example.com/**"}],"deny":[{"url":"https://a.example.com/secret/**"}]},
+            \\  {"identifier":"http:allow-fetch-send","allow":[{"url":"https://a.example.com/**"}],"deny":[{"url":"https://a.example.com/only-fetch"}]}
+            \\]}
+            ,
+        }},
+    });
+    defer policy.deinit();
+
+    var f_fetch: Fixture = undefined;
+    f_fetch.init();
+    defer f_fetch.arena.deinit();
+    f_fetch.ctx.origin = "tauri://localhost";
+    try testing.expect(policy.authorizeCall(&f_fetch.ctx, "plugin:http|fetch", "main"));
+
+    var f_send: Fixture = undefined;
+    f_send.init();
+    defer f_send.arena.deinit();
+    f_send.ctx.origin = "tauri://localhost";
+    try testing.expect(policy.authorizeCall(&f_send.ctx, "plugin:http|fetch_send", "main"));
+
+    const C = http.HttpCommands;
+    try testing.expectError(error.UrlNotAllowed, C.fetch(&f_fetch.ctx, &state, .{ .client_config = cfg("https://other.example.com/x") }));
+    try testing.expectError(error.UrlNotAllowed, C.fetch(&f_fetch.ctx, &state, .{ .client_config = cfg("https://a.example.com/secret/k") }));
+    try testing.expectEqual(@as(usize, 0), mock.sent);
+
+    const rid_only = try C.fetch(&f_fetch.ctx, &state, .{ .client_config = cfg("https://a.example.com/only-fetch") });
+    try testing.expectError(error.UrlNotAllowed, C.fetch_send(&f_send.ctx, &state, .{ .rid = rid_only }));
+    try testing.expectEqual(@as(usize, 0), mock.sent);
+
+    const rid_redir = try C.fetch(&f_fetch.ctx, &state, .{ .client_config = cfg("https://a.example.com/redir") });
+    try testing.expectError(error.UrlNotAllowed, C.fetch_send(&f_send.ctx, &state, .{ .rid = rid_redir }));
+    try testing.expectEqual(@as(usize, 1), mock.sent);
+    try testing.expectEqual(@as(usize, 0), mock.open_bodies);
+    try testing.expectEqual(@as(u32, 0), state.openHandles());
+}
+
+fn crossOriginOomScenario(alloc: std.mem.Allocator, mock: *Mock) !void {
+    mock.call_count = 0;
+    var state = http.HttpState.init(alloc, testing.io, mock.transport(), allow_all);
+    defer state.deinit();
+    const rid = try state.createRequest(.{
+        .url = "https://a.com/start",
+        .headers = &.{ &.{ "Authorization", "Bearer s" }, &.{ "Cookie", "c=1" }, &.{ "X-Safe", "ok" } },
+    });
+    var final_url: []u8 = &.{};
+    const resp = try state.send(rid, &final_url);
+    alloc.free(final_url);
+    resp.body.close();
+}
+
+test "M6-37: cross-origin redirect strips sensitive headers and keeps safe ones" {
+    const routes = [_]Route{
+        .{ .url = "https://a.com/start", .status = 302, .headers = &.{.{ .name = "Location", .value = "https://a.com/same" }} },
+        .{ .url = "https://a.com/same", .status = 302, .headers = &.{.{ .name = "Location", .value = "https://b.com/cross" }} },
+        .{ .url = "https://b.com/cross", .status = 302, .headers = &.{.{ .name = "Location", .value = "https://a.com/back" }} },
+        .{ .url = "https://a.com/back", .chunks = &.{"done"} },
+    };
+    var mock: Mock = .{ .routes = &routes };
+    var state = http.HttpState.init(testing.allocator, testing.io, mock.transport(), allow_all);
+    defer state.deinit();
+    var f: Fixture = undefined;
+    f.init();
+    defer f.arena.deinit();
+
+    const C = http.HttpCommands;
+    const rid = try C.fetch(&f.ctx, &state, .{ .client_config = .{
+        .url = "https://a.com/start",
+        .headers = &.{
+            &.{ "Authorization", "Bearer secret" },
+            &.{ "proxy-authorization", "Basic xyz" },
+            &.{ "cOoKiE", "sid=42" },
+            &.{ "X-Safe", "keep" },
+        },
+    } });
+    const head = try C.fetch_send(&f.ctx, &state, .{ .rid = rid });
+    try C.fetch_cancel_body(&f.ctx, &state, .{ .rid = head.rid });
+
+    try testing.expectEqual(@as(usize, 4), mock.call_count);
+    for (0..2) |hop| {
+        for ([_][]const u8{ "Authorization", "Proxy-Authorization", "Cookie", "X-Safe" }) |hdr| {
+            try testing.expect(mock.calls[hop].hasHeader(hdr));
+        }
+    }
+    for (2..4) |hop| {
+        for ([_][]const u8{ "Authorization", "Proxy-Authorization", "Cookie" }) |hdr| {
+            try testing.expect(!mock.calls[hop].hasHeader(hdr));
+        }
+        try testing.expect(mock.calls[hop].hasHeader("X-Safe"));
+        try testing.expectEqual(@as(usize, 1), mock.calls[hop].header_count);
+    }
+
+    // All-sensitive header list also drops to empty without leaks.
+    mock.call_count = 0;
+    const rid2 = try C.fetch(&f.ctx, &state, .{ .client_config = .{
+        .url = "https://a.com/same",
+        .headers = &.{&.{ "Authorization", "Bearer only" }},
+    } });
+    const head2 = try C.fetch_send(&f.ctx, &state, .{ .rid = rid2 });
+    try C.fetch_cancel_body(&f.ctx, &state, .{ .rid = head2.rid });
+    try testing.expectEqual(@as(usize, 1), mock.calls[0].header_count);
+    try testing.expectEqual(@as(usize, 0), mock.calls[1].header_count);
+
+    try testing.checkAllAllocationFailures(testing.allocator, crossOriginOomScenario, .{&mock});
+    try testing.expectEqual(@as(usize, 0), mock.open_bodies);
+    try testing.expectEqual(@as(u32, 0), state.openHandles());
+}
+
+test "M6-37: Body.VTable.cancel unblocks readBody and active_ops defers close until cancel exits" {
+    const CancelHarness = struct {
+        const Self = @This();
+        read_entered: std.atomic.Value(bool) = .init(false),
+        cancel_entered: std.atomic.Value(bool) = .init(false),
+        cancel_release: std.atomic.Value(bool),
+        cancelled: std.atomic.Value(bool) = .init(false),
+        cancel_count: std.atomic.Value(usize) = .init(0),
+        close_count: std.atomic.Value(usize) = .init(0),
+        hold_cancel: bool,
+        magic: u64 = 0xDEAD_BEEF_CAFE_0094,
+        state: http.HttpState,
+        rid: u53 = 0,
+        read_result: http.HttpError!usize = 0,
+        close_result: http.HttpError!void = {},
+
+        const vtable: http.Body.VTable = .{ .read = read, .close = close, .cancel = cancel };
+
+        fn init(hold_cancel: bool) !*Self {
+            const h = try testing.allocator.create(Self);
+            errdefer testing.allocator.destroy(h);
+            h.* = .{
+                .cancel_release = .init(!hold_cancel),
+                .hold_cancel = hold_cancel,
+                .state = http.HttpState.init(testing.allocator, testing.io, null, allow_all),
+            };
+            errdefer h.state.deinit();
+            h.rid = try h.state.storeBody(.{ .status = 200, .body = .{ .ctx = h, .vtable = &vtable } });
+            return h;
+        }
+
+        fn deinit(self: *Self) void {
+            self.state.deinit();
+            testing.allocator.destroy(self);
+        }
+
+        fn read(ctx: ?*anyopaque, _: []u8) http.TransportError!usize {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            self.read_entered.store(true, .release);
+            while (!self.cancelled.load(.acquire)) std.Thread.yield() catch {};
+            if (self.magic != 0xDEAD_BEEF_CAFE_0094) @panic("UAF in CancelBody.read");
+            return error.Cancelled;
+        }
+
+        fn cancel(ctx: ?*anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            if (self.magic != 0xDEAD_BEEF_CAFE_0094) @panic("UAF in CancelBody.cancel");
+            _ = self.cancel_count.fetchAdd(1, .acq_rel);
+            self.cancelled.store(true, .release);
+            self.cancel_entered.store(true, .release);
+            if (self.hold_cancel) while (!self.cancel_release.load(.acquire)) std.Thread.yield() catch {};
+            if (self.magic != 0xDEAD_BEEF_CAFE_0094) @panic("UAF after CancelBody.cancel wait");
+        }
+
+        fn close(ctx: ?*anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            if (self.magic != 0xDEAD_BEEF_CAFE_0094) @panic("double-free or UAF in CancelBody.close");
+            self.magic = 0;
+            _ = self.close_count.fetchAdd(1, .acq_rel);
+        }
+
+        fn runReader(self: *Self) void {
+            var buf: [16]u8 = undefined;
+            self.read_result = self.state.readBody(self.rid, &buf);
+        }
+
+        fn runCloser(self: *Self) void {
+            self.close_result = self.state.closeBody(self.rid);
+        }
+    };
+
+    // Case 1: closeBody triggers Body.VTable.cancel to unblock readBody cleanly.
+    {
+        const h = try CancelHarness.init(false);
+        defer h.deinit();
+        const t = try std.Thread.spawn(.{}, CancelHarness.runReader, .{h});
+        while (!h.read_entered.load(.acquire)) std.Thread.yield() catch {};
+
+        try h.state.closeBody(h.rid);
+        try testing.expectError(error.BadResourceId, h.state.closeBody(h.rid));
+        t.join();
+
+        try testing.expectError(error.Cancelled, h.read_result);
+        try testing.expectEqual(@as(usize, 1), h.cancel_count.load(.acquire));
+        try testing.expectEqual(@as(usize, 1), h.close_count.load(.acquire));
+        try testing.expectEqual(@as(u32, 0), h.state.openHandles());
+    }
+
+    // Case 2: readBody finishes BEFORE cancel returns -> active_ops defers close() until cancel finishes.
+    {
+        const h = try CancelHarness.init(true);
+        defer h.deinit();
+        const rt = try std.Thread.spawn(.{}, CancelHarness.runReader, .{h});
+        while (!h.read_entered.load(.acquire)) std.Thread.yield() catch {};
+
+        const ct = try std.Thread.spawn(.{}, CancelHarness.runCloser, .{h});
+        rt.join();
+        while (!h.cancel_entered.load(.acquire)) std.Thread.yield() catch {};
+
+        // readBody has already exited, yet close() must NOT have fired while cancel() is active.
+        try testing.expectEqual(@as(usize, 0), h.close_count.load(.acquire));
+
+        h.cancel_release.store(true, .release);
+        ct.join();
+
+        try h.close_result;
+        try testing.expectError(error.Cancelled, h.read_result);
+        try testing.expectEqual(@as(usize, 1), h.cancel_count.load(.acquire));
+        try testing.expectEqual(@as(usize, 1), h.close_count.load(.acquire));
+        try testing.expectEqual(@as(u32, 0), h.state.openHandles());
+    }
 }

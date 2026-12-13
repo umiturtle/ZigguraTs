@@ -14,6 +14,7 @@ const Allocator = std.mem.Allocator;
 
 const core = @import("zts_core");
 const rpc = @import("zts_rpc");
+const acl = @import("../acl.zig");
 
 /// URL scope, SSRF guard and method/header validation.
 pub const scope = @import("scope.zig");
@@ -48,6 +49,8 @@ pub const TransportError = error{
     Cancelled,
     /// The peer sent something that is not valid HTTP.
     ProtocolError,
+    /// The resolved target IP is loopback, private, link-local, or otherwise reserved.
+    PrivateAddressBlocked,
 };
 
 /// Every error `plugin:http` commands return.
@@ -89,6 +92,8 @@ pub const Body = struct {
         read: *const fn (ctx: ?*anyopaque, buf: []u8) TransportError!usize,
         /// Releases the body and everything it owns (status text and headers included).
         close: *const fn (ctx: ?*anyopaque) void,
+        /// Best-effort non-blocking cancellation hook invoked while a read is in flight.
+        cancel: ?*const fn (ctx: ?*anyopaque) void = null,
     };
 
     /// Reads the next chunk into `buf`.
@@ -99,6 +104,11 @@ pub const Body = struct {
     /// Releases the body.
     pub fn close(self: Body) void {
         self.vtable.close(self.ctx);
+    }
+
+    /// Best-effort cancellation of an in-flight read; no-op when unsupported.
+    pub fn cancel(self: Body) void {
+        if (self.vtable.cancel) |cancel_fn| cancel_fn(self.ctx);
     }
 };
 
@@ -159,6 +169,7 @@ const BodyEntry = struct {
     read_total: usize = 0,
     in_flight: bool = false,
     closing: bool = false,
+    active_ops: u32 = 0,
 };
 
 const RequestHandle = core.Handle(.http_request);
@@ -255,16 +266,35 @@ pub const HttpState = struct {
     /// `out_url` (allocated with `self.allocator`) and must close the returned body via `storeBody`
     /// or `Body.close`.
     pub fn send(self: *HttpState, rid: u53, out_url: *[]u8) HttpError!Response {
+        return self.sendChecked(rid, out_url, null);
+    }
+
+    /// Like `send`, additionally enforcing `acl.scopeAllowsUrl(ctx, ...)` on the initial URL and
+    /// every redirect hop, and stripping `Authorization`, `Proxy-Authorization`, and `Cookie`
+    /// headers when a redirect crosses origins.
+    pub fn sendChecked(self: *HttpState, rid: u53, out_url: *[]u8, ctx: ?*const rpc.Ctx) HttpError!Response {
         const transport = self.transport orelse return error.Unsupported;
         var req = try self.takeRequest(rid);
         defer req.deinit(self.allocator);
         var url = try self.allocator.dupe(u8, req.url);
         errdefer self.allocator.free(url);
+        if (ctx) |c| {
+            if (!acl.scopeAllowsUrl(c, url)) return error.UrlNotAllowed;
+        }
+        var current_headers: []const Header = req.headers;
+        var owned_headers: ?[]Header = null;
+        defer if (owned_headers) |oh| self.allocator.free(oh);
         var method: []const u8 = req.method;
         var body: []const u8 = req.body;
         var hops: u8 = 0;
         while (true) {
-            const wire: Request = .{ .method = method, .url = url, .headers = req.headers, .body = body, .timeout_ms = req.timeout_ms };
+            const wire: Request = .{
+                .method = method,
+                .url = url,
+                .headers = current_headers,
+                .body = body,
+                .timeout_ms = req.timeout_ms,
+            };
             const resp = try transport.vtable.send(transport.ctx, &wire);
             const is_redirect = switch (resp.status) {
                 301, 302, 303, 307, 308 => true,
@@ -281,6 +311,12 @@ pub const HttpState = struct {
             var buf: [scope.max_url_len]u8 = undefined;
             const next = try scope.resolveLocation(&buf, url, location.?);
             try self.scope.checkRedirect(url, next);
+            if (ctx) |c| {
+                if (!acl.scopeAllowsUrl(c, next)) return error.UrlNotAllowed;
+            }
+            if (!scope.isSameOrigin(url, next)) {
+                try stripSensitiveHeaders(self.allocator, &current_headers, &owned_headers);
+            }
             const next_owned = try self.allocator.dupe(u8, next);
             self.allocator.free(url);
             url = next_owned;
@@ -326,6 +362,7 @@ pub const HttpState = struct {
                 }
                 if (!entry.in_flight) {
                     entry.in_flight = true;
+                    entry.active_ops += 1;
                     const body = entry.body;
                     self.mu.unlock(self.io);
                     break :blk body;
@@ -339,34 +376,37 @@ pub const HttpState = struct {
         self.mu.lockUncancelable(self.io);
         const entry = self.bodies.getPtr(h).?;
         entry.in_flight = false;
+        entry.active_ops -= 1;
+
+        var result: HttpError!usize = undefined;
+        var finish = false;
         if (read_res) |n| {
             if (entry.closing) {
-                _ = self.bodies.release(h) catch {};
-                self.cond.broadcast(self.io);
-                self.mu.unlock(self.io);
-                b.close();
-                return error.BadResourceId;
+                result = error.BadResourceId;
+                finish = true;
+            } else {
+                entry.read_total = std.math.add(usize, entry.read_total, n) catch std.math.maxInt(usize);
+                if (entry.read_total > self.scope.max_response_bytes) {
+                    result = error.ResponseTooLarge;
+                    finish = true;
+                } else {
+                    result = n;
+                    finish = (n == 0);
+                }
             }
-            entry.read_total = std.math.add(usize, entry.read_total, n) catch std.math.maxInt(usize);
-            const too_large = entry.read_total > self.scope.max_response_bytes;
-            if (n == 0 or too_large) {
-                _ = self.bodies.release(h) catch {};
-                self.cond.broadcast(self.io);
-                self.mu.unlock(self.io);
-                b.close();
-                if (too_large) return error.ResponseTooLarge;
-                return n;
-            }
-            self.cond.broadcast(self.io);
-            self.mu.unlock(self.io);
-            return n;
         } else |err| {
-            _ = self.bodies.release(h) catch {};
-            self.cond.broadcast(self.io);
-            self.mu.unlock(self.io);
-            b.close();
-            return err;
+            result = err;
+            finish = true;
         }
+
+        if (finish) entry.closing = true;
+        const should_close = entry.closing and entry.active_ops == 0;
+        if (should_close) _ = self.bodies.release(h) catch {};
+        self.cond.broadcast(self.io);
+        self.mu.unlock(self.io);
+
+        if (should_close) b.close();
+        return result;
     }
 
     /// Closes body `rid` and releases its handle.
@@ -381,21 +421,69 @@ pub const HttpState = struct {
             self.mu.unlock(self.io);
             return error.BadResourceId;
         }
-        if (entry.in_flight) {
-            entry.closing = true;
+        entry.closing = true;
+        const b = entry.body;
+        if (entry.active_ops == 0) {
+            _ = self.bodies.release(h) catch {};
+            self.cond.broadcast(self.io);
+            self.mu.unlock(self.io);
+            b.close();
+            return;
+        }
+        if (b.vtable.cancel == null) {
             self.cond.broadcast(self.io);
             self.mu.unlock(self.io);
             return;
         }
-        const released = self.bodies.release(h) catch {
-            self.mu.unlock(self.io);
-            return error.BadResourceId;
-        };
+        entry.active_ops += 1;
         self.cond.broadcast(self.io);
         self.mu.unlock(self.io);
-        released.body.close();
+
+        b.cancel();
+
+        self.mu.lockUncancelable(self.io);
+        const post = self.bodies.getPtr(h).?;
+        post.active_ops -= 1;
+        const should_close = post.active_ops == 0;
+        if (should_close) _ = self.bodies.release(h) catch {};
+        self.cond.broadcast(self.io);
+        self.mu.unlock(self.io);
+        if (should_close) b.close();
     }
 };
+
+fn isSensitiveRedirectHeader(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, "authorization") or
+        std.ascii.eqlIgnoreCase(name, "proxy-authorization") or
+        std.ascii.eqlIgnoreCase(name, "cookie");
+}
+
+fn stripSensitiveHeaders(
+    allocator: Allocator,
+    current_headers: *[]const Header,
+    owned_headers: *?[]Header,
+) Allocator.Error!void {
+    if (owned_headers.* != null or current_headers.*.len == 0) return;
+    var keep_count: usize = 0;
+    for (current_headers.*) |h| {
+        if (!isSensitiveRedirectHeader(h.name)) keep_count += 1;
+    }
+    if (keep_count == current_headers.*.len) return;
+    if (keep_count == 0) {
+        current_headers.* = &.{};
+        return;
+    }
+    const filtered = try allocator.alloc(Header, keep_count);
+    var idx: usize = 0;
+    for (current_headers.*) |h| {
+        if (!isSensitiveRedirectHeader(h.name)) {
+            filtered[idx] = h;
+            idx += 1;
+        }
+    }
+    owned_headers.* = filtered;
+    current_headers.* = filtered;
+}
 
 fn mapPool(err: anyerror) HttpError {
     return if (err == error.OutOfMemory) error.OutOfMemory else error.BadResourceId;
@@ -445,14 +533,15 @@ pub const HttpCommands = struct {
     pub const RpcState = HttpState;
 
     /// Validates the request against the scope and returns a request `rid`.
-    pub fn fetch(_: *rpc.Ctx, state: *HttpState, args: struct { client_config: ClientConfig }) HttpError!u53 {
+    pub fn fetch(ctx: *rpc.Ctx, state: *HttpState, args: struct { client_config: ClientConfig }) HttpError!u53 {
+        if (!acl.scopeAllowsUrl(ctx, args.client_config.url)) return error.UrlNotAllowed;
         return state.createRequest(args.client_config);
     }
 
     /// Sends request `rid` and returns the response head plus a body `rid`.
     pub fn fetch_send(ctx: *rpc.Ctx, state: *HttpState, args: struct { rid: u53 }) HttpError!FetchSendResponse {
         var url: []u8 = &.{};
-        const resp = try state.send(args.rid, &url);
+        const resp = try state.sendChecked(args.rid, &url, ctx);
         defer state.allocator.free(url);
         const copy = copyHead(ctx.scratch, resp, url) catch {
             resp.body.close();

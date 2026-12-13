@@ -2,6 +2,7 @@
 //! SemVer comparison. Everything fails closed: any parse error is a verification failure.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 
 const Ed25519 = std.crypto.sign.Ed25519;
@@ -73,36 +74,121 @@ pub fn parsePublicKey(text: []const u8) VerifyError!PublicKey {
     return error.InvalidPublicKey;
 }
 
+/// Incremental single-pass verifier over streamed update bytes.
+///
+/// Validates `sha256_hex`, signature structure, minisign `key_id`, and `trusted comment` global
+/// signature up front in `init()`, hashes/updates chunk-by-chunk in `update()`, and checks
+/// SHA-256 (first) then Ed25519 (raw, minisign `Ed`, or BLAKE2b-512 prehashed `ED`) in `finish()`.
+pub const StreamVerifier = struct {
+    /// Expected SHA-256 digest bytes when checksum verification is enabled.
+    expected_sha256: ?[Sha256.digest_length]u8,
+    /// Incremental SHA-256 hasher state when checksum verification is enabled.
+    sha256: ?Sha256,
+    /// Active signature verification mode (streaming Ed25519 or prehashed BLAKE2b-512).
+    mode: Mode,
+
+    const Mode = union(enum) {
+        direct: Ed25519.Verifier,
+        prehashed: struct {
+            hasher: Blake2b512,
+            sig: Ed25519.Signature,
+            pk: Ed25519.PublicKey,
+        },
+    };
+
+    /// Parses `signature` and optional `sha256_hex`, verifying minisign key id and trusted comment.
+    pub fn init(pk: PublicKey, signature: []const u8, sha256_hex: ?[]const u8) VerifyError!StreamVerifier {
+        var expected_sha256: ?[Sha256.digest_length]u8 = null;
+        var sha256_hasher: ?Sha256 = null;
+        if (sha256_hex) |hex| {
+            if (hex.len != 64) return error.ChecksumMismatch;
+            var expected: [Sha256.digest_length]u8 = undefined;
+            _ = std.fmt.hexToBytes(&expected, hex) catch return error.ChecksumMismatch;
+            expected_sha256 = expected;
+            sha256_hasher = Sha256.init(.{});
+        }
+
+        var wrap: [2048]u8 = undefined;
+        const text = unwrapText(&wrap, signature);
+        var raw: [128]u8 = undefined;
+        const bytes = decodeB64(&raw, payloadLine(text)) orelse return error.BadSignature;
+
+        if (bytes.len == 64) {
+            const sig = Ed25519.Signature.fromBytes(bytes[0..64].*);
+            const verifier = sig.verifier(pk.key) catch return error.BadSignature;
+            return .{
+                .expected_sha256 = expected_sha256,
+                .sha256 = sha256_hasher,
+                .mode = .{ .direct = verifier },
+            };
+        }
+
+        if (bytes.len != 74 or bytes[0] != 'E') return error.BadSignature;
+        const prehashed = switch (bytes[1]) {
+            'd' => false,
+            'D' => true,
+            else => return error.BadSignature,
+        };
+        if (pk.key_id) |id| if (!std.mem.eql(u8, &id, bytes[2..10])) return error.BadSignature;
+        const sig_bytes = bytes[10..74].*;
+        try verifyTrustedComment(pk, text, sig_bytes);
+
+        const sig = Ed25519.Signature.fromBytes(sig_bytes);
+        if (prehashed) {
+            return .{
+                .expected_sha256 = expected_sha256,
+                .sha256 = sha256_hasher,
+                .mode = .{ .prehashed = .{
+                    .hasher = Blake2b512.init(.{}),
+                    .sig = sig,
+                    .pk = pk.key,
+                } },
+            };
+        }
+        const verifier = sig.verifier(pk.key) catch return error.BadSignature;
+        return .{
+            .expected_sha256 = expected_sha256,
+            .sha256 = sha256_hasher,
+            .mode = .{ .direct = verifier },
+        };
+    }
+
+    /// Feeds the next chunk of update bytes into SHA-256 and the signature state.
+    pub fn update(self: *StreamVerifier, chunk: []const u8) void {
+        if (self.sha256) |*hasher| hasher.update(chunk);
+        switch (self.mode) {
+            .direct => |*verifier| verifier.update(chunk),
+            .prehashed => |*state| state.hasher.update(chunk),
+        }
+    }
+
+    /// Finalizes digests and checks SHA-256 (returning `ChecksumMismatch` first) then Ed25519.
+    pub fn finish(self: *StreamVerifier) VerifyError!void {
+        if (self.expected_sha256) |expected| {
+            var actual: [Sha256.digest_length]u8 = undefined;
+            self.sha256.?.final(&actual);
+            if (!std.crypto.timing_safe.eql([32]u8, expected, actual)) {
+                return error.ChecksumMismatch;
+            }
+        }
+        switch (self.mode) {
+            .direct => |*verifier| verifier.verify() catch return error.BadSignature,
+            .prehashed => |*state| {
+                var digest: [Blake2b512.digest_length]u8 = undefined;
+                state.hasher.final(&digest);
+                state.sig.verify(&digest, state.pk) catch return error.BadSignature;
+            },
+        }
+    }
+};
+
 /// Verifies `signature` over `data` with `pk`. Accepted forms: raw base64 of a 64-byte
 /// signature, a minisign signature file (`Ed` = raw, `ED` = BLAKE2b-512 prehashed), or the base64
 /// of such a file. A minisign trusted comment, when present, must carry a valid global signature.
 pub fn verifySignature(pk: PublicKey, data: []const u8, signature: []const u8) VerifyError!void {
-    var wrap: [2048]u8 = undefined;
-    const text = unwrapText(&wrap, signature);
-    var raw: [128]u8 = undefined;
-    const bytes = decodeB64(&raw, payloadLine(text)) orelse return error.BadSignature;
-    if (bytes.len == 64) {
-        const sig = Ed25519.Signature.fromBytes(bytes[0..64].*);
-        sig.verify(data, pk.key) catch return error.BadSignature;
-        return;
-    }
-    if (bytes.len != 74 or bytes[0] != 'E') return error.BadSignature;
-    const prehashed = switch (bytes[1]) {
-        'd' => false,
-        'D' => true,
-        else => return error.BadSignature,
-    };
-    if (pk.key_id) |id| if (!std.mem.eql(u8, &id, bytes[2..10])) return error.BadSignature;
-    const sig_bytes = bytes[10..74].*;
-    const sig = Ed25519.Signature.fromBytes(sig_bytes);
-    if (prehashed) {
-        var digest: [Blake2b512.digest_length]u8 = undefined;
-        Blake2b512.hash(data, &digest, .{});
-        sig.verify(&digest, pk.key) catch return error.BadSignature;
-    } else {
-        sig.verify(data, pk.key) catch return error.BadSignature;
-    }
-    try verifyTrustedComment(pk, text, sig_bytes);
+    var sv = try StreamVerifier.init(pk, signature, null);
+    sv.update(data);
+    try sv.finish();
 }
 
 fn verifyTrustedComment(pk: PublicKey, text: []const u8, sig_bytes: [64]u8) VerifyError!void {
@@ -143,20 +229,36 @@ pub fn isNewer(current: []const u8, candidate: []const u8) VerifyError!bool {
 }
 
 // ---------------------------------------------------------------------------
-// Test helpers shared with `mod.zig` tests
+// Test helpers shared with `tests.zig` / `std_live_test.zig` (test-only)
 // ---------------------------------------------------------------------------
 
 /// Deterministic test key pair built from a repeated seed byte.
 pub fn testKeyPair(seed_byte: u8) Ed25519.KeyPair {
+    if (!builtin.is_test) @compileError("testKeyPair is only available in test builds");
     return Ed25519.KeyPair.generateDeterministic(@splat(seed_byte)) catch unreachable;
 }
 
 /// Writes a minisign signature file (`Ed`, key id `id`) with a valid trusted comment into `buf`.
 pub fn testMinisign(buf: []u8, kp: Ed25519.KeyPair, id: [8]u8, data: []const u8, comment: []const u8) ![]const u8 {
+    if (!builtin.is_test) @compileError("testMinisign is only available in test builds");
     const sig = (try kp.sign(data, null)).toBytes();
+    return formatTestMinisign(buf, kp, id, sig, comment, 'd');
+}
+
+/// Writes a BLAKE2b-512 prehashed minisign signature file (`ED`, key id `id`) into `buf`.
+pub fn testMinisignPrehashed(buf: []u8, kp: Ed25519.KeyPair, id: [8]u8, data: []const u8, comment: []const u8) ![]const u8 {
+    if (!builtin.is_test) @compileError("testMinisignPrehashed is only available in test builds");
+    var digest: [Blake2b512.digest_length]u8 = undefined;
+    Blake2b512.hash(data, &digest, .{});
+    const sig = (try kp.sign(&digest, null)).toBytes();
+    return formatTestMinisign(buf, kp, id, sig, comment, 'D');
+}
+
+fn formatTestMinisign(buf: []u8, kp: Ed25519.KeyPair, id: [8]u8, sig: [64]u8, comment: []const u8, alg2: u8) ![]const u8 {
+    if (!builtin.is_test) @compileError("formatTestMinisign is only available in test builds");
     var blob: [74]u8 = undefined;
     blob[0] = 'E';
-    blob[1] = 'd';
+    blob[1] = alg2;
     @memcpy(blob[2..10], &id);
     @memcpy(blob[10..74], &sig);
     var gmsg: [256]u8 = undefined;
@@ -173,6 +275,7 @@ pub fn testMinisign(buf: []u8, kp: Ed25519.KeyPair, id: [8]u8, data: []const u8,
 
 /// Base64 of a minisign public key blob (`Ed` + key id + key).
 pub fn testMinisignPub(buf: []u8, kp: Ed25519.KeyPair, id: [8]u8) []const u8 {
+    if (!builtin.is_test) @compileError("testMinisignPub is only available in test builds");
     var blob: [42]u8 = undefined;
     blob[0] = 'E';
     blob[1] = 'd';
@@ -221,6 +324,63 @@ test "minisign signatures: plain and base64-wrapped, key id and trusted comment 
     const other_id: [8]u8 = .{ 9, 9, 9, 9, 9, 9, 9, 9 };
     var buf2: [512]u8 = undefined;
     try testing.expectError(error.BadSignature, verifySignature(pk, "bytes", try testMinisign(&buf2, kp, other_id, "bytes", "c")));
+}
+
+test "StreamVerifier verifies raw Ed25519, minisign Ed and ED prehashed across chunks" {
+    const payload = "streamed-update-artefact-payload-with-multiple-chunks";
+    var digest: [32]u8 = undefined;
+    Sha256.hash(payload, &digest, .{});
+    const good_hex = std.fmt.bytesToHex(digest, .lower);
+    const bad_hex: [64]u8 = @splat('0');
+
+    // 1. Raw 64-byte Ed25519 streamed in 1..5 byte chunks with SHA-256.
+    const kp = testKeyPair(5);
+    var raw_kb: [64]u8 = undefined;
+    const raw_pk = try parsePublicKey(std.base64.standard.Encoder.encode(&raw_kb, &kp.public_key.toBytes()));
+    const raw_sig = (try kp.sign(payload, null)).toBytes();
+    var raw_sb: [128]u8 = undefined;
+    const raw_sig64 = std.base64.standard.Encoder.encode(&raw_sb, &raw_sig);
+    try expectStreamPasses(raw_pk, raw_sig64, &good_hex, payload, 3);
+    try testing.expectError(error.ChecksumMismatch, expectStreamPasses(raw_pk, raw_sig64, &bad_hex, payload, 4));
+    try testing.expectError(error.ChecksumMismatch, StreamVerifier.init(raw_pk, raw_sig64, "short"));
+    const bad_chars: [64]u8 = @splat('z');
+    try testing.expectError(error.ChecksumMismatch, StreamVerifier.init(raw_pk, raw_sig64, &bad_chars));
+
+    // 2. Minisign Ed (plain + base64-wrapped) streamed across chunks.
+    const id: [8]u8 = .{ 4, 5, 6, 7, 8, 9, 10, 11 };
+    var pk_buf: [64]u8 = undefined;
+    const pk = try parsePublicKey(testMinisignPub(&pk_buf, kp, id));
+    var sig_ed_buf: [512]u8 = undefined;
+    const sig_ed = try testMinisign(&sig_ed_buf, kp, id, payload, "file:app");
+    var wrap_ed_buf: [1024]u8 = undefined;
+    const sig_ed_wrapped = std.base64.standard.Encoder.encode(&wrap_ed_buf, sig_ed);
+    try expectStreamPasses(pk, sig_ed, &good_hex, payload, 5);
+    try expectStreamPasses(pk, sig_ed_wrapped, &good_hex, payload, 2);
+
+    // Tampered chunk: ChecksumMismatch takes precedence when SHA-256 is enabled, BadSignature without.
+    try testing.expectError(error.ChecksumMismatch, expectStreamPasses(pk, sig_ed, &good_hex, "tampered" ++ payload[8..], 4));
+    try testing.expectError(error.BadSignature, expectStreamPasses(pk, sig_ed, null, "tampered" ++ payload[8..], 4));
+
+    // 3. Minisign ED (BLAKE2b-512 prehashed) plain and base64-wrapped streamed across chunks.
+    var sig_pre_buf: [512]u8 = undefined;
+    const sig_pre = try testMinisignPrehashed(&sig_pre_buf, kp, id, payload, "file:app-pre");
+    var wrap_pre_buf: [1024]u8 = undefined;
+    const sig_pre_wrapped = std.base64.standard.Encoder.encode(&wrap_pre_buf, sig_pre);
+    try expectStreamPasses(pk, sig_pre, &good_hex, payload, 1);
+    try expectStreamPasses(pk, sig_pre_wrapped, &good_hex, payload, 7);
+    try testing.expectError(error.BadSignature, expectStreamPasses(pk, sig_pre, null, "X" ++ payload[1..], 3));
+    try testing.expectError(error.ChecksumMismatch, expectStreamPasses(pk, sig_pre, &bad_hex, payload, 6));
+}
+
+fn expectStreamPasses(pk: PublicKey, sig: []const u8, sha: ?[]const u8, data: []const u8, step: usize) VerifyError!void {
+    var sv = try StreamVerifier.init(pk, sig, sha);
+    var i: usize = 0;
+    while (i < data.len) {
+        const end = @min(i + step, data.len);
+        sv.update(data[i..end]);
+        i = end;
+    }
+    try sv.finish();
 }
 
 test "sha256 and semver helpers" {
