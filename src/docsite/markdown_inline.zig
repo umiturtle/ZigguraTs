@@ -47,11 +47,26 @@ pub const Parser = struct {
     /// permalink and read badly in the table of contents.
     no_xref: u32 = 0,
 
+    fn isInlineTrigger(ch: u8) bool {
+        return switch (ch) {
+            hard_break, '\\', '`', '!', '[', '<', '*', '_', '~' => true,
+            else => false,
+        };
+    }
+
     /// Renders inline spans (emphasis, code, links, images, autolinks, safe inline HTML) of `text`.
     pub fn renderInline(self: *Parser, out: *std.Io.Writer, text: []const u8) Error!void {
         var i: usize = 0;
         while (i < text.len) {
             const ch = text[i];
+
+            if (!isInlineTrigger(ch)) {
+                var end = i + 1;
+                while (end < text.len and !isInlineTrigger(text[end])) : (end += 1) {}
+                try writeEscaped(out, text[i..end]);
+                i = end;
+                continue;
+            }
 
             if (ch == hard_break) {
                 try out.writeAll("<br />");

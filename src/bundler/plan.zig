@@ -18,25 +18,33 @@ const App = app_mod.App;
 /// One file in a package. Paths are POSIX and relative to the package root; writers add whatever
 /// prefix their format needs (`./` for tar, `Contents/` for the macOS bundle, …).
 pub const Entry = struct {
+    /// Package-relative POSIX path.
     path: []const u8,
+    /// File payload bytes. Owned by the package unless `owns_bytes` is `false`.
     bytes: []const u8,
     /// POSIX permission bits. `0o755` for executables, `0o644` for everything else. Windows hosts
     /// ignore the executable bit; `tree.write` maps it onto the platform's permission type.
     mode: u32 = 0o644,
+    /// Whether `Package.deinit` owns `bytes` and frees them (`false` for caller-borrowed slices such as `payload.binary`).
+    owns_bytes: bool = true,
 
+    /// Returns `true` when any POSIX execute bit is set in `mode`.
     pub fn isExecutable(self: Entry) bool {
         return self.mode & 0o111 != 0;
     }
 };
 
-/// A whole package. Owns every byte and path in `entries`.
+/// A whole package. Owns every path in `entries`, and owns `entry.bytes` when `entry.owns_bytes`
+/// is `true` (entries with `owns_bytes == false` borrow caller-owned or static slices).
 pub const Package = struct {
+    /// Sorted list of package entries.
     entries: []Entry,
 
+    /// Frees every owned entry path, every owned `entry.bytes` slice, and the `entries` slice.
     pub fn deinit(self: Package, allocator: Allocator) void {
         for (self.entries) |entry| {
             allocator.free(entry.path);
-            allocator.free(entry.bytes);
+            if (entry.owns_bytes) allocator.free(entry.bytes);
         }
         allocator.free(self.entries);
     }
@@ -58,6 +66,7 @@ pub const Package = struct {
         return sum * 4 + @as(u64, @intCast(self.entries.len)) * 4;
     }
 
+    /// Returns the entry at `path`, or `null` if absent.
     pub fn find(self: Package, path: []const u8) ?Entry {
         for (self.entries) |entry| {
             if (std.mem.eql(u8, entry.path, path)) return entry;
@@ -83,16 +92,22 @@ pub const Package = struct {
 };
 
 /// The executable and optional icons every layout needs.
+///
+/// Zero-copy borrow contract: [`appDir`], [`macApp`], [`debPayload`], and [`portable`] borrow
+/// `binary`, `icon_png`, and `extra[*].bytes` into [`Package`] entries with `owns_bytes = false`.
+/// Callers must keep those slices alive and unmodified until `Package.deinit` is called.
 pub const Payload = struct {
     /// File name under `usr/bin` / `Contents/MacOS`. Defaults to `app.name`.
     binary_name: []const u8 = "",
-    /// The executable itself.
+    /// The executable itself. Borrowed zero-copy (`owns_bytes = false`) until `Package.deinit`.
     binary: []const u8,
-    /// 256×256 (or any square) PNG used by the AppDir, the `.deb` and the dock.
+    /// 256×256 (or any square) PNG used by the AppDir, the `.deb` and the dock. Borrowed
+    /// zero-copy (`owns_bytes = false`) until `Package.deinit`.
     icon_png: ?[]const u8 = null,
     /// Multi-size `.ico` for the Windows executable.
     icon_ico: ?[]const u8 = null,
-    /// Files to append verbatim (`web/dist` payloads, licences, …). Paths are package-relative.
+    /// Files to append verbatim (`web/dist` payloads, licences, …). Paths are package-relative;
+    /// each `entry.bytes` slice is borrowed zero-copy (`owns_bytes = false`) until `Package.deinit`.
     extra: []const Entry = &.{},
 };
 
@@ -101,126 +116,140 @@ fn effectiveName(payload: Payload, app: App) []const u8 {
 }
 
 /// Linux AppDir: the layout AppImage tooling consumes (`AppRun`, root `.desktop`, `.DirIcon`).
+/// Borrows `payload.binary`, `payload.icon_png`, and `payload.extra[*].bytes` zero-copy; callers
+/// must not free or mutate those buffers until the returned [`Package`] is freed with `deinit`.
 pub fn appDir(allocator: Allocator, app: App, payload: Payload) Allocator.Error!Package {
     var builder = Builder.init(allocator);
     errdefer builder.deinit();
 
     const name = effectiveName(payload, app);
     const bin_path = try std.fmt.allocPrint(allocator, "usr/bin/{s}", .{name});
-    defer allocator.free(bin_path);
-    try builder.add(bin_path, payload.binary, 0o755);
+    try builder.addOwnedPathBorrowed(bin_path, payload.binary, 0o755);
 
     const desktop = try app.desktopEntry(allocator);
-    defer allocator.free(desktop);
-    const desktop_path = try std.fmt.allocPrint(allocator, "usr/share/applications/{s}.desktop", .{name});
-    defer allocator.free(desktop_path);
-    try builder.add(desktop_path, desktop, 0o644);
-    // The AppImage spec wants a copy at the root and a `.DirIcon` beside it.
-    const root_desktop = try std.fmt.allocPrint(allocator, "{s}.desktop", .{name});
-    defer allocator.free(root_desktop);
-    try builder.add(root_desktop, desktop, 0o644);
+    {
+        errdefer allocator.free(desktop);
+        // The AppImage spec wants a copy at the root and a `.DirIcon` beside it.
+        const root_desktop = try std.fmt.allocPrint(allocator, "{s}.desktop", .{name});
+        const desktop_copy = allocator.dupe(u8, desktop) catch |err| {
+            allocator.free(root_desktop);
+            return err;
+        };
+        try builder.addOwned(root_desktop, desktop_copy, 0o644);
+    }
+    const desktop_path = std.fmt.allocPrint(allocator, "usr/share/applications/{s}.desktop", .{name}) catch |err| {
+        allocator.free(desktop);
+        return err;
+    };
+    try builder.addOwned(desktop_path, desktop, 0o644);
 
     const app_run = try app.appRunScript(allocator);
-    defer allocator.free(app_run);
-    try builder.add("AppRun", app_run, 0o755);
+    const app_run_path = allocator.dupe(u8, "AppRun") catch |err| {
+        allocator.free(app_run);
+        return err;
+    };
+    try builder.addOwned(app_run_path, app_run, 0o755);
 
     if (payload.icon_png) |png| {
         const icon_path = try std.fmt.allocPrint(allocator, "usr/share/icons/hicolor/128x128/apps/{s}.png", .{name});
-        defer allocator.free(icon_path);
-        try builder.add(icon_path, png, 0o644);
-        try builder.add(".DirIcon", png, 0o644);
+        try builder.addOwnedPathBorrowed(icon_path, png, 0o644);
+        try builder.addBorrowed(".DirIcon", png, 0o644);
     }
 
-    for (payload.extra) |entry| try builder.add(entry.path, entry.bytes, entry.mode);
+    for (payload.extra) |entry| try builder.addBorrowed(entry.path, entry.bytes, entry.mode);
     return builder.finish();
 }
 
 /// macOS `.app` bundle (without the `.dmg` wrapper, which needs `hdiutil` and is a CLI concern).
+/// Borrows `payload.binary`, `payload.icon_png`, and `payload.extra[*].bytes` zero-copy; callers
+/// must not free or mutate those buffers until the returned [`Package`] is freed with `deinit`.
 pub fn macApp(allocator: Allocator, app: App, payload: Payload) Allocator.Error!Package {
     var builder = Builder.init(allocator);
     errdefer builder.deinit();
 
     const name = effectiveName(payload, app);
     const plist = try app.infoPlist(allocator);
-    defer allocator.free(plist);
-    try builder.add("Contents/Info.plist", plist, 0o644);
-    try builder.add("Contents/PkgInfo", "APPL????", 0o644);
+    const plist_path = allocator.dupe(u8, "Contents/Info.plist") catch |err| {
+        allocator.free(plist);
+        return err;
+    };
+    try builder.addOwned(plist_path, plist, 0o644);
+    try builder.addBorrowed("Contents/PkgInfo", "APPL????", 0o644);
 
     const bin_path = try std.fmt.allocPrint(allocator, "Contents/MacOS/{s}", .{name});
-    defer allocator.free(bin_path);
-    try builder.add(bin_path, payload.binary, 0o755);
+    try builder.addOwnedPathBorrowed(bin_path, payload.binary, 0o755);
 
     if (payload.icon_png) |png| {
         // `.icns` conversion needs Apple's `iconutil`, so a PNG is placed under the name macOS
         // reads for non-retina development builds; `--icon` documentation says so.
         const icon_path = try std.fmt.allocPrint(allocator, "Contents/Resources/{s}.png", .{name});
-        defer allocator.free(icon_path);
-        try builder.add(icon_path, png, 0o644);
+        try builder.addOwnedPathBorrowed(icon_path, png, 0o644);
     }
 
-    for (payload.extra) |entry| try builder.add(entry.path, entry.bytes, entry.mode);
+    for (payload.extra) |entry| try builder.addBorrowed(entry.path, entry.bytes, entry.mode);
     return builder.finish();
 }
 
 /// The files a `.deb`'s `data.tar` carries. `usr/share/doc/<pkg>/copyright` is the only file
-/// Debian policy requires beyond the payload itself.
+/// Debian policy requires beyond the payload itself. Borrows `payload.binary`, `payload.icon_png`,
+/// and `payload.extra[*].bytes` zero-copy; keep those buffers alive and immutable until [`Package`] `deinit`.
 pub fn debPayload(allocator: Allocator, app: App, payload: Payload) Allocator.Error!Package {
     var builder = Builder.init(allocator);
     errdefer builder.deinit();
 
     const name = effectiveName(payload, app);
     const bin_path = try std.fmt.allocPrint(allocator, "usr/bin/{s}", .{name});
-    defer allocator.free(bin_path);
-    try builder.add(bin_path, payload.binary, 0o755);
+    try builder.addOwnedPathBorrowed(bin_path, payload.binary, 0o755);
 
     const desktop = try app.desktopEntry(allocator);
-    defer allocator.free(desktop);
-    const desktop_path = try std.fmt.allocPrint(allocator, "usr/share/applications/{s}.desktop", .{name});
-    defer allocator.free(desktop_path);
-    try builder.add(desktop_path, desktop, 0o644);
+    const desktop_path = std.fmt.allocPrint(allocator, "usr/share/applications/{s}.desktop", .{name}) catch |err| {
+        allocator.free(desktop);
+        return err;
+    };
+    try builder.addOwned(desktop_path, desktop, 0o644);
 
     if (payload.icon_png) |png| {
         const icon_path = try std.fmt.allocPrint(allocator, "usr/share/icons/hicolor/128x128/apps/{s}.png", .{name});
-        defer allocator.free(icon_path);
-        try builder.add(icon_path, png, 0o644);
+        try builder.addOwnedPathBorrowed(icon_path, png, 0o644);
     }
 
-    const deb_name = try app.debName(allocator);
-    defer allocator.free(deb_name);
     const copyright = try app.copyrightFile(allocator);
-    defer allocator.free(copyright);
-    const copyright_path = try std.fmt.allocPrint(allocator, "usr/share/doc/{s}/copyright", .{deb_name});
-    defer allocator.free(copyright_path);
-    try builder.add(copyright_path, copyright, 0o644);
+    const copyright_path = blk: {
+        errdefer allocator.free(copyright);
+        const deb_name = try app.debName(allocator);
+        defer allocator.free(deb_name);
+        break :blk try std.fmt.allocPrint(allocator, "usr/share/doc/{s}/copyright", .{deb_name});
+    };
+    try builder.addOwned(copyright_path, copyright, 0o644);
 
-    for (payload.extra) |entry| try builder.add(entry.path, entry.bytes, entry.mode);
+    for (payload.extra) |entry| try builder.addBorrowed(entry.path, entry.bytes, entry.mode);
     return builder.finish();
 }
 
 /// Portable `<name>-<version>/` tree for hosts that cannot build the platform package (and for
-/// users who just want an archive).
+/// users who just want an archive). Borrows `payload.binary`, `payload.icon_png`, and
+/// `payload.extra[*].bytes` zero-copy; keep those buffers alive and immutable until [`Package`] `deinit`.
 pub fn portable(allocator: Allocator, app: App, payload: Payload) Allocator.Error!Package {
     var builder = Builder.init(allocator);
     errdefer builder.deinit();
 
     const name = effectiveName(payload, app);
     const bin_path = try std.fmt.allocPrint(allocator, "{s}-{s}/{s}", .{ name, app.version, name });
-    defer allocator.free(bin_path);
-    try builder.add(bin_path, payload.binary, 0o755);
+    try builder.addOwnedPathBorrowed(bin_path, payload.binary, 0o755);
 
     const desktop = try app.desktopEntry(allocator);
-    defer allocator.free(desktop);
-    const desktop_path = try std.fmt.allocPrint(allocator, "{s}-{s}/{s}.desktop", .{ name, app.version, name });
-    defer allocator.free(desktop_path);
-    try builder.add(desktop_path, desktop, 0o644);
+    const desktop_path = std.fmt.allocPrint(allocator, "{s}-{s}/{s}.desktop", .{ name, app.version, name }) catch |err| {
+        allocator.free(desktop);
+        return err;
+    };
+    try builder.addOwned(desktop_path, desktop, 0o644);
 
     if (payload.icon_png) |png| {
         const icon_path = try std.fmt.allocPrint(allocator, "{s}-{s}/{s}.png", .{ name, app.version, name });
-        defer allocator.free(icon_path);
-        try builder.add(icon_path, png, 0o644);
+        try builder.addOwnedPathBorrowed(icon_path, png, 0o644);
     }
 
-    for (payload.extra) |entry| try builder.add(entry.path, entry.bytes, entry.mode);
+    for (payload.extra) |entry| try builder.addBorrowed(entry.path, entry.bytes, entry.mode);
     return builder.finish();
 }
 
@@ -228,37 +257,80 @@ pub fn portable(allocator: Allocator, app: App, payload: Payload) Allocator.Erro
 const Builder = struct {
     allocator: Allocator,
     list: std.ArrayListUnmanaged(Entry) = .empty,
+    seen: std.StringHashMapUnmanaged(u32) = .empty,
 
     fn init(allocator: Allocator) Builder {
         return .{ .allocator = allocator };
     }
 
     fn deinit(self: *Builder) void {
+        self.seen.deinit(self.allocator);
+        self.seen = .empty;
         for (self.list.items) |entry| {
             self.allocator.free(entry.path);
-            self.allocator.free(entry.bytes);
+            if (entry.owns_bytes) self.allocator.free(entry.bytes);
         }
         self.list.deinit(self.allocator);
     }
 
     fn add(self: *Builder, path: []const u8, bytes: []const u8, mode: u32) Allocator.Error!void {
-        if (self.find(path)) |existing| {
+        if (self.seen.get(path)) |existing| {
             // Two sources claiming one path is a packaging bug, not something to paper over.
-            std.debug.assert(existing.mode == mode);
+            std.debug.assert(existing == mode);
             return;
         }
-        try self.list.append(self.allocator, .{
-            .path = try self.allocator.dupe(u8, path),
-            .bytes = try self.allocator.dupe(u8, bytes),
-            .mode = mode,
-        });
+        const owned_path = try self.allocator.dupe(u8, path);
+        const owned_bytes = self.allocator.dupe(u8, bytes) catch |err| {
+            self.allocator.free(owned_path);
+            return err;
+        };
+        return self.addOwned(owned_path, owned_bytes, mode);
     }
 
-    fn find(self: *Builder, path: []const u8) ?Entry {
-        for (self.list.items) |entry| {
-            if (std.mem.eql(u8, entry.path, path)) return entry;
+    fn addOwned(self: *Builder, owned_path: []u8, owned_bytes: []u8, mode: u32) Allocator.Error!void {
+        return self.insertOwned(owned_path, owned_bytes, true, mode);
+    }
+
+    fn addBorrowed(self: *Builder, path: []const u8, bytes: []const u8, mode: u32) Allocator.Error!void {
+        if (self.seen.get(path)) |existing| {
+            // Two sources claiming one path is a packaging bug, not something to paper over.
+            std.debug.assert(existing == mode);
+            return;
         }
-        return null;
+        const owned_path = try self.allocator.dupe(u8, path);
+        return self.addOwnedPathBorrowed(owned_path, bytes, mode);
+    }
+
+    fn addOwnedPathBorrowed(self: *Builder, owned_path: []u8, bytes: []const u8, mode: u32) Allocator.Error!void {
+        return self.insertOwned(owned_path, bytes, false, mode);
+    }
+
+    fn insertOwned(
+        self: *Builder,
+        owned_path: []u8,
+        bytes: []const u8,
+        owns_bytes: bool,
+        mode: u32,
+    ) Allocator.Error!void {
+        if (self.seen.get(owned_path)) |existing| {
+            // Two sources claiming one path is a packaging bug, not something to paper over.
+            std.debug.assert(existing == mode);
+            self.allocator.free(owned_path);
+            if (owns_bytes) self.allocator.free(bytes);
+            return;
+        }
+        errdefer {
+            self.allocator.free(owned_path);
+            if (owns_bytes) self.allocator.free(bytes);
+        }
+        try self.list.ensureUnusedCapacity(self.allocator, 1);
+        try self.seen.putNoClobber(self.allocator, owned_path, mode);
+        self.list.appendAssumeCapacity(.{
+            .path = owned_path,
+            .bytes = bytes,
+            .mode = mode,
+            .owns_bytes = owns_bytes,
+        });
     }
 
     fn finish(self: *Builder) Allocator.Error!Package {
@@ -267,7 +339,10 @@ const Builder = struct {
                 return std.mem.order(u8, a.path, b.path) == .lt;
             }
         }.lessThan);
-        return .{ .entries = try self.list.toOwnedSlice(self.allocator) };
+        const entries = try self.list.toOwnedSlice(self.allocator);
+        self.seen.deinit(self.allocator);
+        self.seen = .empty;
+        return .{ .entries = entries };
     }
 };
 
@@ -310,26 +385,34 @@ test "every layout is sorted, executable where it matters and carries the payloa
         while (index < package.entries.len) : (index += 1) {
             try testing.expect(std.mem.order(u8, package.entries[index - 1].path, package.entries[index].path) == .lt);
         }
-        // The binary is executable and byte-identical.
+        // The binary is executable, byte-identical, and zero-copy borrowed.
         const bin = package.find(layout.bin) orelse return error.TestUnexpectedResult;
         try testing.expect(bin.isExecutable());
         try testing.expectEqualStrings(fake_binary, bin.bytes);
-        // The icon travelled along.
-        try testing.expect(package.findIcon() != null);
+        try testing.expectEqual(fake_binary.ptr, bin.bytes.ptr);
+        try testing.expect(!bin.owns_bytes);
+        // The icon travelled along without copying.
+        const icon = package.findIcon() orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(png.ptr, icon.bytes.ptr);
+        try testing.expect(!icon.owns_bytes);
 
         // A `.desktop` entry is a Linux concept: the macOS bundle must not have one.
         if (layout.desktop) {
             const desktop = package.findDesktop() orelse return error.TestUnexpectedResult;
             try testing.expect(std.mem.find(u8, desktop.bytes, "Exec=demo_app %U\n") != null);
+            try testing.expect(desktop.owns_bytes);
         } else {
             try testing.expect(package.findDesktop() == null);
-            try testing.expect(package.find("Contents/Info.plist") != null);
-            try testing.expect(package.find("Contents/PkgInfo") != null);
+            const plist = package.find("Contents/Info.plist") orelse return error.TestUnexpectedResult;
+            try testing.expect(plist.owns_bytes);
+            const pkg_info = package.find("Contents/PkgInfo") orelse return error.TestUnexpectedResult;
+            try testing.expect(!pkg_info.owns_bytes);
         }
 
         if (layout.apprun) {
             const app_run = package.find("AppRun") orelse return error.TestUnexpectedResult;
             try testing.expect(app_run.isExecutable());
+            try testing.expect(app_run.owns_bytes);
         }
     }
 }
@@ -359,4 +442,94 @@ test "extra entries are carried verbatim and never duplicated" {
     defer package.deinit(alloc);
     const data = package.find("usr/share/demo/data.json") orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u32, 0o600), data.mode);
+    try testing.expect(!data.owns_bytes);
+}
+
+test "Package.deinit leaves borrowed memory intact and frees owned entries with zero leaks" {
+    const alloc = testing.allocator;
+    const app = sampleApp();
+    const borrowed_bin = try alloc.dupe(u8, fake_binary);
+    defer alloc.free(borrowed_bin);
+    const borrowed_png = try alloc.dupe(u8, "\x89PNG heap borrowed");
+    defer alloc.free(borrowed_png);
+    const borrowed_extra = try alloc.dupe(u8, "{\"k\":1}");
+    defer alloc.free(borrowed_extra);
+    const extra = [_]Entry{.{ .path = "share/config.json", .bytes = borrowed_extra, .mode = 0o644 }};
+
+    var package = try appDir(alloc, app, .{
+        .binary = borrowed_bin,
+        .icon_png = borrowed_png,
+        .extra = &extra,
+    });
+
+    const bin = package.find("usr/bin/demo_app") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(borrowed_bin.ptr, bin.bytes.ptr);
+    try testing.expect(!bin.owns_bytes);
+    const cfg = package.find("share/config.json") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(borrowed_extra.ptr, cfg.bytes.ptr);
+    try testing.expect(!cfg.owns_bytes);
+
+    package.deinit(alloc);
+
+    // Caller-borrowed buffers remain valid and uncorrupted after Package.deinit.
+    try testing.expectEqualStrings(fake_binary, borrowed_bin);
+    try testing.expectEqualStrings("\x89PNG heap borrowed", borrowed_png);
+    try testing.expectEqualStrings("{\"k\":1}", borrowed_extra);
+}
+
+test "Builder deduplicates duplicate paths in O(1) across all add helpers without leaks" {
+    const alloc = testing.allocator;
+    var builder = Builder.init(alloc);
+    errdefer builder.deinit();
+
+    try builder.add("owned/a.txt", "first", 0o644);
+    try builder.add("owned/a.txt", "ignored-dup", 0o644);
+
+    try builder.addOwned(try alloc.dupe(u8, "owned/b.txt"), try alloc.dupe(u8, "owned-b"), 0o644);
+    try builder.addOwned(try alloc.dupe(u8, "owned/b.txt"), try alloc.dupe(u8, "dup-b"), 0o644);
+
+    try builder.addBorrowed("borrowed/c.txt", fake_binary, 0o755);
+    try builder.addBorrowed("borrowed/c.txt", "dup-c", 0o755);
+
+    try builder.addOwnedPathBorrowed(try alloc.dupe(u8, "borrowed/d.txt"), fake_binary, 0o755);
+    try builder.addOwnedPathBorrowed(try alloc.dupe(u8, "borrowed/d.txt"), "dup-d", 0o755);
+
+    // Also deduplicate via Payload.extra against both binary and earlier extra entries.
+    var package = try builder.finish();
+    defer package.deinit(alloc);
+    try testing.expectEqual(@as(usize, 4), package.entries.len);
+    try testing.expectEqualStrings("first", package.find("owned/a.txt").?.bytes);
+    try testing.expectEqualStrings("owned-b", package.find("owned/b.txt").?.bytes);
+    try testing.expectEqual(fake_binary.ptr, package.find("borrowed/c.txt").?.bytes.ptr);
+    try testing.expectEqual(fake_binary.ptr, package.find("borrowed/d.txt").?.bytes.ptr);
+
+    const extra = [_]Entry{
+        .{ .path = "usr/bin/demo_app", .bytes = "shadow", .mode = 0o755 },
+        .{ .path = "assets/item.txt", .bytes = "one", .mode = 0o644 },
+        .{ .path = "assets/item.txt", .bytes = "two", .mode = 0o644 },
+    };
+    var pkg2 = try debPayload(alloc, sampleApp(), .{ .binary = fake_binary, .extra = &extra });
+    defer pkg2.deinit(alloc);
+    const bin = pkg2.find("usr/bin/demo_app") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(fake_binary.ptr, bin.bytes.ptr);
+    const item = pkg2.find("assets/item.txt") orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("one", item.bytes);
+}
+
+fn planOomScenario(alloc: Allocator) !void {
+    const app = sampleApp();
+    const extra = [_]Entry{.{ .path = "assets/a.txt", .bytes = "payload", .mode = 0o644 }};
+    const payload = Payload{ .binary = fake_binary, .icon_png = "\x89PNG", .extra = &extra };
+    var p1 = try appDir(alloc, app, payload);
+    p1.deinit(alloc);
+    var p2 = try macApp(alloc, app, payload);
+    p2.deinit(alloc);
+    var p3 = try debPayload(alloc, app, payload);
+    p3.deinit(alloc);
+    var p4 = try portable(alloc, app, payload);
+    p4.deinit(alloc);
+}
+
+test "all plan builders handle OutOfMemory cleanly with zero leaks" {
+    try testing.checkAllAllocationFailures(testing.allocator, planOomScenario, .{});
 }

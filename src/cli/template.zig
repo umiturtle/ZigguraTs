@@ -255,7 +255,7 @@ const build_zig =
     \\    const embed_mod = b.createModule(.{
     \\        .root_source_file = dep.builder.path("src/build_tools/embed_main.zig"),
     \\        .target = b.graph.host,
-    \\        .optimize = .debug,
+    \\        .optimize = .safe,
     \\    });
     \\    const embed_exe = b.addExecutable(.{ .name = "{{NAME}}_embed", .root_module = embed_mod });
     \\    const embed_run = b.addRunArtifact(embed_exe);
@@ -289,7 +289,31 @@ const build_zig =
     \\    // only needs to know whether the Zig side type-checks. A compile step whose emitted binary
     \\    // nobody asks for gets `-fno-emit-bin` in Zig 0.17, skipping code generation, linking
     \\    // and install. `zts build` still uses the `install` step above for the real binary.
-    \\    const check_exe = b.addExecutable(.{ .name = "{{NAME}}_check", .root_module = app });
+    \\    // Decouple `check` from `embed_run` / `embed_exe` with an empty manifest so Zig edits
+    \\    // never re-compile or re-run the frontend embedder during `zig build check`.
+    \\    const check_assets = b.addWriteFiles();
+    \\    const check_manifest = check_assets.add("assets_manifest_check.zig",
+    \\        \\const web = @import("zts_web");
+    \\        \\pub const entries: []const web.StaticAsset = &.{};
+    \\        \\pub const sha256_digests: []const []const u8 = &.{};
+    \\        \\pub const gzip_entries: []const ?[]const u8 = &.{};
+    \\        \\pub const csp_hashes: []const []const u8 = &.{};
+    \\        \\pub const assets: web.Assets = .{ .entries = entries, .gzip_entries = gzip_entries };
+    \\        \\
+    \\    );
+    \\    const check_frontend = b.createModule(.{
+    \\        .root_source_file = check_manifest,
+    \\        .target = target,
+    \\        .optimize = optimize,
+    \\        .imports = &.{.{ .name = "zts_web", .module = dep.module("zts_web") }},
+    \\    });
+    \\    const check_app = b.createModule(.{
+    \\        .root_source_file = b.path("src/main.zig"),
+    \\        .target = target,
+    \\        .optimize = optimize,
+    \\        .imports = &.{.{ .name = "embedded_frontend", .module = check_frontend }},
+    \\    });
+    \\    const check_exe = b.addExecutable(.{ .name = "{{NAME}}_check", .root_module = check_app });
     \\    const check_step = b.step("check", "Type-check the app without emitting a binary");
     \\    check_step.dependOn(&check_exe.step);
     \\
@@ -449,6 +473,10 @@ test "scaffold is deterministic and every placeholder is substituted" {
     // silently fall back to a full build (slower, but still correct).
     try testing.expect(std.mem.indexOf(u8, build_zig_source, "b.step(\"check\"") != null);
     try testing.expect(std.mem.indexOf(u8, build_zig_source, ".name = \"demo_app_check\"") != null);
+    try testing.expect(std.mem.indexOf(u8, build_zig_source, ".optimize = .safe") != null);
+    try testing.expect(std.mem.indexOf(u8, build_zig_source, ".optimize = .debug") == null);
+    try testing.expect(std.mem.indexOf(u8, build_zig_source, "check_app") != null);
+    try testing.expect(std.mem.indexOf(u8, build_zig_source, "assets_manifest_check.zig") != null);
 
     try testing.expect(std.mem.indexOf(u8, files[5].contents, "demo_app booted") != null);
 }

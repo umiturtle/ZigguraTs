@@ -85,9 +85,10 @@ pub fn injectAlloc(allocator: Allocator, bytes: []const u8, resources: Resources
 
     const new_len = @as(usize, raw_offset) + raw_size;
     const out = try allocator.alloc(u8, new_len);
-    @memset(out, 0);
     @memcpy(out[0..bytes.len], bytes);
+    @memset(out[bytes.len..raw_offset], 0);
     @memcpy(out[raw_offset .. raw_offset + blob.len], blob);
+    @memset(out[raw_offset + blob.len .. new_len], 0);
 
     // Section header: ".rsrc", virtual size, RVA, raw size, raw offset, read-only data.
     const header = out[header_slot .. header_slot + 40];
@@ -317,6 +318,35 @@ fn writeU32(bytes: []u8, offset: usize, value: u32) void {
 /// Standard PE checksum: 16-bit ones' complement sum of every word, folded, plus the file length.
 fn updateChecksum(bytes: []u8, checksum_offset: usize) void {
     writeU32(bytes, checksum_offset, 0);
+    // Accumulate 32-bit little-endian words without folding in the loop.
+    // Because PE images are < 4 GiB, at most 2^30 * (2^32 - 1) < 2^62 fits cleanly in u64,
+    // and 2^16 == 1 (mod 0xffff) makes deferred 16-bit folding exact.
+    var sum: u64 = 0;
+    var index: usize = 0;
+    while (bytes.len - index >= 4) : (index += 4) {
+        sum += readU32(bytes, index);
+    }
+    if (bytes.len - index >= 2) {
+        sum += readU16(bytes, index);
+        index += 2;
+    }
+    if (index < bytes.len) {
+        sum += bytes[index];
+    }
+    while (sum > 0xffff) {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    const checksum = @as(u32, @truncate(sum)) +% @as(u32, @intCast(bytes.len));
+    writeU32(bytes, checksum_offset, checksum);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+/// Reference per-16-bit-word PE checksum implementation for differential testing.
+fn referenceChecksum(bytes: []u8, checksum_offset: usize) void {
+    writeU32(bytes, checksum_offset, 0);
     var sum: u64 = 0;
     var index: usize = 0;
     while (index + 1 < bytes.len) : (index += 2) {
@@ -331,10 +361,6 @@ fn updateChecksum(bytes: []u8, checksum_offset: usize) void {
     const checksum = @as(u32, @truncate(sum)) +% @as(u32, @intCast(bytes.len));
     writeU32(bytes, checksum_offset, checksum);
 }
-
-// ---------------------------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------------------------
 
 /// A minimal but structurally valid PE32+ image with one `.text` section.
 fn samplePe(allocator: Allocator) ![]u8 {
@@ -532,6 +558,74 @@ test "injectAlloc returns OutOfMemory cleanly on failing allocator and allocatio
     }
 
     try testing.expectError(error.OutOfMemory, injectAlloc(testing.failing_allocator, pe_bytes, .{}));
+    var fa_empty = testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, injectAlloc(fa_empty.allocator(), pe_bytes, .{}));
+    var fa_full = testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, injectAlloc(fa_full.allocator(), pe_bytes, .{ .icon = res.icon, .manifest = res.manifest }));
+
     try testing.checkAllAllocationFailures(alloc, peOomEmptyScenario, .{pe_bytes});
     try testing.checkAllAllocationFailures(alloc, peOomFullScenario, .{ pe_bytes, Resources{ .icon = res.icon, .manifest = res.manifest } });
+}
+
+test "updateChecksum matches per-word 16-bit folding across edge cases" {
+    const alloc = testing.allocator;
+    const lengths = [_]usize{ 4, 5, 6, 7, 15, 16, 17, 64, 513, 1023, 1024 };
+
+    for (lengths) |len| {
+        const offsets = [_]usize{ 0, if (len >= 8) len - 4 else 0 };
+        for (offsets) |csum_off| {
+            // All-zero, all-0xff, and mixed pattern buffers.
+            const patterns = [_]u8{ 0x00, 0xff, 0xa5 };
+            for (patterns) |pat| {
+                const buf_fast = try alloc.alloc(u8, len);
+                defer alloc.free(buf_fast);
+                const buf_ref = try alloc.alloc(u8, len);
+                defer alloc.free(buf_ref);
+
+                if (pat == 0xa5) {
+                    for (buf_fast, 0..) |*b, idx| b.* = @truncate((idx *% 73) ^ 0x5a);
+                } else {
+                    @memset(buf_fast, pat);
+                }
+                @memcpy(buf_ref, buf_fast);
+                // Seed non-zero initial checksum field so both must clear it before summing.
+                writeU32(buf_fast, csum_off, 0xdead_beef);
+                writeU32(buf_ref, csum_off, 0xdead_beef);
+
+                updateChecksum(buf_fast, csum_off);
+                referenceChecksum(buf_ref, csum_off);
+                try testing.expectEqualSlices(u8, buf_ref, buf_fast);
+            }
+        }
+    }
+}
+
+test "injectAlloc zeroes alignment padding gaps before and after .rsrc" {
+    const alloc = testing.allocator;
+    const base_pe = try samplePe(alloc);
+    defer alloc.free(base_pe);
+
+    // Extend PE by 3 non-zero bytes so input length is unaligned relative to file_alignment (0x200).
+    const unaligned_len = base_pe.len + 3;
+    const unaligned_pe = try alloc.alloc(u8, unaligned_len);
+    defer alloc.free(unaligned_pe);
+    @memcpy(unaligned_pe[0..base_pe.len], base_pe);
+    @memset(unaligned_pe[base_pe.len..], 0xfe);
+
+    const out = try injectAlloc(alloc, unaligned_pe, .{ .manifest = "<assembly/>" });
+    defer alloc.free(out);
+
+    const second_section = 0x58 + 0xf0 + 40;
+    const blob_len = readU32(out, second_section + 8);
+    const raw_offset = readU32(out, second_section + 20);
+    try testing.expectEqual(@as(u32, 0x600), raw_offset);
+    try testing.expect(unaligned_len < raw_offset);
+    try testing.expect(raw_offset + blob_len < out.len);
+
+    for (out[unaligned_len..raw_offset]) |byte| {
+        try testing.expectEqual(@as(u8, 0), byte);
+    }
+    for (out[raw_offset + blob_len ..]) |byte| {
+        try testing.expectEqual(@as(u8, 0), byte);
+    }
 }

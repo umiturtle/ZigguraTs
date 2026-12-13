@@ -177,15 +177,7 @@ pub fn writeInDir(io: Io, arena: Allocator, dir: Io.Dir, sub_path: []const u8, d
 }
 
 pub fn writeEscaped(w: *std.Io.Writer, text: []const u8) !void {
-    for (text) |ch| {
-        switch (ch) {
-            '<' => try w.writeAll("&lt;"),
-            '>' => try w.writeAll("&gt;"),
-            '&' => try w.writeAll("&amp;"),
-            '"' => try w.writeAll("&quot;"),
-            else => try w.writeByte(ch),
-        }
-    }
+    try @import("escape.zig").writeText(w, text);
 }
 
 test "the learn-path directive expands only on its own line" {

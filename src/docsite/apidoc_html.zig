@@ -126,7 +126,7 @@ pub fn renderDocMarkdown(
     index: *const xref_index.Index,
 ) Error![]const u8 {
     if (text.len == 0) return "";
-    const first = try markdown.render(arena, text, .{ .page = page, .linker = index });
+    const first = try markdown.render(arena, text, .{ .page = page, .linker = index, .compute_plain = false });
 
     var rewrites: std.ArrayListUnmanaged(markdown.Rewrite) = .empty;
     for (first.links) |link| {
@@ -140,7 +140,7 @@ pub fn renderDocMarkdown(
         return first.html;
     }
 
-    const second = try markdown.render(arena, text, .{ .page = page, .rewrites = rewrites.items, .linker = index });
+    const second = try markdown.render(arena, text, .{ .page = page, .rewrites = rewrites.items, .linker = index, .compute_plain = false });
     for (second.links) |link| try link_list.append(arena, link);
     return second.html;
 }

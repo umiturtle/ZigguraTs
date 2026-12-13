@@ -31,6 +31,8 @@ pub const RenderOptions = struct {
     /// destination instead of five. The API pages relax it (`repeat_xrefs`), because a declaration
     /// page is read as a reference, not as prose.
     repeat_xrefs: bool = false,
+    /// When `false`, skips extracting tag-free `Document.plain` for callers that only need HTML and links.
+    compute_plain: bool = true,
 };
 
 /// One resolved `` `Name` `` → `href` (site-relative) pair.

@@ -196,8 +196,7 @@ pub fn collectSources(arena: Allocator, io: Io) ![]const Source {
             const path = try std.fmt.allocPrint(arena, "examples/{s}/{s}", .{ example, name });
             // A missing example (or a translation still being written) is simply not part of the
             // site; the checker is what makes a permanent gap fail CI.
-            const bytes = cwd.readFileAlloc(io, path, arena, .limited(1024 * 1024)) catch continue;
-            _ = bytes;
+            _ = cwd.statFile(io, path, .{}) catch continue;
             try list.append(arena, .{
                 .path = path,
                 .key = .samples,

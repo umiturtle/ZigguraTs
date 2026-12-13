@@ -280,6 +280,8 @@ pub fn generate(arena: Allocator, io: Io, out_path: []const u8, publish_demos: b
     const out_dir = try cwd.openDir(io, out_path, .{ .iterate = true });
     defer out_dir.close(io);
 
+    var emitted_html: std.StringHashMapUnmanaged([]const u8) = .empty;
+
     for (rendered) |page| {
         const page_groups = if (page.lang == .en) groups_en else groups_ja;
         const related = try render.renderRelatedApi(arena, page.href, page.lang, page.xrefs);
@@ -301,18 +303,21 @@ pub fn generate(arena: Allocator, io: Io, out_path: []const u8, publish_demos: b
             .alt_href = page.alt_href,
         }, page.href);
         try render.writeInDir(io, arena, out_dir, page.href, html);
+        try emitted_html.put(arena, page.href, html);
         report.pages += 1;
         report.bytes += html.len;
     }
 
     for (sections) |section| {
         const body = try site.renderDirectoryBody(arena, section.dir, section.entries);
+        const section_href = try std.fmt.allocPrint(arena, "{s}/index.html", .{section.dir});
         const html = try site.renderPage(arena, .{
             .active_href = "",
             .groups = groups,
             .body = body,
-        }, try std.fmt.allocPrint(arena, "{s}/index.html", .{section.dir}));
-        try render.writeInDir(io, arena, out_dir, try std.fmt.allocPrint(arena, "{s}/index.html", .{section.dir}), html);
+        }, section_href);
+        try render.writeInDir(io, arena, out_dir, section_href, html);
+        try emitted_html.put(arena, section_href, html);
         report.pages += 1;
         report.bytes += html.len;
     }
@@ -331,6 +336,7 @@ pub fn generate(arena: Allocator, io: Io, out_path: []const u8, publish_demos: b
             .next = if (page_index + 1 < api.pages.len) .{ .title = api.pages[page_index + 1].title, .href = api.pages[page_index + 1].href } else null,
         }, page.href);
         try render.writeInDir(io, arena, out_dir, page.href, html);
+        try emitted_html.put(arena, page.href, html);
         report.pages += 1;
         report.bytes += html.len;
     }
@@ -357,6 +363,7 @@ pub fn generate(arena: Allocator, io: Io, out_path: []const u8, publish_demos: b
             .plain = try pages.errorIndexPlain(arena, errors),
         }, corpus.errors_href);
         try render.writeInDir(io, arena, out_dir, corpus.errors_href, html);
+        try emitted_html.put(arena, corpus.errors_href, html);
         report.pages += 1;
         report.bytes += html.len;
     }
@@ -366,6 +373,7 @@ pub fn generate(arena: Allocator, io: Io, out_path: []const u8, publish_demos: b
         const landing = try landing_page.renderLanding(arena, lang, if (lang == .en) groups_en else groups_ja, api, errors.len);
         const path = if (lang == .en) "en/index.html" else "index.html";
         try render.writeInDir(io, arena, out_dir, path, landing);
+        try emitted_html.put(arena, path, landing);
         report.bytes += landing.len;
         report.pages += 1;
     }
@@ -398,6 +406,7 @@ pub fn generate(arena: Allocator, io: Io, out_path: []const u8, publish_demos: b
             .alt_href = if (lang == .en) "404.html" else "en/404.html",
         }, path);
         try render.writeInDir(io, arena, out_dir, path, html);
+        try emitted_html.put(arena, path, html);
         report.bytes += html.len;
     }
 
@@ -466,7 +475,7 @@ pub fn generate(arena: Allocator, io: Io, out_path: []const u8, publish_demos: b
     // 5b. The demos and the templates reference assets that the Markdown link check cannot see
     //     (`<link href>`, `<script src>`, `url(…)`), so every emitted page is verified against the
     //     files that were actually written. A 404 on Pages is a build failure, not a surprise.
-    report.assets = try assets.verifyAssets(arena, io, out_dir);
+    report.assets = try assets.verifyAssetsWithPreloaded(arena, io, out_dir, &emitted_html);
 
     return report;
 }

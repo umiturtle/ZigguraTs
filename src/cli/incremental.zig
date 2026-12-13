@@ -31,6 +31,24 @@ pub const Mode = enum { none, skip, css, assets, check, full };
 /// blob is treated as unresolvable (and therefore forces a conservative full build).
 const max_source_bytes = 8 * 1024 * 1024;
 
+const PathBuf = struct {
+    buf: [Io.Dir.max_path_bytes]u8 = undefined,
+    owned: ?[]u8 = null,
+
+    fn format(self: *PathBuf, gpa: Allocator, dir: []const u8, rel: []const u8) ![]const u8 {
+        if (dir.len + 1 + rel.len <= self.buf.len) {
+            return std.fmt.bufPrint(&self.buf, "{s}/{s}", .{ dir, rel }) catch unreachable;
+        }
+        const alloced = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir, rel });
+        self.owned = alloced;
+        return alloced;
+    }
+
+    fn deinit(self: *PathBuf, gpa: Allocator) void {
+        if (self.owned) |p| gpa.free(p);
+    }
+};
+
 /// Project-relative files reachable from the app's root source file.
 pub const Graph = struct {
     gpa: Allocator,
@@ -48,8 +66,8 @@ pub const Graph = struct {
     /// `root` is project-relative (`src/main.zig`). `project_dir` is prepended for every read.
     /// The walk is breadth-first with a visited set, so import cycles terminate.
     pub fn build(gpa: Allocator, io: Io, project_dir: []const u8, root: []const u8) !Graph {
-        // Everything discovered during the walk is temporary; only the final key set is owned by
-        // `gpa`. An arena keeps the cycle/duplicate paths and read buffers leak-free on error.
+        // Temporary queued `.zig` paths live in `arena`; file contents and per-spec buffers are
+        // freed via `gpa` on each iteration so large trees do not pile up in the arena.
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -57,32 +75,61 @@ pub const Graph = struct {
         var self: Graph = .{ .gpa = gpa };
         errdefer self.deinit();
 
+        var scanned: std.StringHashMapUnmanaged(void) = .empty;
+        defer scanned.deinit(arena);
+
         var queue: std.ArrayListUnmanaged([]const u8) = .empty;
         defer queue.deinit(arena);
-        try queue.append(arena, root);
+        try queue.append(arena, try arena.dupe(u8, root));
 
         const cwd = Io.Dir.cwd();
         var cursor: usize = 0;
         while (cursor < queue.items.len) : (cursor += 1) {
             const path = queue.items[cursor];
-            if (self.files.contains(path)) continue;
-            try self.files.put(gpa, try gpa.dupe(u8, path), {});
+            if (scanned.contains(path)) continue;
+            try scanned.put(arena, path, {});
+            if (!self.files.contains(path)) {
+                try self.files.ensureUnusedCapacity(gpa, 1);
+                self.files.putAssumeCapacity(try gpa.dupe(u8, path), {});
+            }
 
-            const full = try std.fmt.allocPrint(arena, "{s}/{s}", .{ project_dir, path });
-            const bytes = cwd.readFileAlloc(io, full, arena, .limited(max_source_bytes)) catch {
-                self.complete = false;
-                continue;
-            };
-
-            var scanner = ImportScanner{ .bytes = bytes, .gpa = arena };
-            while (scanner.next()) |spec| {
-                const resolved = resolveImport(arena, path, spec.name, spec.is_file) catch {
+            const bytes = blk: {
+                var full_buf: PathBuf = .{};
+                defer full_buf.deinit(gpa);
+                const full = try full_buf.format(gpa, project_dir, path);
+                break :blk cwd.readFileAlloc(io, full, gpa, .limited(max_source_bytes)) catch {
                     self.complete = false;
                     continue;
                 };
+            };
+            defer gpa.free(bytes);
+
+            var scanner = ImportScanner{ .bytes = bytes, .gpa = gpa };
+            while (try scanner.next()) |spec| {
+                defer spec.deinit(gpa);
+                const resolved = resolveImport(gpa, path, spec.name, spec.is_file) catch {
+                    self.complete = false;
+                    continue;
+                };
+                defer if (resolved.path) |p| gpa.free(p);
                 // A build-system package import has no project file to walk.
                 const candidate = resolved.path orelse continue;
-                try queue.append(arena, candidate);
+                if (spec.is_file) {
+                    if (!self.files.contains(candidate)) {
+                        try self.files.ensureUnusedCapacity(gpa, 1);
+                        var embed_buf: PathBuf = .{};
+                        defer embed_buf.deinit(gpa);
+                        const embed_full = try embed_buf.format(gpa, project_dir, candidate);
+                        if (cwd.statFile(io, embed_full, .{})) |_| {} else |_| {
+                            self.complete = false;
+                        }
+                        self.files.putAssumeCapacity(try gpa.dupe(u8, candidate), {});
+                    }
+                    continue;
+                }
+                if (!scanned.contains(candidate)) {
+                    try queue.append(arena, try arena.dupe(u8, candidate));
+                }
             }
         }
         return self;
@@ -97,85 +144,132 @@ const Spec = struct {
     name: []const u8,
     /// `@embedFile` always names a file; `@import` only when it looks like a path.
     is_file: bool,
+    owned: bool = false,
+
+    fn deinit(self: Spec, gpa: Allocator) void {
+        if (self.owned) gpa.free(self.name);
+    }
 };
 
-/// Finds `@import("…")` / `@embedFile("…")` string literals outside comments. A commented-out
-/// import must not make the graph look incomplete (which would silently disable the fast path).
+/// Finds `@import("…")` / `@embedFile("…")` string literals outside comments and literals.
+/// False positives inside strings or comments would make the graph look incomplete (which would
+/// silently disable the fast path).
 const ImportScanner = struct {
     bytes: []const u8,
     gpa: Allocator,
     cursor: usize = 0,
-    line_comment: bool = false,
-    block_comment: bool = false,
 
-    fn next(self: *ImportScanner) ?Spec {
+    fn skipQuoted(bytes: []const u8, cursor: *usize, quote: u8) void {
+        cursor.* += 1;
+        while (cursor.* < bytes.len) {
+            const ch = bytes[cursor.*];
+            cursor.* += 1;
+            if (ch == quote or ch == '\n') return;
+            if (ch == '\\' and cursor.* < bytes.len and bytes[cursor.*] != '\n') {
+                cursor.* += 1;
+            }
+        }
+    }
+
+    fn next(self: *ImportScanner) Allocator.Error!?Spec {
         while (self.cursor < self.bytes.len) {
             const c = self.bytes[self.cursor];
-            if (c == '\n') {
-                self.line_comment = false;
-                self.cursor += 1;
-                continue;
-            }
-            if (self.line_comment) {
-                self.cursor += 1;
-                continue;
-            }
-            if (self.block_comment) {
-                if (c == '*' and self.cursor + 1 < self.bytes.len and self.bytes[self.cursor + 1] == '/') {
-                    self.block_comment = false;
-                    self.cursor += 2;
-                } else {
-                    self.cursor += 1;
-                }
-                continue;
-            }
             if (c == '/' and self.cursor + 1 < self.bytes.len) {
                 if (self.bytes[self.cursor + 1] == '/') {
-                    self.line_comment = true;
-                    self.cursor += 2;
+                    if (std.mem.indexOfScalarPos(u8, self.bytes, self.cursor + 2, '\n')) |nl| {
+                        self.cursor = nl + 1;
+                    } else {
+                        self.cursor = self.bytes.len;
+                    }
                     continue;
                 }
                 if (self.bytes[self.cursor + 1] == '*') {
-                    self.block_comment = true;
-                    self.cursor += 2;
+                    if (std.mem.indexOfPos(u8, self.bytes, self.cursor + 2, "*/")) |end| {
+                        self.cursor = end + 2;
+                    } else {
+                        self.cursor = self.bytes.len;
+                    }
                     continue;
                 }
             }
-            const is_import = std.mem.startsWith(u8, self.bytes[self.cursor..], "@import(");
-            const is_embed = std.mem.startsWith(u8, self.bytes[self.cursor..], "@embedFile(");
-            if (is_import or is_embed) {
-                self.cursor += if (is_import) "@import(".len else "@embedFile(".len;
-                while (self.cursor < self.bytes.len and (self.bytes[self.cursor] == ' ' or self.bytes[self.cursor] == '\t')) self.cursor += 1;
-                if (self.cursor >= self.bytes.len or self.bytes[self.cursor] != '"') continue;
-                self.cursor += 1;
-                var value: std.ArrayListUnmanaged(u8) = .empty;
-                errdefer value.deinit(self.gpa);
-                while (self.cursor < self.bytes.len) {
-                    const ch = self.bytes[self.cursor];
+            if (c == '\\' and self.cursor + 1 < self.bytes.len and self.bytes[self.cursor + 1] == '\\') {
+                if (std.mem.indexOfScalarPos(u8, self.bytes, self.cursor + 2, '\n')) |nl| {
+                    self.cursor = nl + 1;
+                } else {
+                    self.cursor = self.bytes.len;
+                }
+                continue;
+            }
+            if (c == '"' or c == '\'') {
+                skipQuoted(self.bytes, &self.cursor, c);
+                continue;
+            }
+            if (c == '@') {
+                if (self.cursor + 1 < self.bytes.len and self.bytes[self.cursor + 1] == '"') {
                     self.cursor += 1;
-                    if (ch == '"') break;
-                    if (ch == '\\' and self.cursor < self.bytes.len) {
-                        const escaped = self.bytes[self.cursor];
+                    skipQuoted(self.bytes, &self.cursor, '"');
+                    continue;
+                }
+                const is_import = std.mem.startsWith(u8, self.bytes[self.cursor..], "@import(");
+                const is_embed = !is_import and std.mem.startsWith(u8, self.bytes[self.cursor..], "@embedFile(");
+                if (is_import or is_embed) {
+                    self.cursor += if (is_import) "@import(".len else "@embedFile(".len;
+                    while (self.cursor < self.bytes.len and
+                        (self.bytes[self.cursor] == ' ' or self.bytes[self.cursor] == '\t' or
+                            self.bytes[self.cursor] == '\r' or self.bytes[self.cursor] == '\n'))
+                    {
                         self.cursor += 1;
-                        // Zig string escapes that matter for a path: a literal quote/backslash/slash.
-                        value.append(self.gpa, switch (escaped) {
-                            'n' => '\n',
-                            'r' => '\r',
-                            't' => '\t',
-                            else => escaped,
-                        }) catch {
-                            value.deinit(self.gpa);
-                            return null;
-                        };
-                        continue;
                     }
-                    value.append(self.gpa, ch) catch {
-                        value.deinit(self.gpa);
+                    if (self.cursor >= self.bytes.len or self.bytes[self.cursor] != '"') continue;
+                    self.cursor += 1;
+                    const str_start = self.cursor;
+                    const hit = std.mem.indexOfAnyPos(u8, self.bytes, str_start, "\n\"\\") orelse {
+                        self.cursor = self.bytes.len;
                         return null;
                     };
+                    if (self.bytes[hit] == '\n') {
+                        self.cursor = hit + 1;
+                        continue;
+                    }
+                    if (self.bytes[hit] == '"') {
+                        self.cursor = hit + 1;
+                        return .{ .name = self.bytes[str_start..hit], .is_file = is_embed, .owned = false };
+                    }
+                    var value: std.ArrayListUnmanaged(u8) = .empty;
+                    errdefer value.deinit(self.gpa);
+                    try value.appendSlice(self.gpa, self.bytes[str_start..hit]);
+                    self.cursor = hit;
+                    var closed = false;
+                    while (self.cursor < self.bytes.len) {
+                        const ch = self.bytes[self.cursor];
+                        self.cursor += 1;
+                        if (ch == '"') {
+                            closed = true;
+                            break;
+                        }
+                        if (ch == '\n') break;
+                        if (ch == '\\') {
+                            if (self.cursor >= self.bytes.len) break;
+                            const escaped = self.bytes[self.cursor];
+                            self.cursor += 1;
+                            if (escaped == '\n') break;
+                            // Zig string escapes that matter for a path: a literal quote/backslash/slash.
+                            try value.append(self.gpa, switch (escaped) {
+                                'n' => '\n',
+                                'r' => '\r',
+                                't' => '\t',
+                                else => escaped,
+                            });
+                            continue;
+                        }
+                        try value.append(self.gpa, ch);
+                    }
+                    if (!closed) {
+                        value.deinit(self.gpa);
+                        continue;
+                    }
+                    return .{ .name = try value.toOwnedSlice(self.gpa), .is_file = is_embed, .owned = true };
                 }
-                const name = value.toOwnedSlice(self.gpa) catch return null;
-                return .{ .name = name, .is_file = is_embed };
             }
             self.cursor += 1;
         }
@@ -357,16 +451,181 @@ test "ImportScanner ignores comments and finds both import forms" {
     var scanner = ImportScanner{ .bytes = src, .gpa = testing.allocator };
     var found: [8][]const u8 = undefined;
     var n: usize = 0;
-    while (scanner.next()) |spec| {
-        found[n] = spec.name;
+    defer for (found[0..n]) |name| testing.allocator.free(name);
+    while (try scanner.next()) |spec| {
+        defer spec.deinit(testing.allocator);
+        try testing.expect(!spec.owned);
+        found[n] = try testing.allocator.dupe(u8, spec.name);
         n += 1;
     }
-    defer for (found[0..n]) |name| testing.allocator.free(name);
     try testing.expectEqual(@as(usize, 4), n);
     try testing.expectEqualStrings("real.zig", found[0]);
     try testing.expectEqualStrings("data.bin", found[1]);
     try testing.expectEqualStrings("zts_web", found[2]);
     try testing.expectEqualStrings("spaced.zig", found[3]);
+}
+
+test "ImportScanner ignores string, char, multiline and quoted-identifier literals" {
+    const src =
+        \\const s1 = "@import(\"ghost1.zig\")";
+        \\const s2 = "tail\\" ++ @import("real1.zig");
+        \\const s3 = "escaped \" @embedFile(\"ghost2.bin\") \\";
+        \\const ch1 = '"';
+        \\const after_quote_char = @import("real2.zig");
+        \\const ch2 = '\'';
+        \\const ch3 = '\\';
+        \\const ch4 = '@';
+        \\const ml =
+        \\    \\const fake = @import("ghost3.zig");
+        \\    \\const quote_open = "
+        \\;
+        \\const @"@import(\"ghost4.zig\")" = 1;
+        \\const real3 = @import("real3.zig");
+    ;
+    var scanner = ImportScanner{ .bytes = src, .gpa = testing.allocator };
+    var found: [8][]const u8 = undefined;
+    var n: usize = 0;
+    defer for (found[0..n]) |name| testing.allocator.free(name);
+    while (try scanner.next()) |spec| {
+        defer spec.deinit(testing.allocator);
+        found[n] = try testing.allocator.dupe(u8, spec.name);
+        n += 1;
+    }
+    try testing.expectEqual(@as(usize, 3), n);
+    try testing.expectEqualStrings("real1.zig", found[0]);
+    try testing.expectEqualStrings("real2.zig", found[1]);
+    try testing.expectEqualStrings("real3.zig", found[2]);
+}
+
+test "ImportScanner uses zero-copy slices for plain paths and frees escaped/EOF specs" {
+    const src =
+        \\const plain = @import("plain/mod.zig");
+        \\const esc = @embedFile("dir\\asset\t.bin");
+    ;
+    var scanner = ImportScanner{ .bytes = src, .gpa = testing.allocator };
+
+    const first = (try scanner.next()).?;
+    defer first.deinit(testing.allocator);
+    try testing.expect(!first.owned);
+    try testing.expect(!first.is_file);
+    try testing.expectEqualStrings("plain/mod.zig", first.name);
+    try testing.expect(@intFromPtr(first.name.ptr) >= @intFromPtr(src.ptr));
+    try testing.expect(@intFromPtr(first.name.ptr) < @intFromPtr(src.ptr) + src.len);
+
+    const second = (try scanner.next()).?;
+    defer second.deinit(testing.allocator);
+    try testing.expect(second.owned);
+    try testing.expect(second.is_file);
+    try testing.expectEqualStrings("dir\\asset\t.bin", second.name);
+    try testing.expect((try scanner.next()) == null);
+
+    // Unterminated strings at EOF (both plain and escaped) must return null with 0 leaks.
+    var eof_plain = ImportScanner{ .bytes = "const x = @import(\"unclosed", .gpa = testing.allocator };
+    try testing.expect((try eof_plain.next()) == null);
+
+    var eof_esc = ImportScanner{ .bytes = "const x = @import(\"a\\\\unclosed", .gpa = testing.allocator };
+    try testing.expect((try eof_esc.next()) == null);
+
+    var eof_trailing_slash = ImportScanner{ .bytes = "const x = @import(\"a\\", .gpa = testing.allocator };
+    try testing.expect((try eof_trailing_slash.next()) == null);
+
+    // Unterminated literals must stop at '\n' without eating subsequent lines or flipping quote parity.
+    const newline_src =
+        "const a = @import(\"foo\n" ++
+        "const b = @import(\"bar.zig\");\n" ++
+        "const c = @import(\"a\\\\b\n" ++
+        "const d = @import(\"baz.zig\");\n" ++
+        "const e = @import(\"a\\\n" ++
+        "const f = @import(\"qux.zig\");\n";
+    var nl_scan = ImportScanner{ .bytes = newline_src, .gpa = testing.allocator };
+    for ([_][]const u8{ "bar.zig", "baz.zig", "qux.zig" }) |expected| {
+        const s = (try nl_scan.next()).?;
+        defer s.deinit(testing.allocator);
+        try testing.expectEqualStrings(expected, s.name);
+    }
+    try testing.expect((try nl_scan.next()) == null);
+
+    // OOM while decoding an escaped path must propagate instead of returning null.
+    var fail_alloc = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var oom_scan = ImportScanner{ .bytes = "const x = @import(\"a\\\\b.zig\");", .gpa = fail_alloc.allocator() };
+    try testing.expectError(error.OutOfMemory, oom_scan.next());
+}
+
+test "Graph tracks [USER_0] assets without scanning their bytes and flags missing assets" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/main.zig", .data =
+        \\const asset = @embedFile("asset.txt");
+    });
+    // The embedded text happens to contain `@import`, which is data, not Zig source.
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/asset.txt", .data =
+        \\const fake = @import("nope.zig");
+    });
+
+    const root_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer testing.allocator.free(root_dir);
+    var graph = try Graph.build(testing.allocator, io, root_dir, "src/main.zig");
+    defer graph.deinit();
+
+    try testing.expect(graph.complete);
+    try testing.expect(graph.isRelevant("src/main.zig"));
+    try testing.expect(graph.isRelevant("src/asset.txt"));
+    try testing.expect(!graph.isRelevant("src/nope.zig"));
+
+    try tmp.dir.deleteFile(io, "src/asset.txt");
+    var incomplete = try Graph.build(testing.allocator, io, root_dir, "src/main.zig");
+    defer incomplete.deinit();
+    try testing.expect(!incomplete.complete);
+}
+
+test "Graph scans transitive deps when a file is both @embedFile'd and @import'ed and never hides OOM" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/main.zig", .data =
+        \\const raw = @embedFile("foo.zig");
+        \\const mod = @import("foo.zig");
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/foo.zig", .data =
+        \\const bar = @import("bar.zig");
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/bar.zig", .data = "pub const v = 1;" });
+
+    const root_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer testing.allocator.free(root_dir);
+    var graph = try Graph.build(testing.allocator, io, root_dir, "src/main.zig");
+    defer graph.deinit();
+
+    try testing.expect(graph.complete);
+    try testing.expect(graph.isRelevant("src/main.zig"));
+    try testing.expect(graph.isRelevant("src/foo.zig"));
+    try testing.expect(graph.isRelevant("src/bar.zig"));
+
+    // OOM on an escaped import never returns complete == true with missing deps.
+    try tmp.dir.createDirPath(io, "src/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/sub/bar.zig", .data = "pub const x = 2;" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/main.zig", .data =
+        \\const mod = @import("sub\/bar.zig");
+    });
+    var saw_complete = false;
+    for (0..64) |i| {
+        var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = i });
+        if (Graph.build(fa.allocator(), io, root_dir, "src/main.zig")) |g_val| {
+            var g = g_val;
+            defer g.deinit();
+            if (g.complete) {
+                try testing.expect(g.isRelevant("src/sub/bar.zig"));
+                saw_complete = true;
+                break;
+            }
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+    try testing.expect(saw_complete);
 }
 
 test "Graph follows transitive imports and terminates on a cycle" {
