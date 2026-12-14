@@ -15,6 +15,7 @@
 //!    COOP/COEP isolation headers), and SPA `404.html` fallback automatically.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const testing = std.testing;
@@ -22,6 +23,7 @@ const testing = std.testing;
 const foundation = @import("zts_foundation");
 const web = @import("zts_web");
 const wasm = @import("zts_wasm");
+const manifest_gen = @import("manifest_gen.zig");
 
 const glob = foundation.glob;
 const html_escape = foundation.html_escape;
@@ -101,10 +103,20 @@ pub fn relativeRootPrefixAlloc(allocator: Allocator, out_sub_path: []const u8) A
 }
 
 /// Converts a clean route (`"/"`, `"/about"`, `"/about/"`, `"/feed.html"`) into a relative output file path inside `dist/`.
-pub fn routeToOutputSubPathAlloc(allocator: Allocator, raw_route: []const u8) Allocator.Error![]u8 {
-    const trimmed = std.mem.trim(u8, raw_route, "/");
-    if (trimmed.len == 0) return allocator.dupe(u8, "index.html");
-    if (std.mem.endsWith(u8, trimmed, ".html") or std.mem.endsWith(u8, trimmed, ".htm")) {
+/// Rejects `..`, `.`, `\`, `:`, NUL, DEL, ASCII control chars, empty segments, and `//` prefixes.
+pub fn routeToOutputSubPathAlloc(allocator: Allocator, raw_route: []const u8) (Allocator.Error || error{InvalidPath})![]u8 {
+    for (raw_route) |b| {
+        if (b < 0x20 or b == 0x7f or b == '\\' or b == ':') return error.InvalidPath;
+    }
+    if (raw_route.len == 0 or std.mem.eql(u8, raw_route, "/")) {
+        return allocator.dupe(u8, "index.html");
+    }
+    var trimmed = if (raw_route[0] == '/') raw_route[1..] else raw_route;
+    if (trimmed.len > 0 and trimmed[trimmed.len - 1] == '/') {
+        trimmed = trimmed[0 .. trimmed.len - 1];
+    }
+    try manifest_gen.validateRelativeAssetPath(trimmed);
+    if (std.ascii.endsWithIgnoreCase(trimmed, ".html") or std.ascii.endsWithIgnoreCase(trimmed, ".htm")) {
         return allocator.dupe(u8, trimmed);
     }
     return std.fmt.allocPrint(allocator, "{s}/index.html", .{trimmed});
@@ -148,7 +160,7 @@ fn writeHeadSnippet(
     window_label: []const u8,
     wasm_url: []const u8,
     asset_base: []const u8,
-    bootstrap_url: []const u8,
+    bootstrap_url: ?[]const u8,
     route_meta: ?PrerenderRoute,
 ) std.Io.Writer.Error!void {
     if (route_meta) |rm| {
@@ -171,11 +183,21 @@ fn writeHeadSnippet(
         }
     }
 
-    try wasm.js_bootstrap.writeExternalHtmlTags(w, .{
-        .label = window_label,
-        .wasm_url = wasm_url,
-        .asset_base_url = asset_base,
-    }, bootstrap_url);
+    if (bootstrap_url) |url| {
+        try wasm.js_bootstrap.writeExternalHtmlTags(w, .{
+            .label = window_label,
+            .wasm_url = wasm_url,
+            .asset_base_url = asset_base,
+        }, url);
+    } else {
+        // `404.html` can be served at any unknown nested URL depth on GitHub/Cloudflare Pages,
+        // so it keeps an inline bootstrap instead of a relative `<script src="./_zts/bootstrap.js">`.
+        try wasm.js_bootstrap.writeInlineHtmlTag(w, .{
+            .label = window_label,
+            .wasm_url = wasm_url,
+            .asset_base_url = asset_base,
+        });
+    }
 }
 
 fn writeHtmlHeadSnippet(
@@ -191,8 +213,12 @@ fn writeHtmlHeadSnippet(
     defer allocator.free(wasm_url);
     const asset_base = try std.fmt.allocPrint(allocator, "{s}_zts/assets/", .{prefix});
     defer allocator.free(asset_base);
-    const bootstrap_url = try std.fmt.allocPrint(allocator, "{s}_zts/bootstrap.js", .{prefix});
-    defer allocator.free(bootstrap_url);
+    const use_inline = std.mem.eql(u8, out_sub_path, "404.html");
+    const bootstrap_url: ?[]const u8 = if (use_inline)
+        null
+    else
+        try std.fmt.allocPrint(allocator, "{s}_zts/bootstrap.js", .{prefix});
+    defer if (bootstrap_url) |url| allocator.free(url);
 
     var aw: std.Io.Writer.Allocating = .init(allocator);
     errdefer aw.deinit();
@@ -265,10 +291,32 @@ fn transformHtmlPageAlloc(
 }
 
 fn writeDistFile(io: Io, dist_dir: Io.Dir, sub_path: []const u8, data: []const u8) !void {
-    if (std.mem.lastIndexOfScalar(u8, sub_path, '/')) |slash| {
-        try dist_dir.createDirPath(io, sub_path[0..slash]);
+    try manifest_gen.writeFileNoSymlinks(io, dist_dir, sub_path, data);
+}
+
+fn copyAssetFileNoSymlink(
+    io: Io,
+    src_dir: Io.Dir,
+    src_norm_path: []const u8,
+    dist_dir: Io.Dir,
+    dest_sub_path: []const u8,
+) !void {
+    const src_file = try manifest_gen.openRegularFileNoSymlink(io, src_dir, src_norm_path);
+    defer src_file.close(io);
+
+    // Always create a fresh writable target file (never inherit read-only `0444` from source).
+    const dest_file = try manifest_gen.createWritableFileNoSymlink(io, dist_dir, dest_sub_path);
+    defer dest_file.close(io);
+
+    var buf: [8192]u8 = undefined;
+    var bufs = [_][]u8{&buf};
+    while (true) {
+        const n = src_file.readStreaming(io, &bufs) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        if (n > 0) try dest_file.writeStreamingAll(io, buf[0..n]);
     }
-    try dist_dir.writeFile(io, .{ .sub_path = sub_path, .data = data });
 }
 
 fn matchesAnyScope(patterns: []const []const u8, path: []const u8) bool {
@@ -313,17 +361,23 @@ pub fn exportStaticSite(
         defer allocator.free(final_html);
 
         try writeDistFile(io, dist_dir, out_rel, final_html);
-        try rendered_set.put(allocator, out_rel, {});
+        if (rendered_set.contains(out_rel)) {
+            allocator.free(out_rel);
+        } else {
+            try rendered_set.put(allocator, out_rel, {});
+        }
         report.html_pages_written += 1;
     }
 
     // 2. Emit every remaining embedded/hosted frontend entry.
     for (opts.assets.entries) |entry| {
-        const trimmed = std.mem.trimStart(u8, entry.path, "/");
+        const trimmed = if (entry.path.len > 0 and entry.path[0] == '/') entry.path[1..] else entry.path;
         if (trimmed.len == 0) continue;
+        try manifest_gen.validateRelativeAssetPath(trimmed);
         if (rendered_set.contains(trimmed)) continue;
 
-        const is_html = std.mem.endsWith(u8, trimmed, ".html") or std.mem.endsWith(u8, trimmed, ".htm");
+        const is_html = std.ascii.endsWithIgnoreCase(trimmed, ".html") or
+            std.ascii.endsWithIgnoreCase(trimmed, ".htm");
         if (is_html) {
             const final_html = try transformHtmlPageAlloc(allocator, entry.bytes, trimmed, opts.window_label, null);
             defer allocator.free(final_html);
@@ -360,19 +414,17 @@ pub fn exportStaticSite(
         report.wasm_bytes_written = wasm_bin.len;
     }
 
-    // 5. Copy glob-scoped runtime assets, strictly rejecting out-of-scope files!
+    // 5. Copy glob-scoped runtime assets, strictly rejecting symlinks and out-of-scope files!
     if (opts.asset_source_dir) |src_dir| {
         var walker = try src_dir.walk(allocator);
         defer walker.deinit();
 
         while (try walker.next(io)) |entry| {
+            if (entry.kind == .sym_link) return error.SymlinkNotAllowed;
             if (entry.kind != .file) continue;
 
-            const norm = try allocator.dupe(u8, entry.path);
+            const norm = try manifest_gen.walkedRelativePathAlloc(allocator, entry.path);
             defer allocator.free(norm);
-            for (norm) |*c| {
-                if (c.* == '\\') c.* = '/';
-            }
 
             if (!matchesAnyScope(opts.asset_scope_globs, norm)) {
                 report.skipped_out_of_scope_assets += 1;
@@ -382,10 +434,7 @@ pub fn exportStaticSite(
             const dest_path = try std.fmt.allocPrint(allocator, "_zts/assets/{s}", .{norm});
             defer allocator.free(dest_path);
 
-            if (std.mem.lastIndexOfScalar(u8, dest_path, '/')) |slash| {
-                try dist_dir.createDirPath(io, dest_path[0..slash]);
-            }
-            try src_dir.copyFile(entry.path, dist_dir, dest_path, io, .{});
+            try copyAssetFileNoSymlink(io, src_dir, norm, dist_dir, dest_path);
             report.bundled_assets_written += 1;
         }
     }
@@ -492,6 +541,12 @@ test "exportStaticSite computes subpath-safe Wasm URLs, pre-renders routes safel
     try testing.expect(std.mem.indexOf(u8, nested_html, "<div id=\"app\"><article>Pre-rendered Prologue</article></div>") != null);
     try testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, nested_html, "<script>alert(1)"));
 
+    // `404.html` must keep inline bootstrap (`writeInlineHtmlTag`) so nested unknown paths still boot.
+    const html_404 = try dist_out.dir.readFileAlloc(testing.io, "404.html", testing.allocator, .unlimited);
+    defer testing.allocator.free(html_404);
+    try testing.expect(std.mem.indexOf(u8, html_404, "function ensureWasm(") != null);
+    try testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, html_404, "src=\"./_zts/bootstrap.js\""));
+
     // `.nojekyll` and `_headers` must exist, scoped asset must match byte-for-byte, and `_zts/assets/secret/key.pem` MUST NOT exist!
     try dist_out.dir.access(testing.io, ".nojekyll", .{});
     try dist_out.dir.access(testing.io, "_headers", .{});
@@ -499,4 +554,243 @@ test "exportStaticSite computes subpath-safe Wasm URLs, pre-renders routes safel
     defer testing.allocator.free(bgm_bytes);
     try testing.expectEqualStrings("OGG_BYTES", bgm_bytes);
     try testing.expectError(error.FileNotFound, dist_out.dir.access(testing.io, "_zts/assets/secret/key.pem", .{}));
+}
+
+test "Item #11: routeToOutputSubPathAlloc and exportStaticSite reject traversal, dot segments, backslash, colon, NUL and control chars" {
+    const ok_root = try routeToOutputSubPathAlloc(testing.allocator, "/");
+    defer testing.allocator.free(ok_root);
+    try testing.expectEqualStrings("index.html", ok_root);
+
+    const ok_well_known = try routeToOutputSubPathAlloc(testing.allocator, "/.well-known/security.txt");
+    defer testing.allocator.free(ok_well_known);
+    try testing.expectEqualStrings(".well-known/security.txt/index.html", ok_well_known);
+
+    const bad_routes = [_][]const u8{
+        "//",
+        "//etc/passwd",
+        "/../secret",
+        "../secret",
+        "/a/../b",
+        ".",
+        "/.",
+        "/./about",
+        "/a/./b",
+        "/a//b",
+        "/a\\b",
+        "\\abs",
+        "C:/foo",
+        "/a:b",
+        "/a\x00b",
+        "/a\nb",
+        "/a\x7fb",
+    };
+    for (bad_routes) |bad| {
+        try testing.expectError(error.InvalidPath, routeToOutputSubPathAlloc(testing.allocator, bad));
+    }
+
+    const bad_entries = [_][]const u8{
+        "//etc/passwd",
+        "/../escape.txt",
+        "../escape.txt",
+        "/./dot.txt",
+        "/a/./b.txt",
+        "/a\\b.txt",
+        "/C:drive.txt",
+        "/a:ads.txt",
+        "/a\x00b.txt",
+        "/a\x7fb.txt",
+        "/dir/",
+    };
+    for (bad_entries) |bad_entry| {
+        var dist_out = testing.tmpDir(.{});
+        defer dist_out.cleanup();
+        const entries = [_]web.StaticAsset{.{ .path = bad_entry, .bytes = "evil" }};
+        try testing.expectError(error.InvalidPath, exportStaticSite(testing.allocator, testing.io, dist_out.dir, .{
+            .assets = .{ .entries = &entries },
+            .emit_spa_404 = false,
+            .emit_nojekyll = false,
+            .emit_headers_file = false,
+        }));
+    }
+}
+
+test "Item #11: exportStaticSite refuses symlinks in dist_dir and asset_source_dir" {
+    var outside_tmp = testing.tmpDir(.{});
+    defer outside_tmp.cleanup();
+    try outside_tmp.dir.writeFile(testing.io, .{ .sub_path = "secret.txt", .data = "OUTSIDE_SECRET" });
+
+    var outside_file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const outside_file_len = try outside_tmp.dir.realPathFile(testing.io, "secret.txt", &outside_file_buf);
+    const outside_file = outside_file_buf[0..outside_file_len];
+
+    var outside_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const outside_dir_len = try outside_tmp.dir.realPath(testing.io, &outside_dir_buf);
+    const outside_dir = outside_dir_buf[0..outside_dir_len];
+
+    const base_assets: web.Assets = .{
+        .entries = &.{.{ .path = "/index.html", .bytes = "<html><head></head><body>ok</body></html>" }},
+    };
+
+    // 1. Intermediate symlink directory in `dist_dir` (`chapters -> outside_dir`).
+    {
+        var dist_out = testing.tmpDir(.{});
+        defer dist_out.cleanup();
+        dist_out.dir.symLink(testing.io, outside_dir, "chapters", .{ .is_directory = true }) catch |err| switch (err) {
+            error.AccessDenied, error.PermissionDenied => return,
+            else => return err,
+        };
+        try testing.expectError(error.SymlinkNotAllowed, exportStaticSite(testing.allocator, testing.io, dist_out.dir, .{
+            .assets = base_assets,
+            .prerender_routes = &.{.{ .route = "/chapters/prologue" }},
+            .emit_spa_404 = false,
+            .emit_nojekyll = false,
+            .emit_headers_file = false,
+        }));
+    }
+
+    // 2. Target symlink file in `dist_dir` (`index.html -> outside_file`).
+    {
+        var dist_out = testing.tmpDir(.{});
+        defer dist_out.cleanup();
+        dist_out.dir.symLink(testing.io, outside_file, "index.html", .{}) catch |err| switch (err) {
+            error.AccessDenied, error.PermissionDenied => return,
+            else => return err,
+        };
+        try testing.expectError(error.SymlinkNotAllowed, exportStaticSite(testing.allocator, testing.io, dist_out.dir, .{
+            .assets = base_assets,
+            .emit_spa_404 = false,
+            .emit_nojekyll = false,
+            .emit_headers_file = false,
+        }));
+        const untouched = try outside_tmp.dir.readFileAlloc(testing.io, "secret.txt", testing.allocator, .unlimited);
+        defer testing.allocator.free(untouched);
+        try testing.expectEqualStrings("OUTSIDE_SECRET", untouched);
+    }
+
+    // 3. Symlinked asset file in `asset_source_dir` (`audio/leak.ogg -> outside_file`).
+    {
+        var asset_src = testing.tmpDir(.{});
+        defer asset_src.cleanup();
+        var dist_out = testing.tmpDir(.{});
+        defer dist_out.cleanup();
+        try asset_src.dir.createDirPath(testing.io, "audio");
+        asset_src.dir.symLink(testing.io, outside_file, "audio/leak.ogg", .{}) catch |err| switch (err) {
+            error.AccessDenied, error.PermissionDenied => return,
+            else => return err,
+        };
+        const src_dir = try asset_src.dir.openDir(testing.io, ".", .{ .iterate = true });
+        defer src_dir.close(testing.io);
+        try testing.expectError(error.SymlinkNotAllowed, exportStaticSite(testing.allocator, testing.io, dist_out.dir, .{
+            .assets = base_assets,
+            .asset_source_dir = src_dir,
+            .asset_scope_globs = &.{"audio/**"},
+            .emit_spa_404 = false,
+            .emit_nojekyll = false,
+            .emit_headers_file = false,
+        }));
+    }
+
+    // 4. Symlinked directory in `asset_source_dir` (`audio -> outside_dir`).
+    {
+        var asset_src = testing.tmpDir(.{});
+        defer asset_src.cleanup();
+        var dist_out = testing.tmpDir(.{});
+        defer dist_out.cleanup();
+        asset_src.dir.symLink(testing.io, outside_dir, "audio", .{ .is_directory = true }) catch |err| switch (err) {
+            error.AccessDenied, error.PermissionDenied => return,
+            else => return err,
+        };
+        const src_dir = try asset_src.dir.openDir(testing.io, ".", .{ .iterate = true });
+        defer src_dir.close(testing.io);
+        try testing.expectError(error.SymlinkNotAllowed, exportStaticSite(testing.allocator, testing.io, dist_out.dir, .{
+            .assets = base_assets,
+            .asset_source_dir = src_dir,
+            .asset_scope_globs = &.{"audio/**"},
+            .emit_spa_404 = false,
+            .emit_nojekyll = false,
+            .emit_headers_file = false,
+        }));
+    }
+}
+
+test "PR #137 Comment #3 & #4: re-exporting read-only source and destination assets succeeds on POSIX and Windows" {
+    const H = struct {
+        fn setRo(dir: Io.Dir, sub: []const u8) !void {
+            const ro_perm: Io.File.Permissions = if (comptime builtin.os.tag == .windows)
+                @fromBackingInt(@as(std.os.windows.DWORD, @bitCast(std.os.windows.FILE.ATTRIBUTE{ .READONLY = true })))
+            else
+                .fromMode(0o444);
+            const f = try dir.openFile(testing.io, sub, .{ .mode = .read_write });
+            defer f.close(testing.io);
+            try f.setPermissions(testing.io, ro_perm);
+        }
+        fn clearRo(dir: Io.Dir, sub: []const u8) void {
+            if (comptime builtin.os.tag == .windows) {
+                manifest_gen.writeFileNoSymlinks(testing.io, dir, sub, "") catch {};
+            } else if (dir.openFile(testing.io, sub, .{ .mode = .read_only })) |f| {
+                defer f.close(testing.io);
+                f.setPermissions(testing.io, .fromMode(0o644)) catch {};
+            } else |_| {}
+        }
+        fn expectRo(dir: Io.Dir, sub: []const u8, want_ro: bool) !void {
+            if (comptime builtin.os.tag == .windows) {
+                const windows = std.os.windows;
+                const f = try dir.openFile(testing.io, sub, .{ .mode = .read_only, .follow_symlinks = false });
+                defer f.close(testing.io);
+                var iosb: windows.IO_STATUS_BLOCK = undefined;
+                var info: windows.FILE.BASIC_INFORMATION = undefined;
+                const rc = windows.ntdll.NtQueryInformationFile(
+                    f.handle,
+                    &iosb,
+                    &info,
+                    @sizeOf(windows.FILE.BASIC_INFORMATION),
+                    .Basic,
+                );
+                try testing.expect(rc == .SUCCESS);
+                try testing.expectEqual(want_ro, info.FileAttributes.READONLY);
+            } else if (comptime @hasDecl(Io.File.Permissions, "readOnly")) {
+                const st = try dir.statFile(testing.io, sub, .{ .follow_symlinks = false });
+                try testing.expectEqual(want_ro, st.permissions.readOnly());
+            }
+        }
+    };
+
+    var asset_src = testing.tmpDir(.{});
+    defer asset_src.cleanup();
+    var dist_out = testing.tmpDir(.{});
+    defer dist_out.cleanup();
+
+    try asset_src.dir.createDirPath(testing.io, "audio");
+    try asset_src.dir.writeFile(testing.io, .{ .sub_path = "audio/ro.ogg", .data = "READONLY_ASSET_BYTES" });
+    try H.setRo(asset_src.dir, "audio/ro.ogg");
+    defer H.clearRo(asset_src.dir, "audio/ro.ogg");
+
+    const site_assets: web.Assets = .{
+        .entries = &.{.{ .path = "/index.html", .bytes = "<html><head></head><body>ok</body></html>" }},
+    };
+    const asset_dir = try asset_src.dir.openDir(testing.io, ".", .{ .iterate = true });
+    defer asset_dir.close(testing.io);
+
+    const export_opts: ExportOptions = .{
+        .assets = site_assets,
+        .asset_source_dir = asset_dir,
+        .asset_scope_globs = &.{"audio/**"},
+    };
+
+    const first = try exportStaticSite(testing.allocator, testing.io, dist_out.dir, export_opts);
+    try testing.expectEqual(@as(usize, 1), first.bundled_assets_written);
+
+    const dest_rel = "_zts/assets/audio/ro.ogg";
+    try H.expectRo(dist_out.dir, dest_rel, false);
+    try H.setRo(dist_out.dir, dest_rel);
+    defer H.clearRo(dist_out.dir, dest_rel);
+    try H.expectRo(dist_out.dir, dest_rel, true);
+
+    const second = try exportStaticSite(testing.allocator, testing.io, dist_out.dir, export_opts);
+    try testing.expectEqual(@as(usize, 1), second.bundled_assets_written);
+    try H.expectRo(dist_out.dir, dest_rel, false);
+
+    const copied = try dist_out.dir.readFileAlloc(testing.io, dest_rel, testing.allocator, .unlimited);
+    defer testing.allocator.free(copied);
+    try testing.expectEqualStrings("READONLY_ASSET_BYTES", copied);
 }

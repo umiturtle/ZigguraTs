@@ -20,6 +20,8 @@ pub const magic = "icns";
 pub const header_size = 8;
 pub const entry_header_size = 8;
 pub const max_entries = 32;
+pub const max_entry_bytes: usize = 16 * 1024 * 1024;
+pub const max_total_bytes: usize = 64 * 1024 * 1024;
 
 pub const IcnsError = error{
     OutOfMemory,
@@ -70,9 +72,11 @@ pub fn buildAlloc(allocator: Allocator, entries: []const Entry) IcnsError![]u8 {
         for (entry.kind) |c| {
             if (!std.ascii.isPrint(c)) return error.BadType;
         }
-        total += entry_header_size + entry.bytes.len;
+        if (entry.bytes.len > max_entry_bytes) return error.TooLarge;
+        const entry_len = std.math.add(u64, entry_header_size, entry.bytes.len) catch return error.TooLarge;
+        total = std.math.add(u64, total, entry_len) catch return error.TooLarge;
+        if (total > max_total_bytes) return error.TooLarge;
     }
-    if (total > std.math.maxInt(u32)) return error.TooLarge;
 
     const sorted = try allocator.dupe(Entry, entries);
     defer allocator.free(sorted);
@@ -99,8 +103,11 @@ pub fn buildAlloc(allocator: Allocator, entries: []const Entry) IcnsError![]u8 {
 /// Parses a container produced by `buildAlloc` (also useful for CI parity checks).
 pub fn parseAlloc(allocator: Allocator, blob: []const u8) IcnsError![]Entry {
     if (blob.len < header_size or !std.mem.eql(u8, blob[0..4], magic)) return error.Truncated;
+    if (blob.len > max_total_bytes) return error.TooLarge;
     const declared = readU32be(blob[4..8]);
+    if (declared > max_total_bytes) return error.TooLarge;
     if (declared != blob.len) return error.BadLength;
+
     var out: std.ArrayList(Entry) = .empty;
     errdefer {
         for (out.items) |e| allocator.free(e.bytes);
@@ -108,14 +115,23 @@ pub fn parseAlloc(allocator: Allocator, blob: []const u8) IcnsError![]Entry {
     }
     var cursor: usize = header_size;
     while (cursor < blob.len) {
+        if (out.items.len >= max_entries) return error.TooManyEntries;
         if (blob.len - cursor < entry_header_size) return error.Truncated;
         var kind: [4]u8 = undefined;
         @memcpy(&kind, blob[cursor .. cursor + 4]);
+        for (kind) |c| {
+            if (!std.ascii.isPrint(c)) return error.BadType;
+        }
         const entry_len = readU32be(blob[cursor + 4 .. cursor + 8]);
-        if (entry_len < entry_header_size or cursor + entry_len > blob.len) return error.BadLength;
-        const data = try allocator.dupe(u8, blob[cursor + entry_header_size .. cursor + entry_len]);
-        try out.append(allocator, .{ .kind = kind, .bytes = data });
-        cursor += entry_len;
+        if (entry_len < entry_header_size or entry_len > blob.len - cursor) return error.BadLength;
+        const payload_len: usize = @intCast(entry_len - entry_header_size);
+        if (payload_len > max_entry_bytes) return error.TooLarge;
+        const data = try allocator.dupe(u8, blob[cursor + entry_header_size .. cursor + entry_header_size + payload_len]);
+        out.append(allocator, .{ .kind = kind, .bytes = data }) catch |err| {
+            allocator.free(data);
+            return err;
+        };
+        cursor += @intCast(entry_len);
     }
     return out.toOwnedSlice(allocator);
 }

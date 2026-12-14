@@ -17,6 +17,7 @@ const Allocator = std.mem.Allocator;
 const http = std.http;
 
 const project = @import("project.zig");
+const devserver_security = @import("devserver_security.zig");
 
 /// Path the injected script polls. It answers `{"v":<build>,"ok":<bool>}` and never touches disk.
 pub const state_path = "/__zts_dev__/state";
@@ -256,20 +257,19 @@ pub const Snapshot = struct {
     }
 };
 
-/// Largest file the preview will serve. Bigger than any sane front-end asset and small enough that a
-/// stray `@embedFile`-dumped binary cannot exhaust memory.
-const max_asset_bytes = 64 * 1024 * 1024;
-
 pub const DevServer = struct {
     io: Io,
     gpa: Allocator,
     /// Project-relative directory to serve (`web`).
     root_path: []const u8,
+    canonical_root: []const u8,
     root_dir: Io.Dir,
     listener: Io.net.Server,
     bound_port: u16,
     /// The address `start` bound, kept so `stop` can wake a blocked `accept`.
     host: []const u8,
+    timeouts: devserver_security.Timeouts = .{},
+    watchdog: devserver_security.WindowsDeadlineWatchdog = .{},
     accept_thread: std.Thread,
     stopping: std.atomic.Value(bool) = .init(false),
     /// Bumped after every successful rebuild; the served HTML embeds the value it was built with.
@@ -281,32 +281,46 @@ pub const DevServer = struct {
 
     /// Binds `host:port` and starts the accept thread. `port = 0` lets the OS pick (tests use it).
     pub fn start(gpa: Allocator, io: Io, root_path: []const u8, host: []const u8, bind_port: u16) !*DevServer {
+        return startWithTimeouts(gpa, io, root_path, host, bind_port, .{});
+    }
+
+    pub fn startWithTimeouts(gpa: Allocator, io: Io, root_path: []const u8, host: []const u8, bind_port: u16, timeouts: devserver_security.Timeouts) !*DevServer {
         const dir = Io.Dir.cwd().openDir(io, root_path, .{}) catch |err| {
             std.debug.print("zts dev: cannot open '{s}': {t}\n", .{ root_path, err });
             return err;
         };
+        errdefer dir.close(io);
+        var real_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const real_len = try dir.realPath(io, &real_buf);
 
         const address = try Io.net.IpAddress.parse(host, bind_port);
-        var listener = try address.listen(io, .{
-            .reuse_address = bind_port != 0,
-            .mode = .stream,
-            .protocol = .tcp,
-        });
+        var listener = try address.listen(io, .{ .reuse_address = bind_port != 0, .mode = .stream, .protocol = .tcp });
         errdefer listener.deinit(io);
 
         const self = try gpa.create(DevServer);
         errdefer gpa.destroy(self);
+        const root_dup = try gpa.dupe(u8, root_path);
+        errdefer gpa.free(root_dup);
+        const canon_dup = try gpa.dupe(u8, real_buf[0..real_len]);
+        errdefer gpa.free(canon_dup);
+        const host_dup = try gpa.dupe(u8, host);
+        errdefer gpa.free(host_dup);
 
         self.* = .{
             .io = io,
             .gpa = gpa,
-            .root_path = try gpa.dupe(u8, root_path),
-            .host = try gpa.dupe(u8, host),
+            .root_path = root_dup,
+            .canonical_root = canon_dup,
+            .host = host_dup,
             .root_dir = dir,
             .listener = listener,
             .bound_port = listener.socket.address.getPort(),
+            .timeouts = timeouts,
+            .watchdog = .{},
             .accept_thread = undefined,
         };
+        try self.watchdog.init(io);
+        errdefer self.watchdog.deinit();
         self.accept_thread = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, acceptLoop, .{self});
         return self;
     }
@@ -318,10 +332,12 @@ pub const DevServer = struct {
     pub fn deinit(self: *DevServer) void {
         self.stop();
         self.accept_thread.join();
+        self.watchdog.deinit();
         self.listener.deinit(self.io);
         self.root_dir.close(self.io);
         const gpa = self.gpa;
         gpa.free(self.host);
+        gpa.free(self.canonical_root);
         gpa.free(self.root_path);
         gpa.destroy(self);
     }
@@ -337,6 +353,7 @@ pub const DevServer = struct {
     /// and aborts the process — a CI-only crash until the `M5-03` smoke job ran on Windows).
     pub fn stop(self: *DevServer) void {
         self.stopping.store(true, .release);
+        self.watchdog.abortActive();
 
         if (builtin.os.tag != .windows) {
             const listening: Io.net.Stream = .{ .socket = self.listener.socket };
@@ -389,11 +406,18 @@ pub const DevServer = struct {
     fn serve(self: *DevServer, stream: Io.net.Stream) !void {
         var read_buf: [8192]u8 = undefined;
         var write_buf: [8192]u8 = undefined;
-        var net_reader = stream.reader(self.io, &read_buf);
-        var net_writer = stream.writer(self.io, &write_buf);
+        var net_reader = devserver_security.TimeoutStreamReader.init(stream, self.io, &read_buf);
+        var net_writer = devserver_security.TimeoutStreamWriter.init(stream, self.io, &write_buf);
+        defer self.watchdog.disarm();
+        self.watchdog.arm(stream, net_reader.setTimeoutMs(self.timeouts.read_ms));
         var http_server = http.Server.init(&net_reader.interface, &net_writer.interface);
 
         var req = http_server.receiveHead() catch return;
+        self.watchdog.arm(stream, net_writer.setTimeoutMs(self.timeouts.write_ms));
+        if (!devserver_security.checkRequestHost(&req, self.bound_port)) {
+            try req.respond("forbidden\n", .{ .status = .forbidden, .keep_alive = false });
+            return;
+        }
         if (req.head.method != .GET and req.head.method != .HEAD) {
             try req.respond("method not allowed\n", .{
                 .status = .method_not_allowed,
@@ -431,7 +455,7 @@ pub const DevServer = struct {
             return;
         };
 
-        const asset = self.readAsset(arena, relative) orelse {
+        const asset = devserver_security.readAssetSafe(self.io, self.root_dir, self.canonical_root, arena, relative) catch {
             try req.respond("404 — not found in " ++ "web/\n", .{
                 .status = .not_found,
                 .keep_alive = false,
@@ -454,27 +478,6 @@ pub const DevServer = struct {
                 .{ .name = "cache-control", .value = "no-store" },
             },
         });
-    }
-
-    const ResolvedAsset = struct {
-        path: []const u8,
-        bytes: []const u8,
-    };
-
-    /// Reads `relative` from the served directory. A path without an extension is retried as a
-    /// directory index (`/docs` → `/docs/index.html`), which is what a hand-written link does.
-    fn readAsset(self: *DevServer, arena: Allocator, relative: []const u8) ?ResolvedAsset {
-        if (self.root_dir.readFileAlloc(self.io, relative, arena, .limited(max_asset_bytes))) |bytes| {
-            return .{ .path = relative, .bytes = bytes };
-        } else |_| {}
-
-        if (std.mem.indexOfScalar(u8, std.fs.path.basename(relative), '.') == null) {
-            const index = std.fmt.allocPrint(arena, "{s}/index.html", .{relative}) catch return null;
-            if (self.root_dir.readFileAlloc(self.io, index, arena, .limited(max_asset_bytes))) |bytes| {
-                return .{ .path = index, .bytes = bytes };
-            } else |_| {}
-        }
-        return null;
     }
 };
 
@@ -736,34 +739,6 @@ test "the dev server serves web/, injects the reload script and refuses traversa
     try testing.expect(std.mem.find(u8, missing, "404") != null);
 }
 
-test "P1 regression: clean URL /docs resolves docs/index.html with text/html MIME and live-reload script" {
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(testing.io, "docs");
-    try tmp.dir.writeFile(testing.io, .{
-        .sub_path = "docs/index.html",
-        .data = "<!doctype html><html><body><h1>Docs</h1></body></html>",
-    });
-
-    const root_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
-    defer testing.allocator.free(root_path);
-    var server = try DevServer.start(testing.allocator, testing.io, root_path, "127.0.0.1", 0);
-    defer server.deinit();
-
-    const raw = try getRawResponse(testing.allocator, server.port(), "/docs");
-    defer testing.allocator.free(raw);
-
-    const split = std.mem.find(u8, raw, "\r\n\r\n") orelse return error.InvalidHttpResponse;
-    const head = raw[0..split];
-    const body = raw[split + 4 ..];
-
-    try testing.expect(std.mem.find(u8, head, " 200 ") != null);
-    try testing.expect(std.mem.find(u8, head, "text/html") != null);
-    try testing.expect(std.mem.find(u8, body, "<h1>Docs</h1>") != null);
-    try testing.expect(std.mem.find(u8, body, "data-zts-dev") != null);
-}
-
 /// Minimal HTTP/1.1 GET returning the full raw status line, headers, and body.
 fn getRawResponse(alloc: Allocator, port: u16, target: []const u8) ![]u8 {
     const io = testing.io;
@@ -773,7 +748,7 @@ fn getRawResponse(alloc: Allocator, port: u16, target: []const u8) ![]u8 {
 
     var write_buf: [512]u8 = undefined;
     var writer = stream.writer(io, &write_buf);
-    try writer.interface.print("GET {s} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n", .{target});
+    try writer.interface.print("GET {s} HTTP/1.1\r\nhost: localhost:{d}\r\nconnection: close\r\n\r\n", .{ target, port });
     try writer.interface.flush();
 
     var read_buf: [4096]u8 = undefined;

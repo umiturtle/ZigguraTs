@@ -21,7 +21,7 @@ const testing = std.testing;
 
 const template = @import("template.zig");
 
-pub const ParseError = error{ InvalidJson, OutOfMemory, UnsafePath, WriteFailed };
+pub const ParseError = error{ InvalidJson, InvalidNumber, OutOfMemory, UnsafePath, WriteFailed };
 
 /// The subset of `tauri.conf.json` a migration can act on. Everything else stays in the copied
 /// `src-tauri/tauri.conf.json`; `zts_tauri.config_import` reads it at runtime and reports its own
@@ -93,6 +93,8 @@ pub const PlanOptions = struct {
     src: []const u8 = "src-tauri",
     /// Output directory (for the report).
     out_dir: []const u8 = ".",
+    /// `true` when `tauri.conf.json` lives inside `src-tauri/`; `false` when at project root.
+    config_in_src_tauri: bool = true,
 };
 
 pub const Plan = struct {
@@ -136,6 +138,15 @@ fn asBool(value: Json) ?bool {
     return if (value == .bool) value.bool else null;
 }
 
+/// Converts a window dimension to `i64` while rejecting `NaN`, `Inf`, negative values, and
+/// magnitudes `>= 2^63` (since `@as(f64, std.math.maxInt(i64))` rounds up to `2^63` in IEEE 754).
+pub fn safeWindowDim(val: f64) ParseError!i64 {
+    if (std.math.isNan(val) or std.math.isInf(val) or val < 0.0) return error.InvalidNumber;
+    const exclusive_upper: f64 = @floatFromInt(@as(u64, std.math.maxInt(i64)) + 1);
+    if (val >= exclusive_upper) return error.InvalidNumber;
+    return @intFromFloat(val);
+}
+
 fn stringField(allocator: Allocator, root: Json, keys: []const []const u8) ParseError!?[]const u8 {
     const v = field(root, keys) orelse return null;
     const s = asString(v) orelse return null;
@@ -173,7 +184,12 @@ pub fn parseConfig(allocator: Allocator, json_text: []const u8) ParseError!Confi
     cfg.identifier = try stringField(allocator, root, &.{"identifier"});
 
     if (field(root, &.{"build"})) |build| {
-        cfg.frontend_dist = try stringField(allocator, build, &.{ "frontendDist", "distDir" }) orelse "../dist";
+        if (try stringField(allocator, build, &.{ "frontendDist", "distDir" })) |fd| {
+            if (!isValidFrontendDist(fd)) return error.UnsafePath;
+            cfg.frontend_dist = fd;
+        } else {
+            cfg.frontend_dist = "../dist";
+        }
         cfg.dev_url = try stringField(allocator, build, &.{"devUrl"});
         cfg.before_dev_command = try stringField(allocator, build, &.{"beforeDevCommand"});
         cfg.before_build_command = try stringField(allocator, build, &.{"beforeBuildCommand"});
@@ -187,8 +203,16 @@ pub fn parseConfig(allocator: Allocator, json_text: []const u8) ParseError!Confi
                     const w = windows.array.items[0];
                     cfg.first_window_label = try stringField(allocator, w, &.{"label"});
                     cfg.first_window_title = try stringField(allocator, w, &.{"title"});
-                    cfg.first_window_width = if (field(w, &.{"width"})) |v| asNumber(v) else null;
-                    cfg.first_window_height = if (field(w, &.{"height"})) |v| asNumber(v) else null;
+                    cfg.first_window_width = if (field(w, &.{"width"})) |v| blk: {
+                        const n = asNumber(v);
+                        if (n) |val| _ = try safeWindowDim(val);
+                        break :blk n;
+                    } else null;
+                    cfg.first_window_height = if (field(w, &.{"height"})) |v| blk: {
+                        const n = asNumber(v);
+                        if (n) |val| _ = try safeWindowDim(val);
+                        break :blk n;
+                    } else null;
                     if (field(w, &.{"url"})) |u| {
                         cfg.first_window_url = if (asString(u)) |s| try allocator.dupe(u8, s) else null;
                     }
@@ -239,13 +263,44 @@ pub fn parseConfig(allocator: Allocator, json_text: []const u8) ParseError!Confi
     return cfg;
 }
 
-/// Rejects absolute paths, `..`, empty segments, NUL bytes and drive letters. `Dir.walk` uses `\`
-/// on Windows, so both separators are treated as path separators here.
+/// Validates `build.frontendDist` for the project layout (`src-tauri/tauri.conf.json` when
+/// `config_in_src_tauri` is true, or `<project_root>/tauri.conf.json` when false): rejects
+/// empty strings, absolute paths, `\`, `:`, NUL/control chars, and any `..` escaping above
+/// the Tauri project root.
+pub fn isValidFrontendDistForLayout(path: []const u8, config_in_src_tauri: bool) bool {
+    if (path.len == 0) return false;
+    if (path[0] == '/' or path[0] == '\\') return false;
+    for (path) |ch| {
+        if (ch == '\\' or ch == ':' or ch < 0x20 or ch == 0x7f) return false;
+    }
+    var depth: i32 = if (config_in_src_tauri) 1 else 0;
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            depth -= 1;
+            if (depth < 0) return false;
+        } else {
+            depth += 1;
+        }
+    }
+    return depth >= 1;
+}
+
+/// Validates `build.frontendDist` (relative to `src-tauri/`): rejects empty strings, absolute
+/// paths, `\`, `:`, NUL/control chars, and any `..` escaping above the Tauri project root.
+pub fn isValidFrontendDist(path: []const u8) bool {
+    return isValidFrontendDistForLayout(path, true);
+}
+
+/// Rejects absolute paths, `..`, `.`, empty segments, NUL/control chars, and colons (`:`).
+/// `Dir.walk` uses `\` on Windows, so both separators are treated as path separators here.
 pub fn isSafeRelativePath(path: []const u8) bool {
     if (path.len == 0) return false;
     if (path[0] == '/' or path[0] == '\\') return false;
-    if (path.len >= 2 and path[1] == ':') return false;
-    if (std.mem.indexOfScalar(u8, path, 0) != null) return false;
+    for (path) |ch| {
+        if (ch == ':' or ch < 0x20 or ch == 0x7f) return false;
+    }
     var it = std.mem.tokenizeAny(u8, path, "/\\");
     var segments: usize = 0;
     while (it.next()) |seg| {
@@ -369,8 +424,8 @@ pub fn report(
         try w.print("| 最初のウィンドウ | `{s}` / `{s}` / {d}×{d} |\n", .{
             cfg.first_window_label orelse "main",
             cfg.first_window_title orelse cfg.product_name orelse "app",
-            @as(i64, @intFromFloat(cfg.first_window_width orelse 800)),
-            @as(i64, @intFromFloat(cfg.first_window_height orelse 600)),
+            try safeWindowDim(cfg.first_window_width orelse 800),
+            try safeWindowDim(cfg.first_window_height orelse 600),
         });
         try w.print("| isolation pattern | {s} |\n", .{if (cfg.has_isolation_pattern) "yes" else "no"});
         try w.print("| コピーしたファイル | frontend {d} / capabilities {d} / icons {d} |\n\n", .{
@@ -415,14 +470,19 @@ pub fn report(
 /// Builds the complete, deterministic file list for `zts migrate`.
 pub fn plan(allocator: Allocator, source: Source, options: PlanOptions) ParseError!Plan {
     const cfg = try parseConfig(allocator, source.config_json);
+    if (!isValidFrontendDistForLayout(cfg.frontend_dist, options.config_in_src_tauri)) return error.UnsafePath;
     var files: std.ArrayList(template.File) = .empty;
 
-    try files.appendSlice(allocator, try template.scaffold(allocator, .{
+    const scaffold_files = template.scaffold(allocator, .{
         .name = options.name,
         .zts_path = options.zts_path,
         .zts_url = options.zts_url,
         .zts_hash = options.zts_hash,
-    }));
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.UnsafePath,
+    };
+    try files.appendSlice(allocator, scaffold_files);
 
     // Original config, so `zts_tauri.config_import.load(allocator, io, "src-tauri")` keeps working.
     try files.append(allocator, .{ .path = "src-tauri/tauri.conf.json", .contents = source.config_json });
@@ -445,6 +505,9 @@ pub fn plan(allocator: Allocator, source: Source, options: PlanOptions) ParseErr
         const path = try normalizePath(allocator, file.path);
         try upsert(&files, allocator, try std.fmt.allocPrint(allocator, "icons/{s}", .{path}), file.contents);
         copied += 1;
+    }
+    for (source.rust_files) |rust_path| {
+        if (!isSafeRelativePath(rust_path)) return error.UnsafePath;
     }
 
     var warnings: std.ArrayList([]const u8) = .empty;
@@ -605,4 +668,103 @@ test "P0-5: plan is deterministic, copies the frontend and reports the manual wo
     // Unsafe frontend paths are refused rather than writing outside `web/`.
     const evil = Source{ .config_json = "{}", .frontend_files = &.{.{ .path = "../outside.txt", .contents = "x" }} };
     try testing.expectError(error.UnsafePath, plan(a, evil, .{ .name = "app" }));
+}
+
+test "Item #2: isValidFrontendDist and plan reject traversal, drives, backslashes, and control chars" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for ([_][]const u8{ "../dist", "dist", "./dist", "../apps/web/dist" }) |valid| {
+        try testing.expect(isValidFrontendDist(valid));
+    }
+    for ([_][]const u8{
+        "",
+        "..",
+        "../",
+        "../../secret",
+        "../../../../etc/passwd",
+        "../a/../../etc",
+        "/etc/passwd",
+        "\\Windows",
+        "..\\dist",
+        "C:dist",
+        "dist:ads",
+        "dist\x00",
+        "dist\n",
+        "dist\x7f",
+    }) |bad| {
+        try testing.expect(!isValidFrontendDist(bad));
+    }
+
+    const evil_conf = "{\"build\":{\"frontendDist\":\"../../../../etc/passwd\"}}";
+    try testing.expectError(error.UnsafePath, parseConfig(a, evil_conf));
+    try testing.expectError(error.UnsafePath, plan(a, .{ .config_json = evil_conf }, .{ .name = "app" }));
+
+    try testing.expect(!isSafeRelativePath("file.txt:stream"));
+    try testing.expect(!isSafeRelativePath("sub/file\n.txt"));
+    try testing.expectError(error.UnsafePath, plan(a, .{
+        .config_json = "{}",
+        .rust_files = &.{"../secret.rs"},
+    }, .{ .name = "app" }));
+}
+
+test "Item #12: safeWindowDim rejects NaN, Inf, negative, and i64-overflow dimensions without panicking" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try testing.expectEqual(@as(i64, 0), try safeWindowDim(0.0));
+    try testing.expectEqual(@as(i64, 1024), try safeWindowDim(1024.75));
+    try testing.expectEqual(@as(i64, 9223372036854774784), try safeWindowDim(9223372036854774784.0));
+
+    try testing.expectError(error.InvalidNumber, safeWindowDim(std.math.nan(f64)));
+    try testing.expectError(error.InvalidNumber, safeWindowDim(std.math.inf(f64)));
+    try testing.expectError(error.InvalidNumber, safeWindowDim(-std.math.inf(f64)));
+    try testing.expectError(error.InvalidNumber, safeWindowDim(-1.0));
+    try testing.expectError(error.InvalidNumber, safeWindowDim(-1e30));
+    try testing.expectError(error.InvalidNumber, safeWindowDim(9223372036854775808.0)); // 2^63 exceeds maxInt(i64)
+    try testing.expectError(error.InvalidNumber, safeWindowDim(1e30));
+
+    try testing.expectError(error.InvalidNumber, parseConfig(a, "{\"app\":{\"windows\":[{\"width\":1e30,\"height\":600}]}}"));
+    try testing.expectError(error.InvalidNumber, parseConfig(a, "{\"app\":{\"windows\":[{\"width\":800,\"height\":-5}]}}"));
+    try testing.expectError(error.InvalidNumber, parseConfig(a, "{\"app\":{\"windows\":[{\"width\":9223372036854775808,\"height\":600}]}}"));
+    try testing.expectError(error.InvalidNumber, report(a, .{ .first_window_width = std.math.nan(f64) }, .{ .name = "app" }, .{ .config_json = "{}" }, &.{}, 1));
+}
+
+test "M2: isValidFrontendDistForLayout and plan enforce src-tauri vs root tauri.conf.json layout" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // `src-tauri/tauri.conf.json` layout (`config_in_src_tauri = true`).
+    try testing.expect(isValidFrontendDistForLayout("../dist", true));
+    try testing.expect(isValidFrontendDistForLayout(".", true));
+    try testing.expect(!isValidFrontendDistForLayout("../../secret", true));
+
+    // Root `<project>/tauri.conf.json` layout (`config_in_src_tauri = false`).
+    for ([_][]const u8{ "dist", "./dist", "web/dist", "sub/../dist" }) |valid| {
+        try testing.expect(isValidFrontendDistForLayout(valid, false));
+    }
+    for ([_][]const u8{ ".", "./", "..", "../dist", "dist/..", "../apps/web/dist" }) |bad| {
+        try testing.expect(!isValidFrontendDistForLayout(bad, false));
+    }
+
+    const flat_ok = try plan(a, .{ .config_json = "{\"build\":{\"frontendDist\":\"dist\"}}" }, .{
+        .name = "flat_app",
+        .config_in_src_tauri = false,
+    });
+    try testing.expectEqualStrings("dist", flat_ok.config.frontend_dist);
+
+    try testing.expectError(error.UnsafePath, plan(a, .{
+        .config_json = "{\"build\":{\"frontendDist\":\"../dist\"}}",
+    }, .{
+        .name = "flat_app",
+        .config_in_src_tauri = false,
+    }));
+    // Omitted `frontendDist` defaults to `../dist`, which also cannot escape root layout.
+    try testing.expectError(error.UnsafePath, plan(a, .{ .config_json = "{}" }, .{
+        .name = "flat_app",
+        .config_in_src_tauri = false,
+    }));
 }

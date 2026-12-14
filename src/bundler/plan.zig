@@ -111,18 +111,49 @@ pub const Payload = struct {
     extra: []const Entry = &.{},
 };
 
-fn effectiveName(payload: Payload, app: App) []const u8 {
-    return if (payload.binary_name.len > 0) payload.binary_name else app.name;
+pub const PlanError = app_mod.RenderError || error{
+    InvalidPath,
+    ConflictingMode,
+};
+
+/// Validates a strictly relative POSIX archive/tree path:
+/// - non-empty
+/// - no leading or trailing `/`
+/// - no `\`, `:`, NUL, or ASCII control characters (`< 0x20` or `0x7f`)
+/// - no empty segments (`//`), `.`, or `..` segments
+pub fn validateRelativePath(path: []const u8) error{InvalidPath}!void {
+    if (path.len == 0) return error.InvalidPath;
+    if (path[0] == '/' or path[path.len - 1] == '/') return error.InvalidPath;
+    for (path) |ch| {
+        if (ch == '\\' or ch == ':') return error.InvalidPath;
+        if (ch < 0x20 or ch == 0x7f) return error.InvalidPath;
+    }
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0) return error.InvalidPath;
+        if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return error.InvalidPath;
+    }
+}
+
+fn effectiveName(payload: Payload, app: App) PlanError![]const u8 {
+    try app.validate();
+    if (payload.binary_name.len > 0) {
+        app_mod.validateSingleComponent(payload.binary_name, false) catch return error.InvalidPath;
+        try validateRelativePath(payload.binary_name);
+        return payload.binary_name;
+    }
+    return app.name;
 }
 
 /// Linux AppDir: the layout AppImage tooling consumes (`AppRun`, root `.desktop`, `.DirIcon`).
 /// Borrows `payload.binary`, `payload.icon_png`, and `payload.extra[*].bytes` zero-copy; callers
 /// must not free or mutate those buffers until the returned [`Package`] is freed with `deinit`.
-pub fn appDir(allocator: Allocator, app: App, payload: Payload) Allocator.Error!Package {
+pub fn appDir(allocator: Allocator, app: App, payload: Payload) PlanError!Package {
+    const name = try effectiveName(payload, app);
+
     var builder = Builder.init(allocator);
     errdefer builder.deinit();
 
-    const name = effectiveName(payload, app);
     const bin_path = try std.fmt.allocPrint(allocator, "usr/bin/{s}", .{name});
     try builder.addOwnedPathBorrowed(bin_path, payload.binary, 0o755);
 
@@ -163,11 +194,12 @@ pub fn appDir(allocator: Allocator, app: App, payload: Payload) Allocator.Error!
 /// macOS `.app` bundle (without the `.dmg` wrapper, which needs `hdiutil` and is a CLI concern).
 /// Borrows `payload.binary`, `payload.icon_png`, and `payload.extra[*].bytes` zero-copy; callers
 /// must not free or mutate those buffers until the returned [`Package`] is freed with `deinit`.
-pub fn macApp(allocator: Allocator, app: App, payload: Payload) Allocator.Error!Package {
+pub fn macApp(allocator: Allocator, app: App, payload: Payload) PlanError!Package {
+    const name = try effectiveName(payload, app);
+
     var builder = Builder.init(allocator);
     errdefer builder.deinit();
 
-    const name = effectiveName(payload, app);
     const plist = try app.infoPlist(allocator);
     const plist_path = allocator.dupe(u8, "Contents/Info.plist") catch |err| {
         allocator.free(plist);
@@ -193,11 +225,12 @@ pub fn macApp(allocator: Allocator, app: App, payload: Payload) Allocator.Error!
 /// The files a `.deb`'s `data.tar` carries. `usr/share/doc/<pkg>/copyright` is the only file
 /// Debian policy requires beyond the payload itself. Borrows `payload.binary`, `payload.icon_png`,
 /// and `payload.extra[*].bytes` zero-copy; keep those buffers alive and immutable until [`Package`] `deinit`.
-pub fn debPayload(allocator: Allocator, app: App, payload: Payload) Allocator.Error!Package {
+pub fn debPayload(allocator: Allocator, app: App, payload: Payload) PlanError!Package {
+    const name = try effectiveName(payload, app);
+
     var builder = Builder.init(allocator);
     errdefer builder.deinit();
 
-    const name = effectiveName(payload, app);
     const bin_path = try std.fmt.allocPrint(allocator, "usr/bin/{s}", .{name});
     try builder.addOwnedPathBorrowed(bin_path, payload.binary, 0o755);
 
@@ -229,11 +262,12 @@ pub fn debPayload(allocator: Allocator, app: App, payload: Payload) Allocator.Er
 /// Portable `<name>-<version>/` tree for hosts that cannot build the platform package (and for
 /// users who just want an archive). Borrows `payload.binary`, `payload.icon_png`, and
 /// `payload.extra[*].bytes` zero-copy; keep those buffers alive and immutable until [`Package`] `deinit`.
-pub fn portable(allocator: Allocator, app: App, payload: Payload) Allocator.Error!Package {
+pub fn portable(allocator: Allocator, app: App, payload: Payload) PlanError!Package {
+    const name = try effectiveName(payload, app);
+
     var builder = Builder.init(allocator);
     errdefer builder.deinit();
 
-    const name = effectiveName(payload, app);
     const bin_path = try std.fmt.allocPrint(allocator, "{s}-{s}/{s}", .{ name, app.version, name });
     try builder.addOwnedPathBorrowed(bin_path, payload.binary, 0o755);
 
@@ -273,10 +307,10 @@ const Builder = struct {
         self.list.deinit(self.allocator);
     }
 
-    fn add(self: *Builder, path: []const u8, bytes: []const u8, mode: u32) Allocator.Error!void {
+    fn add(self: *Builder, path: []const u8, bytes: []const u8, mode: u32) PlanError!void {
+        try validateRelativePath(path);
         if (self.seen.get(path)) |existing| {
-            // Two sources claiming one path is a packaging bug, not something to paper over.
-            std.debug.assert(existing == mode);
+            if (existing != mode) return error.ConflictingMode;
             return;
         }
         const owned_path = try self.allocator.dupe(u8, path);
@@ -287,21 +321,21 @@ const Builder = struct {
         return self.addOwned(owned_path, owned_bytes, mode);
     }
 
-    fn addOwned(self: *Builder, owned_path: []u8, owned_bytes: []u8, mode: u32) Allocator.Error!void {
+    fn addOwned(self: *Builder, owned_path: []u8, owned_bytes: []u8, mode: u32) PlanError!void {
         return self.insertOwned(owned_path, owned_bytes, true, mode);
     }
 
-    fn addBorrowed(self: *Builder, path: []const u8, bytes: []const u8, mode: u32) Allocator.Error!void {
+    fn addBorrowed(self: *Builder, path: []const u8, bytes: []const u8, mode: u32) PlanError!void {
+        try validateRelativePath(path);
         if (self.seen.get(path)) |existing| {
-            // Two sources claiming one path is a packaging bug, not something to paper over.
-            std.debug.assert(existing == mode);
+            if (existing != mode) return error.ConflictingMode;
             return;
         }
         const owned_path = try self.allocator.dupe(u8, path);
         return self.addOwnedPathBorrowed(owned_path, bytes, mode);
     }
 
-    fn addOwnedPathBorrowed(self: *Builder, owned_path: []u8, bytes: []const u8, mode: u32) Allocator.Error!void {
+    fn addOwnedPathBorrowed(self: *Builder, owned_path: []u8, bytes: []const u8, mode: u32) PlanError!void {
         return self.insertOwned(owned_path, bytes, false, mode);
     }
 
@@ -311,12 +345,16 @@ const Builder = struct {
         bytes: []const u8,
         owns_bytes: bool,
         mode: u32,
-    ) Allocator.Error!void {
-        if (self.seen.get(owned_path)) |existing| {
-            // Two sources claiming one path is a packaging bug, not something to paper over.
-            std.debug.assert(existing == mode);
+    ) PlanError!void {
+        validateRelativePath(owned_path) catch |err| {
             self.allocator.free(owned_path);
             if (owns_bytes) self.allocator.free(bytes);
+            return err;
+        };
+        if (self.seen.get(owned_path)) |existing| {
+            self.allocator.free(owned_path);
+            if (owns_bytes) self.allocator.free(bytes);
+            if (existing != mode) return error.ConflictingMode;
             return;
         }
         errdefer {

@@ -35,6 +35,10 @@ pub const InitError = error{
     OutOfMemory,
 };
 
+pub const RenderError = InitError || error{
+    InvalidMetadata,
+};
+
 /// Everything a bundle needs to know about the app.
 ///
 /// `name` is the machine name: it is the executable file name, the Debian package name (with `_`
@@ -74,11 +78,11 @@ pub const App = struct {
     ) InitError!App {
         try validateName(name);
         const shown = if (display_name.len == 0) name else display_name;
-        if (shown.len == 0) return error.EmptyName;
-        if (maintainer.len == 0) return error.EmptyMaintainer;
-        if (description.len == 0) return error.EmptyDescription;
-        if (std.SemanticVersion.parse(version)) |_| {} else |_| return error.InvalidVersion;
+        try validateDisplayName(shown);
+        try validateVersion(version);
         try validateIdentifier(identifier);
+        try validateDescription(description);
+        try validateMaintainer(maintainer);
         return .{
             .name = name,
             .display_name = shown,
@@ -89,29 +93,49 @@ pub const App = struct {
         };
     }
 
+    /// Defense-in-depth validation of every field (guards direct struct initialization).
+    pub fn validate(self: App) RenderError!void {
+        try validateName(self.name);
+        try validateDisplayName(self.display_name);
+        try validateVersion(self.version);
+        try validateIdentifier(self.identifier);
+        try validateDescription(self.description);
+        try validateMaintainer(self.maintainer);
+        try validateSingleLineMeta(self.license);
+        if (self.homepage) |homepage| try validateSingleLineMeta(homepage);
+        try validateSingleLineMeta(self.category);
+        if (self.depends) |deps| {
+            if (deps.len > 0) try validateSingleLineMeta(deps);
+        }
+    }
+
     /// The same metadata with a different category (builder-style).
-    pub fn withCategory(self: App, category: []const u8) App {
+    pub fn withCategory(self: App, category: []const u8) RenderError!App {
+        try validateSingleLineMeta(category);
         var copy = self;
         copy.category = category;
         return copy;
     }
 
     /// The same metadata with a licence string (builder-style).
-    pub fn withLicense(self: App, license: []const u8) App {
+    pub fn withLicense(self: App, license: []const u8) RenderError!App {
+        try validateSingleLineMeta(license);
         var copy = self;
         copy.license = license;
         return copy;
     }
 
     /// The same metadata with a homepage (builder-style).
-    pub fn withHomepage(self: App, homepage: ?[]const u8) App {
+    pub fn withHomepage(self: App, homepage: ?[]const u8) RenderError!App {
+        if (homepage) |hp| try validateSingleLineMeta(hp);
         var copy = self;
         copy.homepage = homepage;
         return copy;
     }
 
     /// The same metadata with a Debian `Depends:` line (builder-style).
-    pub fn withDepends(self: App, depends: ?[]const u8) App {
+    pub fn withDepends(self: App, depends: ?[]const u8) RenderError!App {
+        if (depends) |deps| try validateSingleLineMeta(deps);
         var copy = self;
         copy.depends = depends;
         return copy;
@@ -119,7 +143,8 @@ pub const App = struct {
 
     /// Debian package names allow `[a-z0-9+.-]` only, so `demo_app` becomes `demo-app`.
     /// The rest of the platforms keep the executable spelling.
-    pub fn debName(self: App, allocator: Allocator) Allocator.Error![]u8 {
+    pub fn debName(self: App, allocator: Allocator) InitError![]u8 {
+        try validateName(self.name);
         const out = try allocator.dupe(u8, self.name);
         for (out) |*ch| {
             if (ch.* == '_') ch.* = '-';
@@ -129,7 +154,10 @@ pub const App = struct {
 
     /// `/usr/share/applications/<name>.desktop`. The `Exec` line is the bare binary name because the
     /// launcher resolves it through `PATH`, and our `.deb` installs to `/usr/bin`.
-    pub fn desktopEntry(self: App, allocator: Allocator) Allocator.Error![]u8 {
+    pub fn desktopEntry(self: App, allocator: Allocator) RenderError![]u8 {
+        try self.validate();
+        const comment = firstLine(self.description);
+        if (hasControlChar(comment, false) or comment.len == 0) return error.InvalidMetadata;
         return std.fmt.allocPrint(
             allocator,
             "[Desktop Entry]\n" ++
@@ -141,13 +169,16 @@ pub const App = struct {
                 "Terminal=false\n" ++
                 "Categories={s};\n" ++
                 "StartupWMClass={s}\n",
-            .{ self.display_name, self.description, self.name, self.name, self.category, self.display_name },
+            .{ self.display_name, comment, self.name, self.name, self.category, self.display_name },
         );
     }
 
     /// `DEBIAN/control`. `installed_size_kib` is what `du -sk` would report; dpkg only uses it for
     /// its progress estimate, but an absent field makes `dpkg-deb --info` look broken.
-    pub fn controlFile(self: App, allocator: Allocator, installed_size_kib: u64, architecture: []const u8) Allocator.Error![]u8 {
+    pub fn controlFile(self: App, allocator: Allocator, installed_size_kib: u64, architecture: []const u8) RenderError![]u8 {
+        try self.validate();
+        try validateArchitecture(architecture);
+
         var out: std.Io.Writer.Allocating = .init(allocator);
         errdefer out.deinit();
         const w = &out.writer;
@@ -178,7 +209,7 @@ pub const App = struct {
         var it = std.mem.splitScalar(u8, self.description, '\n');
         _ = it.next();
         while (it.next()) |line| {
-            if (line.len == 0) {
+            if (std.mem.trim(u8, line, " \t").len == 0) {
                 w.writeAll(" .\n") catch return error.OutOfMemory;
             } else {
                 w.print(" {s}\n", .{line}) catch return error.OutOfMemory;
@@ -188,43 +219,34 @@ pub const App = struct {
     }
 
     /// `Contents/Info.plist`. `CFBundleExecutable` must match the file name under `Contents/MacOS`.
-    pub fn infoPlist(self: App, allocator: Allocator) Allocator.Error![]u8 {
+    pub fn infoPlist(self: App, allocator: Allocator) RenderError![]u8 {
+        try self.validate();
+
         var out: std.Io.Writer.Allocating = .init(allocator);
         errdefer out.deinit();
         const w = &out.writer;
 
         w.writeAll(plist_header()) catch return error.OutOfMemory;
-        w.print(
-            "{s}" ++
-                "  <key>CFBundleExecutable</key><string>{s}</string>\n" ++
-                "  <key>CFBundleIdentifier</key><string>{s}</string>\n" ++
-                "  <key>CFBundleName</key><string>{s}</string>\n" ++
-                "  <key>CFBundleDisplayName</key><string>{s}</string>\n" ++
-                "  <key>CFBundlePackageType</key><string>APPL</string>\n" ++
-                "  <key>CFBundleSignature</key><string>????</string>\n" ++
-                "  <key>CFBundleShortVersionString</key><string>{s}</string>\n" ++
-                "  <key>CFBundleVersion</key><string>{s}</string>\n" ++
-                "  <key>LSMinimumSystemVersion</key><string>11.0</string>\n" ++
-                "  <key>NSHighResolutionCapable</key><true/>\n" ++
-                "  <key>NSHumanReadableCopyright</key><string>{s}</string>\n",
-            .{
-                plist_info(),
-                self.name,
-                self.identifier,
-                self.display_name,
-                self.display_name,
-                self.version,
-                self.version,
-                self.maintainer,
-            },
-        ) catch return error.OutOfMemory;
+        w.writeAll(plist_info()) catch return error.OutOfMemory;
+        writePlistString(w, "CFBundleExecutable", self.name) catch return error.OutOfMemory;
+        writePlistString(w, "CFBundleIdentifier", self.identifier) catch return error.OutOfMemory;
+        writePlistString(w, "CFBundleName", self.display_name) catch return error.OutOfMemory;
+        writePlistString(w, "CFBundleDisplayName", self.display_name) catch return error.OutOfMemory;
+        w.writeAll("  <key>CFBundlePackageType</key><string>APPL</string>\n") catch return error.OutOfMemory;
+        w.writeAll("  <key>CFBundleSignature</key><string>????</string>\n") catch return error.OutOfMemory;
+        writePlistString(w, "CFBundleShortVersionString", self.version) catch return error.OutOfMemory;
+        writePlistString(w, "CFBundleVersion", self.version) catch return error.OutOfMemory;
+        w.writeAll("  <key>LSMinimumSystemVersion</key><string>11.0</string>\n") catch return error.OutOfMemory;
+        w.writeAll("  <key>NSHighResolutionCapable</key><true/>\n") catch return error.OutOfMemory;
+        writePlistString(w, "NSHumanReadableCopyright", self.maintainer) catch return error.OutOfMemory;
         w.writeAll(plist_footer()) catch return error.OutOfMemory;
         return out.toOwnedSlice() catch error.OutOfMemory;
     }
 
     /// `AppRun` for the Linux AppDir. `readlink -f` is GNU/busybox but not POSIX, so the script
     /// falls back to `$0` when the tool is missing (AppDirs are Linux-only).
-    pub fn appRunScript(self: App, allocator: Allocator) Allocator.Error![]u8 {
+    pub fn appRunScript(self: App, allocator: Allocator) RenderError![]u8 {
+        try validateName(self.name);
         return std.fmt.allocPrint(
             allocator,
             "#!/bin/sh\n" ++
@@ -236,7 +258,8 @@ pub const App = struct {
     }
 
     /// `usr/share/doc/<deb>/copyright` — the only file Debian requires beyond the payload.
-    pub fn copyrightFile(self: App, allocator: Allocator) Allocator.Error![]u8 {
+    pub fn copyrightFile(self: App, allocator: Allocator) RenderError![]u8 {
+        try self.validate();
         return std.fmt.allocPrint(
             allocator,
             "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\n" ++
@@ -251,7 +274,14 @@ pub const App = struct {
     }
 
     /// `demo_0.1.0_amd64.deb`, `Demo-0.1.0.AppDir`, `Demo.app`, `Demo-0.1.0.dmg`, `demo.exe`.
-    pub fn artifactName(self: App, allocator: Allocator, format: Format, architecture: []const u8) Allocator.Error![]u8 {
+    pub fn artifactName(self: App, allocator: Allocator, format: Format, architecture: []const u8) RenderError![]u8 {
+        try validateName(self.name);
+        try validateDisplayName(self.display_name);
+        try validateVersion(self.version);
+        switch (format) {
+            .deb, .appdir, .tar_gz => try validateArchitecture(architecture),
+            .app, .dmg, .exe => {},
+        }
         const deb_name = try self.debName(allocator);
         defer allocator.free(deb_name);
         return switch (format) {
@@ -380,6 +410,25 @@ fn firstLine(text: []const u8) []const u8 {
     return text[0..end];
 }
 
+fn writePlistString(w: *std.Io.Writer, key: []const u8, value: []const u8) std.Io.Writer.Error!void {
+    try w.print("  <key>{s}</key><string>", .{key});
+    try writeXmlEscaped(w, value);
+    try w.writeAll("</string>\n");
+}
+
+fn writeXmlEscaped(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    for (text) |ch| {
+        switch (ch) {
+            '&' => try w.writeAll("&amp;"),
+            '<' => try w.writeAll("&lt;"),
+            '>' => try w.writeAll("&gt;"),
+            '"' => try w.writeAll("&quot;"),
+            '\'' => try w.writeAll("&apos;"),
+            else => try w.writeByte(ch),
+        }
+    }
+}
+
 fn plist_header() []const u8 {
     return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" ++
         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n" ++
@@ -393,6 +442,59 @@ fn plist_info() []const u8 {
 
 fn plist_footer() []const u8 {
     return "</dict>\n</plist>\n";
+}
+
+/// Returns `true` if `bytes` contains NUL, `\r`, DEL (`0x7f`), or any C0 control char (`< 0x20`)
+/// other than `\n` when `allow_newline` is true.
+pub fn hasControlChar(bytes: []const u8, allow_newline: bool) bool {
+    for (bytes) |ch| {
+        if (ch == '\n' and allow_newline) continue;
+        if (ch < 0x20 or ch == 0x7f) return true;
+    }
+    return false;
+}
+
+/// Validates a single path/artifact name component: rejects empty, whitespace-only, `.`, `..`,
+/// `/`, `\`, `:`, NUL, and all ASCII control characters (`< 0x20` or `0x7f`).
+pub fn validateSingleComponent(value: []const u8, allow_spaces: bool) InitError!void {
+    if (value.len == 0) return error.EmptyName;
+    if (std.mem.trim(u8, value, " ").len == 0) return error.InvalidName;
+    if (std.mem.eql(u8, value, ".") or std.mem.eql(u8, value, "..")) return error.InvalidName;
+    for (value) |ch| {
+        if (ch == '/' or ch == '\\' or ch == ':') return error.InvalidName;
+        if (!allow_spaces and ch == ' ') return error.InvalidName;
+        if (ch < 0x20 or ch == 0x7f) return error.InvalidName;
+    }
+}
+
+/// Validates human-facing `display_name` (allows spaces like `"My App"`, rejects traversal/control chars).
+pub fn validateDisplayName(display_name: []const u8) InitError!void {
+    return validateSingleComponent(display_name, true);
+}
+
+pub fn validateVersion(version: []const u8) InitError!void {
+    if (std.SemanticVersion.parse(version)) |_| {} else |_| return error.InvalidVersion;
+    validateSingleComponent(version, false) catch return error.InvalidVersion;
+}
+
+fn validateDescription(description: []const u8) InitError!void {
+    if (description.len == 0) return error.EmptyDescription;
+    if (hasControlChar(description, true)) return error.InvalidName;
+    if (std.mem.trim(u8, firstLine(description), " ").len == 0) return error.EmptyDescription;
+}
+
+fn validateMaintainer(maintainer: []const u8) InitError!void {
+    if (maintainer.len == 0 or std.mem.trim(u8, maintainer, " ").len == 0) return error.EmptyMaintainer;
+    if (hasControlChar(maintainer, false)) return error.InvalidName;
+}
+
+fn validateSingleLineMeta(value: []const u8) RenderError!void {
+    if (value.len == 0 or std.mem.trim(u8, value, " ").len == 0) return error.InvalidMetadata;
+    if (hasControlChar(value, false)) return error.InvalidMetadata;
+}
+
+pub fn validateArchitecture(arch: []const u8) RenderError!void {
+    validateSingleComponent(arch, false) catch return error.InvalidMetadata;
 }
 
 /// `[a-z][a-z0-9_-]*` — the same alphabet `zts init` accepts, so a generated project never needs
@@ -531,7 +633,7 @@ test "controlFile writes Depends only when the binary actually links a toolkit" 
     try testing.expect(std.mem.find(u8, plain, "Depends:") == null);
     try testing.expect(std.mem.find(u8, plain, "License:") == null);
 
-    const linked = try sample().withDepends("libgtk-3-0, libwebkit2gtk-4.1-0").controlFile(alloc, 1024, "amd64");
+    const linked = try (try sample().withDepends("libgtk-3-0, libwebkit2gtk-4.1-0")).controlFile(alloc, 1024, "amd64");
     defer alloc.free(linked);
     try testing.expect(std.mem.find(u8, linked, "Depends: libgtk-3-0, libwebkit2gtk-4.1-0\n") != null);
 }

@@ -58,14 +58,19 @@ pub fn buildAlloc(allocator: Allocator, app: App, payload: Package, architecture
     });
 }
 
+pub const max_ar_member_size: u64 = 9_999_999_999;
+
 /// `md5sums` lines are `<hash>  <path>` with the path exactly as `dpkg -c` prints it (no `./`).
-pub fn renderMd5sums(allocator: Allocator, payload: Package) Allocator.Error![]u8 {
+pub fn renderMd5sums(allocator: Allocator, payload: Package) ![]u8 {
+    for (payload.entries) |entry| {
+        try plan_mod.validateRelativePath(entry.path);
+    }
+
     var out: Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     const w = &out.writer;
 
     for (payload.entries) |entry| {
-        if (std.mem.endsWith(u8, entry.path, "/")) continue;
         var digest: [16]u8 = undefined;
         std.crypto.hash.Md5.hash(entry.bytes, &digest, .{});
         w.print("{s}  {s}\n", .{ std.fmt.bytesToHex(digest, .lower), entry.path }) catch return error.OutOfMemory;
@@ -75,6 +80,10 @@ pub fn renderMd5sums(allocator: Allocator, payload: Package) Allocator.Error![]u
 
 /// Tar entries use `./`-prefixed paths and a fixed mtime, matching what `dpkg-deb` writes.
 pub fn tarGzAlloc(allocator: Allocator, entries: []const plan_mod.Entry) ![]u8 {
+    for (entries) |entry| {
+        try plan_mod.validateRelativePath(entry.path);
+    }
+
     var raw_total: usize = 0;
     for (entries) |entry| {
         raw_total +|= entry.bytes.len +| 512;
@@ -109,11 +118,43 @@ pub const Member = struct {
     bytes: []const u8,
 };
 
+/// Validates an `ar` short member name: non-empty, <= 16 bytes, not `.` or `..`,
+/// and free of `/`, `\`, spaces, NUL, or ASCII control characters (`< 0x20` or `0x7f`).
+pub fn validateArMemberName(name: []const u8) !void {
+    if (name.len == 0) return error.InvalidName;
+    if (name.len > 16) return error.NameTooLong;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.InvalidName;
+    for (name) |ch| {
+        if (ch == '/' or ch == '\\' or ch == ' ') return error.InvalidName;
+        if (ch < 0x20 or ch == 0x7f) return error.InvalidName;
+    }
+}
+
+/// Formats a deterministic 60-byte `ar` header after validating `name` and `byte_len`.
+pub fn formatArHeader(header: *[60]u8, name: []const u8, byte_len: u64) !void {
+    try validateArMemberName(name);
+    if (byte_len > max_ar_member_size) return error.MemberTooLarge;
+
+    @memset(header, ' ');
+    @memcpy(header[0..name.len], name);
+    writeField(header[16..28], "0"); // mtime
+    writeField(header[28..34], "0"); // uid
+    writeField(header[34..40], "0"); // gid
+    writeField(header[40..48], "100644"); // mode (octal)
+    var size_buf: [20]u8 = undefined;
+    const size = try std.fmt.bufPrint(&size_buf, "{d}", .{byte_len});
+    if (size.len > 10) return error.MemberTooLarge;
+    writeField(header[48..58], size);
+    header[58] = '`';
+    header[59] = '\n';
+}
+
 /// `ar` archive with the deterministic header Debian expects (uid/gid 0, mode 100644, mtime 0).
 pub fn arAlloc(allocator: Allocator, members: []const Member) ![]u8 {
     var total_len: usize = "!<arch>\n".len;
     for (members) |member| {
-        if (member.name.len > 16) return error.NameTooLong;
+        try validateArMemberName(member.name);
+        if (@as(u64, member.bytes.len) > max_ar_member_size) return error.MemberTooLarge;
         const member_bytes = std.math.add(usize, member.bytes.len, member.bytes.len % 2) catch return error.OutOfMemory;
         const member_total = std.math.add(usize, 60, member_bytes) catch return error.OutOfMemory;
         total_len = std.math.add(usize, total_len, member_total) catch return error.OutOfMemory;
@@ -125,17 +166,8 @@ pub fn arAlloc(allocator: Allocator, members: []const Member) ![]u8 {
 
     try w.writeAll("!<arch>\n");
     for (members) |member| {
-        var header: [60]u8 = @splat(' ');
-        @memcpy(header[0..member.name.len], member.name);
-        writeField(header[16..28], "0"); // mtime
-        writeField(header[28..34], "0"); // uid
-        writeField(header[34..40], "0"); // gid
-        writeField(header[40..48], "100644"); // mode (octal)
-        var size_buf: [20]u8 = undefined;
-        const size = try std.fmt.bufPrint(&size_buf, "{d}", .{member.bytes.len});
-        writeField(header[48..58], size);
-        header[58] = '`';
-        header[59] = '\n';
+        var header: [60]u8 = undefined;
+        try formatArHeader(&header, member.name, member.bytes.len);
 
         try w.writeAll(&header);
         try w.writeAll(member.bytes);
@@ -179,16 +211,19 @@ fn parseAr(allocator: Allocator, bytes: []const u8) ![]Member {
     var offset: usize = 8;
     while (offset + 60 <= bytes.len) {
         const header = bytes[offset .. offset + 60];
+        if (!std.mem.eql(u8, header[58..60], "`\n")) return error.CorruptArchive;
         const raw_name = std.mem.trimEnd(u8, header[0..16], " ");
         const size_text = std.mem.trim(u8, header[48..58], " ");
         const size = try std.fmt.parseInt(usize, size_text, 10);
         offset += 60;
-        if (offset + size > bytes.len) return error.TruncatedArchive;
+        if (size > bytes.len - offset) return error.TruncatedArchive;
         try list.append(allocator, .{
             .name = try allocator.dupe(u8, raw_name),
             .bytes = try allocator.dupe(u8, bytes[offset .. offset + size]),
         });
-        offset += size + (size % 2);
+        const pad = size % 2;
+        if (pad > bytes.len - offset - size) return error.TruncatedArchive;
+        offset += size + pad;
     }
     return list.toOwnedSlice(allocator);
 }

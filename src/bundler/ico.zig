@@ -28,6 +28,8 @@ pub const header_size = 6;
 pub const entry_size = 16;
 /// Windows resource IDs are 16-bit, and 64 images in one `.ico` is already absurd.
 pub const max_images = 64;
+pub const max_image_bytes: usize = 16 * 1024 * 1024;
+pub const max_total_bytes: usize = 32 * 1024 * 1024;
 
 pub const Image = struct {
     /// 0 means 256 (the `.ico` format stores 256 as a single zero byte).
@@ -62,9 +64,19 @@ pub const Icon = struct {
 
     /// The `GRPICONDIR` payload for `RT_GROUP_ICON`. `nID` is the image index + 1, matching the
     /// `RT_ICON` ids `pe.zig` assigns.
-    pub fn groupBlob(self: Icon, allocator: Allocator) Allocator.Error![]u8 {
+    pub fn groupBlob(self: Icon, allocator: Allocator) ParseError![]u8 {
+        if (self.images.len == 0) return error.NoImages;
+        if (self.images.len > max_images) return error.TooManyImages;
+        var total_bytes: usize = 0;
+        for (self.images) |image| {
+            if (image.bytes.len == 0 or image.bytes.len > max_image_bytes) return error.BadEntry;
+            total_bytes = std.math.add(usize, total_bytes, image.bytes.len) catch return error.BadEntry;
+            if (total_bytes > max_total_bytes) return error.BadEntry;
+        }
+
         var out: std.ArrayListUnmanaged(u8) = .empty;
         errdefer out.deinit(allocator);
+        try out.ensureTotalCapacity(allocator, header_size + self.images.len * 14);
 
         try appendU16(&out, allocator, 0); // reserved
         try appendU16(&out, allocator, 1); // type: icon
@@ -92,7 +104,9 @@ pub fn parse(allocator: Allocator, bytes: []const u8) ParseError!Icon {
     if (reserved != 0 or kind != 1) return error.NotAnIcon;
     if (count == 0) return error.NoImages;
     if (count > max_images) return error.TooManyImages;
-    if (bytes.len < header_size + @as(usize, count) * entry_size) return error.Truncated;
+    const dir_bytes = std.math.mul(usize, count, entry_size) catch return error.Truncated;
+    const dir_end = std.math.add(usize, header_size, dir_bytes) catch return error.Truncated;
+    if (bytes.len < dir_end) return error.Truncated;
 
     var images = try allocator.alloc(Image, count);
     var built: usize = 0;
@@ -101,12 +115,19 @@ pub fn parse(allocator: Allocator, bytes: []const u8) ParseError!Icon {
         allocator.free(images);
     }
 
+    var total_bytes: usize = 0;
     var index: usize = 0;
     while (index < count) : (index += 1) {
         const base = header_size + index * entry_size;
-        const size = readU32(bytes, base + 8);
-        const offset = readU32(bytes, base + 12);
-        if (size == 0 or offset > bytes.len or size > bytes.len - offset) return error.BadEntry;
+        const size_u32 = readU32(bytes, base + 8);
+        const offset_u32 = readU32(bytes, base + 12);
+        if (size_u32 == 0 or size_u32 > max_image_bytes) return error.BadEntry;
+        const size: usize = @intCast(size_u32);
+        const offset: usize = @intCast(offset_u32);
+        if (offset < dir_end or offset > bytes.len or size > bytes.len - offset) return error.BadEntry;
+        total_bytes = std.math.add(usize, total_bytes, size) catch return error.BadEntry;
+        if (total_bytes > max_total_bytes) return error.BadEntry;
+
         images[index] = .{
             .width = bytes[base + 0],
             .height = bytes[base + 1],

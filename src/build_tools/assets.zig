@@ -131,11 +131,35 @@ pub fn cspHashOf(allocator: Allocator, body: []const u8) Allocator.Error![]u8 {
     return out;
 }
 
+/// Path validation errors for asset manifest inputs.
+pub const PathError = error{
+    InvalidPath,
+};
+
+/// Validates a relative POSIX asset path (`"assets/app.js"`), rejecting empty paths, leading/trailing
+/// slashes, empty segments, `.` / `..` segments, `\`, `:`, NUL, DEL (`0x7F`), and ASCII control chars.
+pub fn validateRelativeAssetPath(path: []const u8) PathError!void {
+    if (path.len == 0) return error.InvalidPath;
+    if (path[0] == '/' or path[path.len - 1] == '/') return error.InvalidPath;
+    for (path) |b| {
+        if (b < 0x20 or b == 0x7f or b == '\\' or b == ':') return error.InvalidPath;
+    }
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0) return error.InvalidPath;
+        if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return error.InvalidPath;
+    }
+}
+
+fn isHtmlPath(path: []const u8) bool {
+    return std.ascii.endsWithIgnoreCase(path, ".html") or
+        std.ascii.endsWithIgnoreCase(path, ".htm");
+}
+
 /// Extracts the `sha256-…` hashes of every **inline** `<script>` / `<style>` in `html`.
 ///
-/// Tags with `src=` (or any other attribute) are skipped; only the element *body* is hashed, which
-/// is what the browser computes. The scan is case-insensitive and quote-aware, so
-/// `<script data-x="a > b">` does not end the opening tag early.
+/// HTML comments (`<!-- ... -->`) are skipped so commented tags cannot poison the CSP whitelist.
+/// Tags with `src` (quote-aware, case-insensitive) are skipped; only the element *body* is hashed.
 pub fn inlineCspHashes(allocator: Allocator, html: []const u8) Allocator.Error![][]u8 {
     var out: std.ArrayListUnmanaged([]u8) = .empty;
     errdefer {
@@ -143,35 +167,66 @@ pub fn inlineCspHashes(allocator: Allocator, html: []const u8) Allocator.Error![
         out.deinit(allocator);
     }
 
+    const raw_skip_tags = [_][]const u8{
+        "textarea",
+        "title",
+        "xmp",
+        "iframe",
+        "noembed",
+        "noframes",
+        "noscript",
+    };
+
     var cursor: usize = 0;
-    while (findTagOpen(html, cursor, "script")) |open| {
-        cursor = open.after_name;
-        const tag_end = findTagEnd(html, open.after_name) orelse break;
-        cursor = tag_end + 1;
+    outer: while (cursor < html.len) {
+        const lt = std.mem.indexOfScalarPos(u8, html, cursor, '<') orelse break;
 
-        const attributes = html[open.after_name..tag_end];
-        if (hasAttribute(attributes, "src")) continue;
+        if (std.mem.startsWith(u8, html[lt..], "<!--")) {
+            cursor = skipHtmlComment(html, lt);
+            continue;
+        }
 
-        const close = findTagOpen(html, cursor, "/script") orelse break;
-        const body = html[cursor..close.start];
-        cursor = close.after_name;
+        if (matchTagAt(html, lt, "script")) |after_name| {
+            const tag_end = findTagEnd(html, after_name) orelse break;
+            const attributes = html[after_name..tag_end];
+            const content_start = tag_end + 1;
+            const close = findClosingTag(html, content_start, "script") orelse break;
+            if (!hasAttribute(attributes, "src")) {
+                const body = html[content_start..close.start];
+                if (body.len > 0) try appendUnique(allocator, &out, try cspHashOf(allocator, body));
+            }
+            cursor = close.after_tag;
+            continue;
+        }
 
-        if (body.len == 0) continue;
-        try appendUnique(allocator, &out, try cspHashOf(allocator, body));
-    }
+        if (matchTagAt(html, lt, "style")) |after_name| {
+            const tag_end = findTagEnd(html, after_name) orelse break;
+            const content_start = tag_end + 1;
+            const close = findClosingTag(html, content_start, "style") orelse break;
+            const body = html[content_start..close.start];
+            if (body.len > 0) try appendUnique(allocator, &out, try cspHashOf(allocator, body));
+            cursor = close.after_tag;
+            continue;
+        }
 
-    cursor = 0;
-    while (findTagOpen(html, cursor, "style")) |open| {
-        cursor = open.after_name;
-        const tag_end = findTagEnd(html, open.after_name) orelse break;
-        cursor = tag_end + 1;
+        if (matchTagAt(html, lt, "plaintext") != null) break;
 
-        const close = findTagOpen(html, cursor, "/style") orelse break;
-        const body = html[cursor..close.start];
-        cursor = close.after_name;
+        inline for (raw_skip_tags) |raw_tag| {
+            if (matchTagAt(html, lt, raw_tag)) |after_name| {
+                const tag_end = findTagEnd(html, after_name) orelse break :outer;
+                const close = findClosingTag(html, tag_end + 1, raw_tag) orelse break :outer;
+                cursor = close.after_tag;
+                continue :outer;
+            }
+        }
 
-        if (body.len == 0) continue;
-        try appendUnique(allocator, &out, try cspHashOf(allocator, body));
+        if (isLikelyTagStart(html, lt)) {
+            if (findTagEnd(html, lt + 1)) |tag_end| {
+                cursor = tag_end + 1;
+                continue;
+            }
+        }
+        cursor = lt + 1;
     }
 
     const slice = try out.toOwnedSlice(allocator);
@@ -183,57 +238,130 @@ pub fn inlineCspHashes(allocator: Allocator, html: []const u8) Allocator.Error![
     return slice;
 }
 
-const TagOpen = struct {
-    /// Index of the `<` that opened the tag.
+const CloseTag = struct {
     start: usize,
-    /// Index just past `<tagname` (where the attribute list starts).
-    after_name: usize,
+    after_tag: usize,
 };
 
-/// Finds `<name` (case-insensitive) at or after `from`, requiring a tag boundary after the name.
-fn findTagOpen(haystack: []const u8, from: usize, comptime name: []const u8) ?TagOpen {
+fn isTagBoundary(ch: u8) bool {
+    return std.ascii.isWhitespace(ch) or ch == '>' or ch == '/';
+}
+
+fn isLikelyTagStart(html: []const u8, lt: usize) bool {
+    if (lt + 1 >= html.len) return false;
+    const next = html[lt + 1];
+    if (std.ascii.isAlphabetic(next) or next == '!' or next == '?') return true;
+    if (next == '/' and lt + 2 < html.len and std.ascii.isAlphabetic(html[lt + 2])) return true;
+    return false;
+}
+
+fn skipHtmlComment(html: []const u8, lt: usize) usize {
+    if (lt + 4 < html.len and html[lt + 4] == '>') return lt + 5;
+    if (lt + 5 < html.len and html[lt + 4] == '-' and html[lt + 5] == '>') return lt + 6;
+    var i = lt + 4;
+    while (i < html.len) : (i += 1) {
+        if (std.mem.startsWith(u8, html[i..], "-->")) return i + 3;
+        if (std.mem.startsWith(u8, html[i..], "--!>")) return i + 4;
+    }
+    return html.len;
+}
+
+/// If `haystack[lt..]` begins with `<name` (case-insensitive) at a tag boundary, returns the index past `name`.
+fn matchTagAt(haystack: []const u8, lt: usize, comptime name: []const u8) ?usize {
+    if (lt + 1 + name.len > haystack.len) return null;
+    if (haystack[lt] != '<') return null;
+    if (!std.ascii.eqlIgnoreCase(haystack[lt + 1 ..][0..name.len], name)) return null;
+    const after = lt + 1 + name.len;
+    if (after < haystack.len and !isTagBoundary(haystack[after])) return null;
+    return after;
+}
+
+fn findClosingTag(haystack: []const u8, from: usize, comptime name: []const u8) ?CloseTag {
     var i = from;
-    while (i + 1 + name.len <= haystack.len) : (i += 1) {
-        if (haystack[i] != '<') continue;
-        if (!std.ascii.eqlIgnoreCase(haystack[i + 1 ..][0..name.len], name)) continue;
-        const after = i + 1 + name.len;
-        if (after < haystack.len) {
-            const next = haystack[after];
-            const boundary = std.ascii.isWhitespace(next) or next == '>' or next == '/';
-            if (!boundary) continue;
-        }
-        return .{ .start = i, .after_name = after };
+    while (i + 2 + name.len <= haystack.len) : (i += 1) {
+        if (haystack[i] != '<' or haystack[i + 1] != '/') continue;
+        if (!std.ascii.eqlIgnoreCase(haystack[i + 2 ..][0..name.len], name)) continue;
+        const after = i + 2 + name.len;
+        if (after < haystack.len and !isTagBoundary(haystack[after])) continue;
+        const gt = std.mem.indexOfScalarPos(u8, haystack, after, '>') orelse return null;
+        return .{ .start = i, .after_tag = gt + 1 };
     }
     return null;
 }
 
-/// Index of the `>` that closes the opening tag, ignoring `>` inside quotes.
+/// Index of the `>` that closes the opening tag, ignoring `>` inside HTML5 quoted attributes.
 fn findTagEnd(haystack: []const u8, from: usize) ?usize {
-    var quote: ?u8 = null;
+    const State = enum {
+        in_tag,
+        after_eq,
+        unquoted_val,
+        quoted_single,
+        quoted_double,
+    };
+    var state: State = .in_tag;
     var i = from;
     while (i < haystack.len) : (i += 1) {
         const ch = haystack[i];
-        if (quote) |q| {
-            if (ch == q) quote = null;
-        } else switch (ch) {
-            '"', '\'' => quote = ch,
-            '>' => return i,
-            else => {},
+        switch (state) {
+            .in_tag => switch (ch) {
+                '>' => return i,
+                '=' => state = .after_eq,
+                else => {},
+            },
+            .after_eq => if (std.ascii.isWhitespace(ch)) {
+                continue;
+            } else switch (ch) {
+                '"' => state = .quoted_double,
+                '\'' => state = .quoted_single,
+                '>' => return i,
+                else => state = .unquoted_val,
+            },
+            .unquoted_val => if (std.ascii.isWhitespace(ch)) {
+                state = .in_tag;
+            } else if (ch == '>') {
+                return i;
+            },
+            .quoted_single => if (ch == '\'') {
+                state = .in_tag;
+            },
+            .quoted_double => if (ch == '"') {
+                state = .in_tag;
+            },
         }
     }
     return null;
 }
 
-/// `true` when the attribute list carries `name` as a bare attribute (`src`, `src=`, `src="…"`).
+/// `true` when the attribute list carries `name` as an HTML attribute (`src`, `src=`, `src="…"`),
+/// respecting single/double quoted values, unquoted values, and case-insensitive boundaries.
 fn hasAttribute(attributes: []const u8, comptime name: []const u8) bool {
     var i: usize = 0;
-    while (i + name.len <= attributes.len) : (i += 1) {
-        if (!std.ascii.eqlIgnoreCase(attributes[i..][0..name.len], name)) continue;
-        const before_ok = i == 0 or std.ascii.isWhitespace(attributes[i - 1]);
-        const after = i + name.len;
-        const after_ok = after == attributes.len or std.ascii.isWhitespace(attributes[after]) or
-            attributes[after] == '=' or attributes[after] == '/';
-        if (before_ok and after_ok) return true;
+    while (i < attributes.len) {
+        while (i < attributes.len and (std.ascii.isWhitespace(attributes[i]) or attributes[i] == '/')) : (i += 1) {}
+        if (i >= attributes.len) break;
+
+        const name_start = i;
+        while (i < attributes.len and !std.ascii.isWhitespace(attributes[i]) and
+            attributes[i] != '=' and attributes[i] != '/') : (i += 1)
+        {}
+        const attr_name = attributes[name_start..i];
+        if (std.ascii.eqlIgnoreCase(attr_name, name)) return true;
+
+        while (i < attributes.len and std.ascii.isWhitespace(attributes[i])) : (i += 1) {}
+        if (i < attributes.len and attributes[i] == '=') {
+            i += 1;
+            while (i < attributes.len and std.ascii.isWhitespace(attributes[i])) : (i += 1) {}
+            if (i < attributes.len) {
+                const first = attributes[i];
+                if (first == '"' or first == '\'') {
+                    i += 1;
+                    while (i < attributes.len and attributes[i] != first) : (i += 1) {}
+                    if (i < attributes.len) i += 1;
+                } else {
+                    while (i < attributes.len and !std.ascii.isWhitespace(attributes[i])) : (i += 1) {}
+                }
+            }
+        }
     }
     return false;
 }
@@ -262,8 +390,13 @@ pub const Entry = struct {
 /// Collects the gzip twins, the CSP hashes and the rendered manifest.
 ///
 /// `inputs` may be in any order: the output is sorted by `path` so two runs over the same tree
-/// produce byte-identical files. Duplicate paths are rejected (`error.DuplicatePath`).
+/// produce byte-identical files. Invalid or duplicate paths are rejected (`error.InvalidPath` /
+/// `error.DuplicatePath`).
 pub fn build(allocator: Allocator, inputs: []const Input, opts: Options) !Output {
+    for (inputs) |input| {
+        try validateRelativeAssetPath(input.path);
+    }
+
     const order = try allocator.alloc(usize, inputs.len);
     defer allocator.free(order);
     for (order, 0..) |*slot, i| slot.* = i;
@@ -307,7 +440,7 @@ pub fn build(allocator: Allocator, inputs: []const Input, opts: Options) !Output
         }
         for (order) |index| {
             const path = inputs[index].path;
-            if (!std.mem.endsWith(u8, path, ".html")) continue;
+            if (!isHtmlPath(path)) continue;
             const found = try inlineCspHashes(allocator, inputs[index].bytes);
             defer allocator.free(found);
             for (found) |hash| {
@@ -340,6 +473,10 @@ pub fn renderManifest(
     gzip: []const ?[]const u8,
     hashes: []const []const u8,
 ) ![]u8 {
+    for (order) |index| {
+        try validateRelativeAssetPath(inputs[index].path);
+    }
+
     var aw: std.Io.Writer.Allocating = .init(allocator);
     errdefer aw.deinit();
     const w = &aw.writer;
@@ -435,14 +572,18 @@ fn routeOf(allocator: Allocator, path: []const u8) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(allocator, "/{s}", .{path});
 }
 
-fn stagedPath(allocator: Allocator, path: []const u8, gzip: bool) Allocator.Error![]const u8 {
+/// Computes the staged path relative to `out_dir` for raw files (`files/<path>`) or
+/// generated gzip twins (`gzip/<path>.gz`, isolated from `files/` to avoid `.gz` collisions).
+pub fn stagedPath(allocator: Allocator, path: []const u8, gzip: bool) Allocator.Error![]u8 {
     return if (gzip)
-        std.fmt.allocPrint(allocator, "files/{s}.gz", .{path})
+        std.fmt.allocPrint(allocator, "gzip/{s}.gz", .{path})
     else
         std.fmt.allocPrint(allocator, "files/{s}", .{path});
 }
 
-fn writeZigString(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
+/// Writes `s` as a valid Zig string literal, escaping quotes, backslashes, ASCII control chars
+/// (`< 0x20`), DEL (`0x7F`), and any non-ASCII/invalid-UTF-8 bytes (`>= 0x80`) via `\xNN`.
+pub fn writeZigString(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
     try w.writeByte('"');
     for (s) |ch| switch (ch) {
         '"' => try w.writeAll("\\\""),
@@ -450,7 +591,7 @@ fn writeZigString(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
         '\n' => try w.writeAll("\\n"),
         '\r' => try w.writeAll("\\r"),
         '\t' => try w.writeAll("\\t"),
-        else => if (ch < 0x20) try w.print("\\x{x:0>2}", .{ch}) else try w.writeByte(ch),
+        else => if (ch < 0x20 or ch >= 0x7f) try w.print("\\x{x:0>2}", .{ch}) else try w.writeByte(ch),
     };
     try w.writeByte('"');
 }
@@ -650,4 +791,8 @@ test "build skips gzip for large html and <=24 byte assets, omitting gzip_entrie
     for (out.gzip) |maybe| try testing.expect(maybe == null);
     try testing.expect(std.mem.indexOf(u8, out.manifest, "pub const gzip_entries: []const ?[]const u8 = &.{};") != null);
     try testing.expect(std.mem.indexOf(u8, out.manifest, ".gz\"") == null);
+}
+
+test {
+    _ = @import("assets_security_test.zig");
 }
