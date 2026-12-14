@@ -105,7 +105,7 @@ fn writeFileNoFollow(io: Io, dir: Io.Dir, leaf: []const u8, bytes: []const u8, m
             error.FileNotFound => {},
             else => return err,
         }
-        var file = try dir.createFile(io, leaf, .{ .permissions = perms, .truncate = false });
+        var file = try dir.createFile(io, leaf, .{ .read = true, .permissions = perms, .truncate = false });
         defer file.close(io);
         const st = file.stat(io) catch return error.AccessDenied;
         if (st.kind == .sym_link) return error.SymLinkLoop;

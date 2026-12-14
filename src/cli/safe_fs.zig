@@ -211,7 +211,7 @@ fn readOpenFileSafe(
         .mode = .read_only,
         .follow_symlinks = false,
         .allow_directory = false,
-        .resolve_beneath = true,
+        .resolve_beneath = builtin.os.tag == .linux,
     }) catch |err| switch (err) {
         error.SymLinkLoop => return error.SymlinkNotAllowed,
         else => return err,
@@ -283,7 +283,11 @@ pub fn writeFileNoSymlink(
         else => return err,
     }
 
-    var file = parent.createFile(io, leaf, .{ .exclusive = true, .resolve_beneath = true }) catch |err| switch (err) {
+    var file = parent.createFile(io, leaf, .{
+        .read = true,
+        .exclusive = true,
+        .resolve_beneath = builtin.os.tag == .linux,
+    }) catch |err| switch (err) {
         error.PathAlreadyExists => blk: {
             const st = try statNoSymlink(parent, io, leaf);
             if (st.kind == .sym_link) return error.SymlinkNotAllowed;
@@ -291,10 +295,10 @@ pub fn writeFileNoSymlink(
             if (st.kind != .file) return error.NotAFile;
 
             const existing = parent.openFile(io, leaf, .{
-                .mode = .write_only,
+                .mode = .read_write,
                 .follow_symlinks = false,
                 .allow_directory = false,
-                .resolve_beneath = true,
+                .resolve_beneath = builtin.os.tag == .linux,
             }) catch |open_err| switch (open_err) {
                 error.SymLinkLoop => return error.SymlinkNotAllowed,
                 else => return open_err,

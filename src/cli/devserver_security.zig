@@ -118,7 +118,7 @@ fn openContainedFileRead(
     var file = root_dir.openFile(io, relative, .{
         .mode = .read_only,
         .allow_directory = false,
-        .resolve_beneath = true,
+        .resolve_beneath = builtin.os.tag == .linux,
     }) catch |err| switch (err) {
         error.IsDir => {
             var dir_buf: [Io.Dir.max_path_bytes]u8 = undefined;

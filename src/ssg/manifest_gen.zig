@@ -49,6 +49,7 @@ pub fn validateRelativeAssetPath(path: []const u8) error{InvalidPath}!void {
     }
 }
 
+/// Normalizes a walked relative path to POSIX `/` separators and validates it is strictly safe and relative.
 pub fn walkedRelativePathAlloc(allocator: Allocator, raw_path: []const u8) ![]u8 {
     const norm = try allocator.dupe(u8, raw_path);
     errdefer allocator.free(norm);
@@ -62,6 +63,7 @@ pub fn walkedRelativePathAlloc(allocator: Allocator, raw_path: []const u8) ![]u8
     return norm;
 }
 
+/// Opens an existing relative directory path segment-by-segment without following symlinks.
 pub fn openDirNoSymlinks(io: Io, root_dir: Io.Dir, sub_path: []const u8) !Io.Dir {
     var cur = root_dir;
     var owns_cur = false;
@@ -84,6 +86,7 @@ pub fn openDirNoSymlinks(io: Io, root_dir: Io.Dir, sub_path: []const u8) !Io.Dir
     return cur;
 }
 
+/// Opens or creates a relative directory path segment-by-segment without following symlinks.
 pub fn openOrCreateDirNoSymlinks(io: Io, root_dir: Io.Dir, sub_path: []const u8) !Io.Dir {
     var cur = root_dir;
     var owns_cur = false;
@@ -118,6 +121,7 @@ pub fn openOrCreateDirNoSymlinks(io: Io, root_dir: Io.Dir, sub_path: []const u8)
     return cur;
 }
 
+/// Opens an existing regular file at `norm_path` without following symlinks on parent dirs or leaf.
 pub fn openRegularFileNoSymlink(io: Io, root_dir: Io.Dir, norm_path: []const u8) !Io.File {
     try validateRelativeAssetPath(norm_path);
     const parent_opt: ?Io.Dir, const leaf: []const u8 = if (std.mem.lastIndexOfScalar(u8, norm_path, '/')) |slash|
@@ -143,6 +147,7 @@ pub fn openRegularFileNoSymlink(io: Io, root_dir: Io.Dir, norm_path: []const u8)
     return file;
 }
 
+/// Creates a fresh writable regular file at `rel_path`, replacing any prior non-symlink file safely.
 pub fn createWritableFileNoSymlink(io: Io, root_dir: Io.Dir, rel_path: []const u8) !Io.File {
     try validateRelativeAssetPath(rel_path);
     const parent_opt: ?Io.Dir, const leaf: []const u8 = if (std.mem.lastIndexOfScalar(u8, rel_path, '/')) |slash|
@@ -197,6 +202,7 @@ fn readFileNoSymlinkAlloc(io: Io, root_dir: Io.Dir, norm_path: []const u8, alloc
     return try out.toOwnedSlice(allocator);
 }
 
+/// Writes `bytes` to `rel_path` inside `root_dir`, creating a writable file without following symlinks.
 pub fn writeFileNoSymlinks(io: Io, root_dir: Io.Dir, rel_path: []const u8, bytes: []const u8) !void {
     const file = try createWritableFileNoSymlink(io, root_dir, rel_path);
     defer file.close(io);
