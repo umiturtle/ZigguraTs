@@ -326,6 +326,19 @@ test "M2: readTauriConfigSafe and collectFrontendFilesSafe handle src-tauri and 
     try testing.expectEqual(@as(usize, 1), nested_fe.len);
     try testing.expectEqualStrings("<h1>nested</h1>", nested_fe[0].contents);
 
+    const nested_src_tauri_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/nested_app/src-tauri", .{tmp.sub_path});
+    const loaded_direct_src_tauri = try safe_fs.readTauriConfigSafe(io, a, Io.Dir.cwd(), nested_src_tauri_path, 64 * 1024);
+    try testing.expect(loaded_direct_src_tauri.config_in_src_tauri);
+    const direct_fe = try safe_fs.collectFrontendFilesSafe(io, testing.allocator, a, loaded_direct_src_tauri.src_root, "../dist", loaded_direct_src_tauri.config_in_src_tauri, 1024 * 1024);
+    try testing.expectEqual(@as(usize, 1), direct_fe.len);
+    try testing.expectEqualStrings("<h1>nested</h1>", direct_fe[0].contents);
+    try testing.expectError(error.UnsafePath, safe_fs.collectFrontendFilesSafe(io, testing.allocator, a, loaded_direct_src_tauri.src_root, "../../outside_dist", loaded_direct_src_tauri.config_in_src_tauri, 1024 * 1024));
+
+    const src_tauri_dir = try tmp.dir.openDir(io, "nested_app/src-tauri", .{});
+    defer src_tauri_dir.close(io);
+    const loaded_dot = try safe_fs.readTauriConfigSafe(io, a, src_tauri_dir, ".", 64 * 1024);
+    try testing.expect(loaded_dot.config_in_src_tauri);
+
     const flat_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/flat_app", .{tmp.sub_path});
     const loaded_flat = try safe_fs.readTauriConfigSafe(io, a, Io.Dir.cwd(), flat_path, 64 * 1024);
     try testing.expect(!loaded_flat.config_in_src_tauri);
@@ -338,4 +351,53 @@ test "M2: readTauriConfigSafe and collectFrontendFilesSafe handle src-tauri and 
     try testing.expectEqual(@as(usize, 1), flat_fe.len);
     try testing.expectEqualStrings("<h1>flat</h1>", flat_fe[0].contents);
     try testing.expectError(error.UnsafePath, safe_fs.collectFrontendFilesSafe(io, testing.allocator, a, loaded_flat.src_root, "../outside_dist", loaded_flat.config_in_src_tauri, 1024 * 1024));
+}
+
+test "writeFileInDirSafe rejects intermediate and leaf symlinks while allowing nested and dot paths" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    try tmp.dir.createDirPath(io, "nested/sub");
+    try tmp.dir.createDirPath(io, "dot_dir");
+    try tmp.dir.createDirPath(io, "victim/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "victim/keep.txt", .data = "ORIGINAL" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "victim/sub/keep.txt", .data = "SUB_ORIGINAL" });
+
+    const tmp_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const nested_sub = try std.fmt.allocPrint(a, "{s}/nested/sub", .{tmp_path});
+    try safe_fs.writeFileInDirSafe(io, Io.Dir.cwd(), nested_sub, "build.zig.zon", "// nested\n");
+    try testing.expectEqualStrings("// nested\n", try tmp.dir.readFileAlloc(io, "nested/sub/build.zig.zon", a, .limited(1024)));
+
+    const dot_dir = try tmp.dir.openDir(io, "dot_dir", .{});
+    defer dot_dir.close(io);
+    try safe_fs.writeFileInDirSafe(io, dot_dir, ".", "build.zig.zon", "// dot\n");
+    try testing.expectEqualStrings("// dot\n", try tmp.dir.readFileAlloc(io, "dot_dir/build.zig.zon", a, .limited(1024)));
+
+    var b: [Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_real = try dirRealPath(tmp.dir, io, &b);
+    const victim_dir = try std.fmt.allocPrint(a, "{s}/victim", .{tmp_real});
+    const victim_file = try std.fmt.allocPrint(a, "{s}/victim/keep.txt", .{tmp_real});
+    try createTestSymLink(tmp.dir, victim_dir, "sym_dir", true);
+    try createTestSymLink(tmp.dir, victim_file, "nested/sub/sym_leaf.txt", false);
+
+    const rel_sym_sub = try std.fmt.allocPrint(a, "{s}/sym_dir/sub", .{tmp_path});
+    try testing.expectError(error.SymlinkNotAllowed, safe_fs.writeFileInDirSafe(io, Io.Dir.cwd(), rel_sym_sub, "build.zig.zon", "PWNED"));
+    try testing.expectError(error.SymlinkNotAllowed, safe_fs.writeFileInDirSafe(io, tmp.dir, "sym_dir/sub", "build.zig.zon", "PWNED"));
+
+    const rel_sym_new = try std.fmt.allocPrint(a, "{s}/sym_dir/new_sub", .{tmp_path});
+    try testing.expectError(error.SymlinkNotAllowed, safe_fs.writeFileInDirSafe(io, Io.Dir.cwd(), rel_sym_new, "build.zig.zon", "PWNED"));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "victim/new_sub", .{}));
+
+    const abs_sym_sub = try std.fmt.allocPrint(a, "{s}/sym_dir/sub", .{tmp_real});
+    try testing.expectError(error.SymlinkNotAllowed, safe_fs.writeFileInDirSafe(io, Io.Dir.cwd(), abs_sym_sub, "build.zig.zon", "PWNED"));
+
+    try testing.expectError(error.SymlinkNotAllowed, safe_fs.writeFileInDirSafe(io, Io.Dir.cwd(), nested_sub, "sym_leaf.txt", "PWNED"));
+
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "victim/sub/build.zig.zon", .{}));
+    try testing.expectEqualStrings("ORIGINAL", try tmp.dir.readFileAlloc(io, "victim/keep.txt", a, .limited(1024)));
+    try testing.expectEqualStrings("SUB_ORIGINAL", try tmp.dir.readFileAlloc(io, "victim/sub/keep.txt", a, .limited(1024)));
 }

@@ -713,7 +713,48 @@ test "Item #11: exportStaticSite refuses symlinks in dist_dir and asset_source_d
     }
 }
 
-test "PR #137 Comment #3: re-exporting POSIX 0o444 read-only source assets into the same dist_dir succeeds" {
+test "PR #137 Comment #3 & #4: re-exporting read-only source and destination assets succeeds on POSIX and Windows" {
+    const H = struct {
+        fn setRo(dir: Io.Dir, sub: []const u8) !void {
+            const ro_perm: Io.File.Permissions = if (comptime builtin.os.tag == .windows)
+                @fromBackingInt(@as(std.os.windows.DWORD, @bitCast(std.os.windows.FILE.ATTRIBUTE{ .READONLY = true })))
+            else
+                .fromMode(0o444);
+            const f = try dir.openFile(testing.io, sub, .{ .mode = .read_write });
+            defer f.close(testing.io);
+            try f.setPermissions(testing.io, ro_perm);
+        }
+        fn clearRo(dir: Io.Dir, sub: []const u8) void {
+            if (comptime builtin.os.tag == .windows) {
+                manifest_gen.writeFileNoSymlinks(testing.io, dir, sub, "") catch {};
+            } else if (dir.openFile(testing.io, sub, .{ .mode = .read_only })) |f| {
+                defer f.close(testing.io);
+                f.setPermissions(testing.io, .fromMode(0o644)) catch {};
+            } else |_| {}
+        }
+        fn expectRo(dir: Io.Dir, sub: []const u8, want_ro: bool) !void {
+            if (comptime builtin.os.tag == .windows) {
+                const windows = std.os.windows;
+                const f = try dir.openFile(testing.io, sub, .{ .mode = .read_only, .follow_symlinks = false });
+                defer f.close(testing.io);
+                var iosb: windows.IO_STATUS_BLOCK = undefined;
+                var info: windows.FILE.BASIC_INFORMATION = undefined;
+                const rc = windows.ntdll.NtQueryInformationFile(
+                    f.handle,
+                    &iosb,
+                    &info,
+                    @sizeOf(windows.FILE.BASIC_INFORMATION),
+                    .Basic,
+                );
+                try testing.expect(rc == .SUCCESS);
+                try testing.expectEqual(want_ro, info.FileAttributes.READONLY);
+            } else if (comptime @hasDecl(Io.File.Permissions, "readOnly")) {
+                const st = try dir.statFile(testing.io, sub, .{ .follow_symlinks = false });
+                try testing.expectEqual(want_ro, st.permissions.readOnly());
+            }
+        }
+    };
+
     var asset_src = testing.tmpDir(.{});
     defer asset_src.cleanup();
     var dist_out = testing.tmpDir(.{});
@@ -721,23 +762,12 @@ test "PR #137 Comment #3: re-exporting POSIX 0o444 read-only source assets into 
 
     try asset_src.dir.createDirPath(testing.io, "audio");
     try asset_src.dir.writeFile(testing.io, .{ .sub_path = "audio/ro.ogg", .data = "READONLY_ASSET_BYTES" });
-
-    if (builtin.os.tag != .windows) {
-        const ro_file = try asset_src.dir.openFile(testing.io, "audio/ro.ogg", .{ .mode = .read_write });
-        try ro_file.setPermissions(testing.io, .fromMode(0o444));
-        ro_file.close(testing.io);
-    }
-    defer if (builtin.os.tag != .windows) {
-        if (asset_src.dir.openFile(testing.io, "audio/ro.ogg", .{ .mode = .read_only })) |f| {
-            f.setPermissions(testing.io, .fromMode(0o644)) catch {};
-            f.close(testing.io);
-        } else |_| {}
-    };
+    try H.setRo(asset_src.dir, "audio/ro.ogg");
+    defer H.clearRo(asset_src.dir, "audio/ro.ogg");
 
     const site_assets: web.Assets = .{
         .entries = &.{.{ .path = "/index.html", .bytes = "<html><head></head><body>ok</body></html>" }},
     };
-
     const asset_dir = try asset_src.dir.openDir(testing.io, ".", .{ .iterate = true });
     defer asset_dir.close(testing.io);
 
@@ -750,19 +780,17 @@ test "PR #137 Comment #3: re-exporting POSIX 0o444 read-only source assets into 
     const first = try exportStaticSite(testing.allocator, testing.io, dist_out.dir, export_opts);
     try testing.expectEqual(@as(usize, 1), first.bundled_assets_written);
 
-    if (comptime builtin.os.tag == .windows) {
-        const dest_st = try dist_out.dir.statFile(testing.io, "_zts/assets/audio/ro.ogg", .{ .follow_symlinks = false });
-        try testing.expect(!dest_st.permissions.toAttributes().READONLY);
-    } else if (comptime @hasDecl(Io.File.Permissions, "readOnly")) {
-        const dest_st = try dist_out.dir.statFile(testing.io, "_zts/assets/audio/ro.ogg", .{ .follow_symlinks = false });
-        try testing.expect(!dest_st.permissions.readOnly());
-    }
+    const dest_rel = "_zts/assets/audio/ro.ogg";
+    try H.expectRo(dist_out.dir, dest_rel, false);
+    try H.setRo(dist_out.dir, dest_rel);
+    defer H.clearRo(dist_out.dir, dest_rel);
+    try H.expectRo(dist_out.dir, dest_rel, true);
 
-    // Re-exporting into the same `dist_dir` must succeed deterministically without AccessDenied.
     const second = try exportStaticSite(testing.allocator, testing.io, dist_out.dir, export_opts);
     try testing.expectEqual(@as(usize, 1), second.bundled_assets_written);
+    try H.expectRo(dist_out.dir, dest_rel, false);
 
-    const copied = try dist_out.dir.readFileAlloc(testing.io, "_zts/assets/audio/ro.ogg", testing.allocator, .unlimited);
+    const copied = try dist_out.dir.readFileAlloc(testing.io, dest_rel, testing.allocator, .unlimited);
     defer testing.allocator.free(copied);
     try testing.expectEqualStrings("READONLY_ASSET_BYTES", copied);
 }

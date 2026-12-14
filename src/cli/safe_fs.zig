@@ -521,7 +521,6 @@ fn openScaffoldPrefix(io: Io, cwd: Io.Dir, raw_path: []const u8, iterate_if_empt
 fn dirTreeIsScaffoldable(io: Io, gpa: Allocator, dir: Io.Dir) bool {
     var walker = dir.walk(gpa) catch return false;
     defer walker.deinit();
-
     while (walker.next(io) catch return false) |entry| {
         if (entry.kind == .sym_link) return false;
         if (entry.kind == .directory) continue;
@@ -532,23 +531,30 @@ fn dirTreeIsScaffoldable(io: Io, gpa: Allocator, dir: Io.Dir) bool {
     return true;
 }
 
-/// Returns `true` iff `dir_path` and every ancestor segment are real directories (not symlinks)
-/// whose recursive tree contains no symlinks and no files other than `.gitignore`.
-pub fn dirIsScaffoldable(io: Io, gpa: Allocator, cwd: Io.Dir, dir_path: []const u8) !bool {
-    const prefix = openScaffoldPrefix(io, cwd, dir_path, true) catch return false;
+fn openScaffoldDirNoSymlinks(io: Io, cwd: Io.Dir, dir_path: []const u8, iterate_last: bool) !Io.Dir {
+    const prefix = try openScaffoldPrefix(io, cwd, dir_path, iterate_last);
     var cur = prefix.dir;
     var owns_cur = prefix.owns_dir;
-    defer if (owns_cur) cur.close(io);
+    errdefer if (owns_cur) cur.close(io);
 
     var it = std.mem.tokenizeAny(u8, prefix.tail, scaffold_seps);
     while (it.next()) |seg| {
         const is_last = std.mem.trim(u8, it.rest(), scaffold_seps).len == 0;
-        const next = openDirNoSymlink(cur, io, seg, is_last) catch return false;
+        const next = try openDirNoSymlink(cur, io, seg, iterate_last and is_last);
         if (owns_cur) cur.close(io);
         cur = next;
         owns_cur = true;
     }
-    return dirTreeIsScaffoldable(io, gpa, cur);
+    if (!owns_cur) return try openDirNoSymlink(cur, io, ".", iterate_last);
+    return cur;
+}
+
+/// Returns `true` iff `dir_path` and every ancestor segment are real directories (not symlinks)
+/// whose recursive tree contains no symlinks and no files other than `.gitignore`.
+pub fn dirIsScaffoldable(io: Io, gpa: Allocator, cwd: Io.Dir, dir_path: []const u8) !bool {
+    const dir = openScaffoldDirNoSymlinks(io, cwd, dir_path, true) catch return false;
+    defer dir.close(io);
+    return dirTreeIsScaffoldable(io, gpa, dir);
 }
 
 /// Checks whether `dir_path` is safe to scaffold into, refusing symlinks at the target leaf OR
@@ -558,7 +564,6 @@ pub fn checkScaffoldTarget(io: Io, gpa: Allocator, cwd: Io.Dir, dir_path: []cons
     var cur = prefix.dir;
     var owns_cur = prefix.owns_dir;
     defer if (owns_cur) cur.close(io);
-
     var it = std.mem.tokenizeAny(u8, prefix.tail, scaffold_seps);
     while (it.next()) |seg| {
         const is_last = std.mem.trim(u8, it.rest(), scaffold_seps).len == 0;
@@ -588,7 +593,6 @@ pub fn checkScaffoldTarget(io: Io, gpa: Allocator, cwd: Io.Dir, dir_path: []cons
         cur = next;
         owns_cur = true;
     }
-
     return if (force or dirTreeIsScaffoldable(io, gpa, cur)) .ok else .exists_non_empty;
 }
 
@@ -599,7 +603,6 @@ pub fn writeScaffoldFilesSafe(io: Io, cwd: Io.Dir, out_dir: []const u8, files: [
     var cur = prefix.dir;
     var owns_cur = prefix.owns_dir;
     defer if (owns_cur) cur.close(io);
-
     var it = std.mem.tokenizeAny(u8, prefix.tail, scaffold_seps);
     while (it.next()) |seg| {
         if (statNoSymlink(cur, io, seg)) |st| {
@@ -617,7 +620,6 @@ pub fn writeScaffoldFilesSafe(io: Io, cwd: Io.Dir, out_dir: []const u8, files: [
         cur = next;
         owns_cur = true;
     }
-
     var real_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const canonical_out = try dirRealPath(cur, io, &real_buf);
     for (files) |file| try writeFileNoSymlink(io, cur, canonical_out, file.path, file.contents);
@@ -625,7 +627,7 @@ pub fn writeScaffoldFilesSafe(io: Io, cwd: Io.Dir, out_dir: []const u8, files: [
 
 /// Writes a single file inside `dir_path` without following symlinks (used for `.fingerprint` patch).
 pub fn writeFileInDirSafe(io: Io, cwd: Io.Dir, dir_path: []const u8, rel_path: []const u8, data: []const u8) !void {
-    const dir = try openDirNoSymlink(cwd, io, dir_path, false);
+    const dir = try openScaffoldDirNoSymlinks(io, cwd, dir_path, false);
     defer dir.close(io);
     var real_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     try writeFileNoSymlink(io, dir, try dirRealPath(dir, io, &real_buf), rel_path, data);
@@ -645,13 +647,12 @@ pub fn readTauriConfigSafe(io: Io, arena: Allocator, cwd: Io.Dir, src: []const u
             .conf_path = try std.fmt.allocPrint(arena, "{s}/tauri.conf.json", .{clean_src}),
             .src_root = clean_src,
             .config_json = bytes,
-            .config_in_src_tauri = false,
+            .config_in_src_tauri = pathSliceEql(std.fs.path.basename(canonical_src), "src-tauri"),
         };
     } else |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
     }
-
     const nested_dir = openSubdirNoSymlinks(io, src_dir, canonical_src, "src-tauri", false) catch |err| switch (err) {
         error.FileNotFound => return error.ConfigNotFound,
         else => return err,

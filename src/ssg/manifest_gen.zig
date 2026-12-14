@@ -601,3 +601,82 @@ test "Item #15: buildEmbeddedFrontendDir refuses symlinks in src_dir and out_dir
         try testing.expectEqualStrings("TOP_SECRET", untouched);
     }
 }
+
+test "Windows FILE_ATTRIBUTE_READONLY: clearWindowsReadOnlyNoSymlink clears READONLY, writeFileNoSymlinks overwrites, and symlink keeps target READONLY" {
+    if (comptime builtin.os.tag != .windows) return;
+    const windows = std.os.windows;
+    const WinAttr = struct {
+        fn isReadOnly(dir: Io.Dir, sub: []const u8) !bool {
+            const f = try dir.openFile(testing.io, sub, .{ .mode = .read_only, .follow_symlinks = false });
+            defer f.close(testing.io);
+            var iosb: windows.IO_STATUS_BLOCK = undefined;
+            var info: windows.FILE.BASIC_INFORMATION = undefined;
+            const rc = windows.ntdll.NtQueryInformationFile(
+                f.handle,
+                &iosb,
+                &info,
+                @sizeOf(windows.FILE.BASIC_INFORMATION),
+                .Basic,
+            );
+            try testing.expect(rc == .SUCCESS);
+            return info.FileAttributes.READONLY;
+        }
+    };
+    const ro_perm: Io.File.Permissions = @fromBackingInt(@as(
+        windows.DWORD,
+        @bitCast(windows.FILE.ATTRIBUTE{ .READONLY = true }),
+    ));
+
+    var work_tmp = testing.tmpDir(.{});
+    defer work_tmp.cleanup();
+    var outside_tmp = testing.tmpDir(.{});
+    defer outside_tmp.cleanup();
+
+    try work_tmp.dir.writeFile(testing.io, .{ .sub_path = "ro.txt", .data = "initial" });
+    defer writeFileNoSymlinks(testing.io, work_tmp.dir, "ro.txt", "") catch {};
+
+    {
+        const ro_f = try work_tmp.dir.openFile(testing.io, "ro.txt", .{ .mode = .read_write });
+        defer ro_f.close(testing.io);
+        try ro_f.setPermissions(testing.io, ro_perm);
+    }
+    try testing.expect(try WinAttr.isReadOnly(work_tmp.dir, "ro.txt"));
+
+    const st_ro = try work_tmp.dir.statFile(testing.io, "ro.txt", .{ .follow_symlinks = false });
+    clearWindowsReadOnlyNoSymlink(work_tmp.dir, "ro.txt", st_ro.permissions);
+    try testing.expect(!(try WinAttr.isReadOnly(work_tmp.dir, "ro.txt")));
+
+    {
+        const ro_f2 = try work_tmp.dir.openFile(testing.io, "ro.txt", .{ .mode = .read_write });
+        defer ro_f2.close(testing.io);
+        try ro_f2.setPermissions(testing.io, ro_perm);
+    }
+    try testing.expect(try WinAttr.isReadOnly(work_tmp.dir, "ro.txt"));
+    try writeFileNoSymlinks(testing.io, work_tmp.dir, "ro.txt", "overwritten");
+    try testing.expect(!(try WinAttr.isReadOnly(work_tmp.dir, "ro.txt")));
+    const got = try work_tmp.dir.readFileAlloc(testing.io, "ro.txt", testing.allocator, .unlimited);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("overwritten", got);
+
+    try outside_tmp.dir.writeFile(testing.io, .{ .sub_path = "secret.txt", .data = "TOP_SECRET" });
+    defer writeFileNoSymlinks(testing.io, outside_tmp.dir, "secret.txt", "") catch {};
+    {
+        const sec_f = try outside_tmp.dir.openFile(testing.io, "secret.txt", .{ .mode = .read_write });
+        defer sec_f.close(testing.io);
+        try sec_f.setPermissions(testing.io, ro_perm);
+    }
+    var sec_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const sec_len = try outside_tmp.dir.realPathFile(testing.io, "secret.txt", &sec_buf);
+    work_tmp.dir.symLink(testing.io, sec_buf[0..sec_len], "ro_link.txt", .{}) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return,
+        else => return err,
+    };
+    const link_st = try work_tmp.dir.statFile(testing.io, "ro_link.txt", .{ .follow_symlinks = false });
+    clearWindowsReadOnlyNoSymlink(work_tmp.dir, "ro_link.txt", link_st.permissions);
+    try testing.expectError(error.SymlinkNotAllowed, writeFileNoSymlinks(testing.io, work_tmp.dir, "ro_link.txt", "pwned"));
+
+    try testing.expect(try WinAttr.isReadOnly(outside_tmp.dir, "secret.txt"));
+    const untouched = try outside_tmp.dir.readFileAlloc(testing.io, "secret.txt", testing.allocator, .unlimited);
+    defer testing.allocator.free(untouched);
+    try testing.expectEqualStrings("TOP_SECRET", untouched);
+}

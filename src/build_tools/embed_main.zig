@@ -254,6 +254,41 @@ fn openDirNoSymlinks(io: Io, root_dir: Io.Dir, sub_path: []const u8) !Io.Dir {
     return cur;
 }
 
+fn openAbsoluteVerifiedDir(io: Io, abs_path: []const u8) !Io.Dir {
+    const opened = Io.Dir.openDirAbsolute(io, abs_path, .{ .follow_symlinks = false }) catch |open_err| switch (open_err) {
+        error.SymLinkLoop => return error.SymlinkNotAllowed,
+        else => return open_err,
+    };
+    errdefer opened.close(io);
+    const st = try opened.stat(io);
+    if (st.kind == .sym_link) return error.SymlinkNotAllowed;
+    if (st.kind != .directory) return error.NotDir;
+    return opened;
+}
+
+fn stepOrCreateDirSegment(io: Io, cur: Io.Dir, seg: []const u8) !Io.Dir {
+    if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) {
+        return error.InvalidPath;
+    }
+    if (cur.statFile(io, seg, .{ .follow_symlinks = false })) |st| {
+        if (st.kind == .sym_link) return error.SymlinkNotAllowed;
+        if (st.kind != .directory) return error.NotDir;
+    } else |err| switch (err) {
+        error.FileNotFound => {
+            cur.createDir(io, seg, .default_dir) catch |mkdir_err| switch (mkdir_err) {
+                error.PathAlreadyExists => {
+                    const st = try cur.statFile(io, seg, .{ .follow_symlinks = false });
+                    if (st.kind == .sym_link) return error.SymlinkNotAllowed;
+                    if (st.kind != .directory) return error.NotDir;
+                },
+                else => return mkdir_err,
+            };
+        },
+        else => return err,
+    }
+    return try openVerifiedSubdir(io, cur, seg);
+}
+
 fn openOrCreateDirNoSymlinks(io: Io, root_dir: Io.Dir, sub_path: []const u8) !Io.Dir {
     var cur = root_dir;
     var owns_cur = false;
@@ -261,26 +296,7 @@ fn openOrCreateDirNoSymlinks(io: Io, root_dir: Io.Dir, sub_path: []const u8) !Io
 
     var it = std.mem.splitScalar(u8, sub_path, '/');
     while (it.next()) |seg| {
-        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) {
-            return error.InvalidPath;
-        }
-        if (cur.statFile(io, seg, .{ .follow_symlinks = false })) |st| {
-            if (st.kind == .sym_link) return error.SymlinkNotAllowed;
-            if (st.kind != .directory) return error.NotDir;
-        } else |err| switch (err) {
-            error.FileNotFound => {
-                cur.createDir(io, seg, .default_dir) catch |mkdir_err| switch (mkdir_err) {
-                    error.PathAlreadyExists => {
-                        const st = try cur.statFile(io, seg, .{ .follow_symlinks = false });
-                        if (st.kind == .sym_link) return error.SymlinkNotAllowed;
-                        if (st.kind != .directory) return error.NotDir;
-                    },
-                    else => return mkdir_err,
-                };
-            },
-            else => return err,
-        }
-        const opened = try openVerifiedSubdir(io, cur, seg);
+        const opened = try stepOrCreateDirSegment(io, cur, seg);
         if (owns_cur) cur.close(io);
         cur = opened;
         owns_cur = true;
@@ -398,7 +414,8 @@ fn clearWindowsReadOnlyNoSymlink(parent: Io.Dir, leaf: []const u8, current_perms
     );
 }
 
-fn writeFileNoSymlinks(io: Io, root_dir: Io.Dir, rel_path: []const u8, bytes: []const u8) !void {
+/// Writes `bytes` to `rel_path` inside `root_dir`, replacing any existing non-symlink file safely.
+pub fn writeFileNoSymlinks(io: Io, root_dir: Io.Dir, rel_path: []const u8, bytes: []const u8) !void {
     try assets.validateRelativeAssetPath(rel_path);
     const parent_opt: ?Io.Dir, const leaf: []const u8 = if (std.mem.lastIndexOfScalar(u8, rel_path, '/')) |slash|
         .{ try openOrCreateDirNoSymlinks(io, root_dir, rel_path[0..slash]), rel_path[slash + 1 ..] }
@@ -438,50 +455,149 @@ fn writeFileNoSymlinks(io: Io, root_dir: Io.Dir, rel_path: []const u8, bytes: []
     try file.writeStreamingAll(io, bytes);
 }
 
-fn writeDepFileSafe(io: Io, cwd: Io.Dir, depfile_path: []const u8, bytes: []const u8) !void {
+const DepParentStart = struct {
+    dir: Io.Dir,
+    owns_dir: bool,
+    rest: []const u8,
+    is_relative: bool,
+};
+
+fn decomposeDepParent(io: Io, cwd: Io.Dir, raw_parent: []const u8, full_path: []const u8) !DepParentStart {
+    if (comptime builtin.os.tag == .windows) {
+        var p = raw_parent;
+        var stripped_verbatim_drive = false;
+        if (std.mem.startsWith(u8, p, "\\\\?\\")) {
+            const has_drive = p.len >= 6 and std.ascii.isAlphabetic(p[4]) and p[5] == ':';
+            const valid_sep = if (p.len >= 7)
+                (p[6] == '\\' or p[6] == '/')
+            else if (has_drive and full_path.len >= 7)
+                (full_path[6] == '\\' or full_path[6] == '/')
+            else
+                false;
+            if (!has_drive or !valid_sep) return error.InvalidPath;
+            p = p[4..];
+            stripped_verbatim_drive = true;
+        }
+        if (p.len == 0 or p[0] == '/' or p[0] == '\\') return error.InvalidPath;
+
+        if (p.len >= 2 and std.ascii.isAlphabetic(p[0]) and p[1] == ':') {
+            const rest = if (p.len >= 3 and (p[2] == '\\' or p[2] == '/'))
+                p[3..]
+            else if (stripped_verbatim_drive and p.len == 2)
+                ""
+            else
+                return error.InvalidPath;
+            if (std.mem.indexOfScalar(u8, rest, ':') != null) return error.InvalidPath;
+            var drive_root: [3]u8 = .{ p[0], ':', '\\' };
+            return .{
+                .dir = try openAbsoluteVerifiedDir(io, &drive_root),
+                .owns_dir = true,
+                .rest = rest,
+                .is_relative = false,
+            };
+        }
+        if (std.mem.indexOfScalar(u8, p, ':') != null) return error.InvalidPath;
+        return .{
+            .dir = cwd,
+            .owns_dir = false,
+            .rest = p,
+            .is_relative = true,
+        };
+    } else {
+        for (raw_parent) |b| {
+            if (b == '\\' or b == ':') return error.InvalidPath;
+        }
+        if (raw_parent[0] == '/') {
+            var idx: usize = 0;
+            while (idx < raw_parent.len and raw_parent[idx] == '/') : (idx += 1) {}
+            const tail = raw_parent[idx..];
+            const first_sep = std.mem.indexOfScalar(u8, tail, '/');
+            const first_seg = if (first_sep) |s| tail[0..s] else tail;
+
+            if (comptime builtin.os.tag == .macos) {
+                if (std.mem.eql(u8, first_seg, "tmp")) {
+                    return .{
+                        .dir = try openAbsoluteVerifiedDir(io, "/private/tmp"),
+                        .owns_dir = true,
+                        .rest = tail[first_seg.len..],
+                        .is_relative = false,
+                    };
+                } else if (std.mem.eql(u8, first_seg, "var")) {
+                    return .{
+                        .dir = try openAbsoluteVerifiedDir(io, "/private/var"),
+                        .owns_dir = true,
+                        .rest = tail[first_seg.len..],
+                        .is_relative = false,
+                    };
+                } else if (std.mem.eql(u8, first_seg, "etc")) {
+                    return .{
+                        .dir = try openAbsoluteVerifiedDir(io, "/private/etc"),
+                        .owns_dir = true,
+                        .rest = tail[first_seg.len..],
+                        .is_relative = false,
+                    };
+                }
+            }
+            return .{
+                .dir = try openAbsoluteVerifiedDir(io, "/"),
+                .owns_dir = true,
+                .rest = tail,
+                .is_relative = false,
+            };
+        }
+        return .{
+            .dir = cwd,
+            .owns_dir = false,
+            .rest = raw_parent,
+            .is_relative = true,
+        };
+    }
+}
+
+/// Writes `bytes` to `depfile_path` (relative to `cwd`, or absolute) by walking and creating
+/// parent directories segment-by-segment without following symlinks.
+pub fn writeDepFileSafe(io: Io, cwd: Io.Dir, depfile_path: []const u8, bytes: []const u8) !void {
     if (depfile_path.len == 0) return error.InvalidPath;
     const last = depfile_path[depfile_path.len - 1];
     if (last == '/' or last == '\\') return error.InvalidPath;
+    for (depfile_path) |b| {
+        if (b < 0x20 or b == 0x7f) return error.InvalidPath;
+    }
 
     const leaf = std.fs.path.basename(depfile_path);
     try assets.validateRelativeAssetPath(leaf);
 
-    if (std.fs.path.dirname(depfile_path)) |parent_path| {
-        if (cwd.statFile(io, parent_path, .{ .follow_symlinks = false })) |pre_st| {
-            if (pre_st.kind == .sym_link) return error.SymlinkNotAllowed;
-            if (pre_st.kind != .directory) return error.NotDir;
-        } else |stat_err| switch (stat_err) {
-            error.FileNotFound => {
-                var it = std.fs.path.componentIterator(parent_path);
-                if (it.last() != null) {
-                    cwd.createDirPath(io, parent_path) catch |mkdir_err| switch (mkdir_err) {
-                        error.NotDir => {
-                            if (cwd.statFile(io, parent_path, .{ .follow_symlinks = false })) |st| {
-                                if (st.kind == .sym_link) return error.SymlinkNotAllowed;
-                            } else |_| {}
-                            return error.NotDir;
-                        },
-                        else => return mkdir_err,
-                    };
-                }
-            },
-            else => return stat_err,
+    const raw_parent = std.fs.path.dirname(depfile_path) orelse {
+        return writeFileNoSymlinks(io, cwd, leaf, bytes);
+    };
+
+    const start = try decomposeDepParent(io, cwd, raw_parent, depfile_path);
+    var cur = start.dir;
+    var owns_cur = start.owns_dir;
+    defer if (owns_cur) cur.close(io);
+
+    const seps = if (comptime builtin.os.tag == .windows) "/\\" else "/";
+    var seg_it = std.mem.tokenizeAny(u8, start.rest, seps);
+    var allow_leading_dots = start.is_relative;
+    while (seg_it.next()) |seg| {
+        if (allow_leading_dots) {
+            if (std.mem.eql(u8, seg, ".")) continue;
+            if (std.mem.eql(u8, seg, "..")) {
+                const opened = try openVerifiedSubdir(io, cur, "..");
+                if (owns_cur) cur.close(io);
+                cur = opened;
+                owns_cur = true;
+                continue;
+            }
+            allow_leading_dots = false;
         }
-
-        const parent_dir = cwd.openDir(io, parent_path, .{ .follow_symlinks = false }) catch |open_err| switch (open_err) {
-            error.SymLinkLoop => return error.SymlinkNotAllowed,
-            else => return open_err,
-        };
-        defer parent_dir.close(io);
-
-        const st = try parent_dir.stat(io);
-        if (st.kind == .sym_link) return error.SymlinkNotAllowed;
-        if (st.kind != .directory) return error.NotDir;
-
-        try writeFileNoSymlinks(io, parent_dir, leaf, bytes);
-    } else {
-        try writeFileNoSymlinks(io, cwd, leaf, bytes);
+        const opened = try stepOrCreateDirSegment(io, cur, seg);
+        if (owns_cur) cur.close(io);
+        cur = opened;
+        owns_cur = true;
     }
+
+    try writeFileNoSymlinks(io, cur, leaf, bytes);
 }
 
 fn normalizeSlashes(allocator: Allocator, path: []const u8) Allocator.Error![]u8 {
@@ -579,200 +695,86 @@ test "formatDepFile escapes spaces only and round-trips through std.Build.Cache.
     try testing.expect(tok.next() == null);
 }
 
-test "Item #15: walkedRelativePathAlloc rejects traversal, absolute, colon, control chars and POSIX backslashes" {
+test "Windows FILE_ATTRIBUTE_READONLY: clearWindowsReadOnlyNoSymlink clears READONLY, writeFileNoSymlinks overwrites, and symlink keeps target READONLY" {
+    if (comptime builtin.os.tag != .windows) return;
     const testing = std.testing;
-    const bad_paths = [_][]const u8{
-        "",
-        "/",
-        "/abs.js",
-        "../secret.txt",
-        "a/../b.js",
-        "a/./b.js",
-        ".",
-        "C:drive.js",
-        "a:ads.js",
-        "a\x00b.js",
-        "a\x7fb.js",
+    const windows = std.os.windows;
+    const WinAttr = struct {
+        fn isReadOnly(dir: Io.Dir, sub: []const u8) !bool {
+            const f = try dir.openFile(testing.io, sub, .{ .mode = .read_only, .follow_symlinks = false });
+            defer f.close(testing.io);
+            var iosb: windows.IO_STATUS_BLOCK = undefined;
+            var info: windows.FILE.BASIC_INFORMATION = undefined;
+            const rc = windows.ntdll.NtQueryInformationFile(
+                f.handle,
+                &iosb,
+                &info,
+                @sizeOf(windows.FILE.BASIC_INFORMATION),
+                .Basic,
+            );
+            try testing.expect(rc == .SUCCESS);
+            return info.FileAttributes.READONLY;
+        }
     };
-    for (bad_paths) |p| {
-        try testing.expectError(error.InvalidPath, walkedRelativePathAlloc(testing.allocator, p));
-    }
-    if (builtin.os.tag != .windows) {
-        try testing.expectError(error.InvalidPath, walkedRelativePathAlloc(testing.allocator, "sub\\evil.js"));
-    } else {
-        const win_ok = try walkedRelativePathAlloc(testing.allocator, "sub\\ok.js");
-        defer testing.allocator.free(win_ok);
-        try testing.expectEqualStrings("sub/ok.js", win_ok);
-    }
-}
+    const ro_perm: Io.File.Permissions = @fromBackingInt(@as(
+        windows.DWORD,
+        @bitCast(windows.FILE.ATTRIBUTE{ .READONLY = true }),
+    ));
 
-test "Item #15 & PR #137: embedFrontendDir stages gzip twins in gzip/ without colliding with pre-compressed .gz files" {
-    const testing = std.testing;
-    var src_tmp = testing.tmpDir(.{});
-    defer src_tmp.cleanup();
-    var out_tmp = testing.tmpDir(.{});
-    defer out_tmp.cleanup();
-
-    const js_body =
-        "export const x = 1;\nexport const x2 = 1;\n" ++
-        "export const x3 = 1;\nexport const x4 = 1;\n";
-    const pre_gz = "PRECOMPRESSED_ORIGINAL_GZ_BYTES_KEEP_INTACT";
-
-    try src_tmp.dir.createDirPath(testing.io, "assets");
-    try src_tmp.dir.writeFile(testing.io, .{ .sub_path = "assets/app.js", .data = js_body });
-    try src_tmp.dir.writeFile(testing.io, .{ .sub_path = "assets/app.js.gz", .data = pre_gz });
-
-    const src_dir = try src_tmp.dir.openDir(testing.io, ".", .{ .iterate = true });
-    defer src_dir.close(testing.io);
-
-    const summary = try embedFrontendDir(testing.allocator, testing.io, src_dir, out_tmp.dir, .{}, null, null);
-    try testing.expectEqual(@as(usize, 2), summary.files);
-    try testing.expectEqual(@as(usize, 1), summary.gzip_count);
-
-    const staged_pre_gz = try out_tmp.dir.readFileAlloc(testing.io, "files/assets/app.js.gz", testing.allocator, .unlimited);
-    defer testing.allocator.free(staged_pre_gz);
-    try testing.expectEqualStrings(pre_gz, staged_pre_gz);
-
-    const staged_twin_gz = try out_tmp.dir.readFileAlloc(testing.io, "gzip/assets/app.js.gz", testing.allocator, .unlimited);
-    defer testing.allocator.free(staged_twin_gz);
-    const restored = try assets.gunzipAlloc(testing.allocator, staged_twin_gz);
-    defer testing.allocator.free(restored);
-    try testing.expectEqualStrings(js_body, restored);
-
-    const manifest = try out_tmp.dir.readFileAlloc(testing.io, "assets_manifest.zig", testing.allocator, .unlimited);
-    defer testing.allocator.free(manifest);
-    try testing.expect(std.mem.indexOf(u8, manifest, "@embedFile(\"files/assets/app.js\")") != null);
-    try testing.expect(std.mem.indexOf(u8, manifest, "@embedFile(\"files/assets/app.js.gz\")") != null);
-    try testing.expect(std.mem.indexOf(u8, manifest, "@embedFile(\"gzip/assets/app.js.gz\")") != null);
-}
-
-test "Item #15: embedFrontendDir refuses symlink files in src_dir and symlinks in out_dir" {
-    const testing = std.testing;
-    var outside_tmp = testing.tmpDir(.{});
-    defer outside_tmp.cleanup();
-    try outside_tmp.dir.writeFile(testing.io, .{ .sub_path = "secret.txt", .data = "TOP_SECRET" });
-
-    var outside_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const outside_len = try outside_tmp.dir.realPathFile(testing.io, "secret.txt", &outside_buf);
-    const outside_path = outside_buf[0..outside_len];
-
-    // 1. Symlink file in src_dir
-    {
-        var src_tmp = testing.tmpDir(.{});
-        defer src_tmp.cleanup();
-        var out_tmp = testing.tmpDir(.{});
-        defer out_tmp.cleanup();
-
-        src_tmp.dir.symLink(testing.io, outside_path, "leak.txt", .{}) catch |err| switch (err) {
-            error.AccessDenied, error.PermissionDenied => return,
-            else => return err,
-        };
-        const src_dir = try src_tmp.dir.openDir(testing.io, ".", .{ .iterate = true });
-        defer src_dir.close(testing.io);
-        try testing.expectError(error.SymlinkNotAllowed, embedFrontendDir(testing.allocator, testing.io, src_dir, out_tmp.dir, .{}, null, null));
-    }
-
-    // 2. Symlink intermediate directory in out_dir
-    {
-        var src_tmp = testing.tmpDir(.{});
-        defer src_tmp.cleanup();
-        var out_tmp = testing.tmpDir(.{});
-        defer out_tmp.cleanup();
-        var evil_dir_tmp = testing.tmpDir(.{});
-        defer evil_dir_tmp.cleanup();
-
-        var evil_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const evil_len = try evil_dir_tmp.dir.realPath(testing.io, &evil_buf);
-        out_tmp.dir.symLink(testing.io, evil_buf[0..evil_len], "files", .{ .is_directory = true }) catch |err| switch (err) {
-            error.AccessDenied, error.PermissionDenied => return,
-            else => return err,
-        };
-
-        try src_tmp.dir.writeFile(testing.io, .{ .sub_path = "index.html", .data = "<h1>hi</h1>" });
-        const src_dir = try src_tmp.dir.openDir(testing.io, ".", .{ .iterate = true });
-        defer src_dir.close(testing.io);
-        try testing.expectError(error.SymlinkNotAllowed, embedFrontendDir(testing.allocator, testing.io, src_dir, out_tmp.dir, .{}, null, null));
-    }
-
-    // 3. Symlink target file (`assets_manifest.zig`) in out_dir
-    {
-        var src_tmp = testing.tmpDir(.{});
-        defer src_tmp.cleanup();
-        var out_tmp = testing.tmpDir(.{});
-        defer out_tmp.cleanup();
-
-        out_tmp.dir.symLink(testing.io, outside_path, "assets_manifest.zig", .{}) catch |err| switch (err) {
-            error.AccessDenied, error.PermissionDenied => return,
-            else => return err,
-        };
-
-        try src_tmp.dir.writeFile(testing.io, .{ .sub_path = "index.html", .data = "<h1>hi</h1>" });
-        const src_dir = try src_tmp.dir.openDir(testing.io, ".", .{ .iterate = true });
-        defer src_dir.close(testing.io);
-        try testing.expectError(error.SymlinkNotAllowed, embedFrontendDir(testing.allocator, testing.io, src_dir, out_tmp.dir, .{}, null, null));
-        const untouched = try outside_tmp.dir.readFileAlloc(testing.io, "secret.txt", testing.allocator, .unlimited);
-        defer testing.allocator.free(untouched);
-        try testing.expectEqualStrings("TOP_SECRET", untouched);
-    }
-}
-
-test "writeDepFileSafe supports relative nested overwrite and absolute paths while refusing symlink leaves and parents" {
-    const testing = std.testing;
-    var out_tmp = testing.tmpDir(.{});
-    defer out_tmp.cleanup();
+    var work_tmp = testing.tmpDir(.{});
+    defer work_tmp.cleanup();
     var outside_tmp = testing.tmpDir(.{});
     defer outside_tmp.cleanup();
 
+    try work_tmp.dir.writeFile(testing.io, .{ .sub_path = "ro.txt", .data = "initial" });
+    defer writeFileNoSymlinks(testing.io, work_tmp.dir, "ro.txt", "") catch {};
+
+    {
+        const ro_f = try work_tmp.dir.openFile(testing.io, "ro.txt", .{ .mode = .read_write });
+        defer ro_f.close(testing.io);
+        try ro_f.setPermissions(testing.io, ro_perm);
+    }
+    try testing.expect(try WinAttr.isReadOnly(work_tmp.dir, "ro.txt"));
+
+    const st_ro = try work_tmp.dir.statFile(testing.io, "ro.txt", .{ .follow_symlinks = false });
+    clearWindowsReadOnlyNoSymlink(work_tmp.dir, "ro.txt", st_ro.permissions);
+    try testing.expect(!(try WinAttr.isReadOnly(work_tmp.dir, "ro.txt")));
+
+    {
+        const ro_f2 = try work_tmp.dir.openFile(testing.io, "ro.txt", .{ .mode = .read_write });
+        defer ro_f2.close(testing.io);
+        try ro_f2.setPermissions(testing.io, ro_perm);
+    }
+    try testing.expect(try WinAttr.isReadOnly(work_tmp.dir, "ro.txt"));
+    try writeFileNoSymlinks(testing.io, work_tmp.dir, "ro.txt", "overwritten");
+    try testing.expect(!(try WinAttr.isReadOnly(work_tmp.dir, "ro.txt")));
+    const got = try work_tmp.dir.readFileAlloc(testing.io, "ro.txt", testing.allocator, .unlimited);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("overwritten", got);
+
     try outside_tmp.dir.writeFile(testing.io, .{ .sub_path = "secret.txt", .data = "TOP_SECRET" });
-    var secret_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const secret_len = try outside_tmp.dir.realPathFile(testing.io, "secret.txt", &secret_buf);
-    const secret_abs = secret_buf[0..secret_len];
-
-    var outside_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const outside_dir_len = try outside_tmp.dir.realPath(testing.io, &outside_dir_buf);
-    const outside_dir_abs = outside_dir_buf[0..outside_dir_len];
-
-    // 1. Relative nested create + overwrite + bare leaf.
-    try writeDepFileSafe(testing.io, out_tmp.dir, "nested/sub/embed.d", "first\n");
-    try writeDepFileSafe(testing.io, out_tmp.dir, "nested/sub/embed.d", "second\n");
-    const rel_got = try out_tmp.dir.readFileAlloc(testing.io, "nested/sub/embed.d", testing.allocator, .unlimited);
-    defer testing.allocator.free(rel_got);
-    try testing.expectEqualStrings("second\n", rel_got);
-
-    try writeDepFileSafe(testing.io, out_tmp.dir, "bare.d", "bare\n");
-    const bare_got = try out_tmp.dir.readFileAlloc(testing.io, "bare.d", testing.allocator, .unlimited);
-    defer testing.allocator.free(bare_got);
-    try testing.expectEqualStrings("bare\n", bare_got);
-
-    try testing.expectError(error.InvalidPath, writeDepFileSafe(testing.io, out_tmp.dir, "", "x"));
-    try testing.expectError(error.InvalidPath, writeDepFileSafe(testing.io, out_tmp.dir, "dir/", "x"));
-    try testing.expectError(error.InvalidPath, writeDepFileSafe(testing.io, out_tmp.dir, "nested/..", "x"));
-
-    // 2. Absolute path (as passed by `zig build`).
-    var out_abs_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const out_abs_len = try out_tmp.dir.realPath(testing.io, &out_abs_buf);
-    const abs_dep = try std.fs.path.join(testing.allocator, &.{ out_abs_buf[0..out_abs_len], "abs", "o", "embed.d" });
-    defer testing.allocator.free(abs_dep);
-    try writeDepFileSafe(testing.io, Io.Dir.cwd(), abs_dep, "abs_deps\n");
-    const abs_got = try out_tmp.dir.readFileAlloc(testing.io, "abs/o/embed.d", testing.allocator, .unlimited);
-    defer testing.allocator.free(abs_got);
-    try testing.expectEqualStrings("abs_deps\n", abs_got);
-
-    // 3. Symlink leaf refused (outside target untouched).
-    out_tmp.dir.symLink(testing.io, secret_abs, "leaf_link.d", .{}) catch |err| switch (err) {
+    defer writeFileNoSymlinks(testing.io, outside_tmp.dir, "secret.txt", "") catch {};
+    {
+        const sec_f = try outside_tmp.dir.openFile(testing.io, "secret.txt", .{ .mode = .read_write });
+        defer sec_f.close(testing.io);
+        try sec_f.setPermissions(testing.io, ro_perm);
+    }
+    var sec_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const sec_len = try outside_tmp.dir.realPathFile(testing.io, "secret.txt", &sec_buf);
+    work_tmp.dir.symLink(testing.io, sec_buf[0..sec_len], "ro_link.txt", .{}) catch |err| switch (err) {
         error.AccessDenied, error.PermissionDenied => return,
         else => return err,
     };
-    try testing.expectError(error.SymlinkNotAllowed, writeDepFileSafe(testing.io, out_tmp.dir, "leaf_link.d", "pwned"));
+    const link_st = try work_tmp.dir.statFile(testing.io, "ro_link.txt", .{ .follow_symlinks = false });
+    clearWindowsReadOnlyNoSymlink(work_tmp.dir, "ro_link.txt", link_st.permissions);
+    try testing.expectError(error.SymlinkNotAllowed, writeFileNoSymlinks(testing.io, work_tmp.dir, "ro_link.txt", "pwned"));
+
+    try testing.expect(try WinAttr.isReadOnly(outside_tmp.dir, "secret.txt"));
     const untouched = try outside_tmp.dir.readFileAlloc(testing.io, "secret.txt", testing.allocator, .unlimited);
     defer testing.allocator.free(untouched);
     try testing.expectEqualStrings("TOP_SECRET", untouched);
+}
 
-    // 4. Symlink parent refused (nothing written inside target dir).
-    out_tmp.dir.symLink(testing.io, outside_dir_abs, "sym_parent", .{ .is_directory = true }) catch |err| switch (err) {
-        error.AccessDenied, error.PermissionDenied => return,
-        else => return err,
-    };
-    try testing.expectError(error.SymlinkNotAllowed, writeDepFileSafe(testing.io, out_tmp.dir, "sym_parent/embed.d", "pwned"));
-    try testing.expectError(error.FileNotFound, outside_tmp.dir.access(testing.io, "embed.d", .{}));
+test {
+    _ = @import("embed_main_security_test.zig");
 }
