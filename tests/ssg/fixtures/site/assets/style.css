@@ -1,0 +1,5 @@
+/* Inbound SSG fixture stylesheet (compressible asset for gzip twin verification). */
+.zts-panel { display: block; margin: 16px auto; padding: 16px; border: 1px solid #d0d7de; border-radius: 8px; }
+.zts-card { display: block; margin: 16px auto; padding: 16px; border: 1px solid #d0d7de; border-radius: 8px; }
+.zts-badge { display: block; margin: 16px auto; padding: 16px; border: 1px solid #d0d7de; border-radius: 8px; }
+.zts-banner { display: block; margin: 16px auto; padding: 16px; border: 1px solid #d0d7de; border-radius: 8px; }

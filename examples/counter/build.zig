@@ -27,6 +27,12 @@ pub fn build(b: *std.Build) void {
         "Optimize mode for counter.wasm (debug/safe/fast/small; default small)",
     ) orelse .small;
 
+    const embed_gzip = b.option(
+        bool,
+        "embed-gzip",
+        "Embed pre-compressed .gz twins alongside raw frontend assets (default: false)",
+    ) orelse false;
+
     const headless_mock = b.option(bool, "headless-mock", "Override the z_ts headless mock default");
     const dep = b.dependency("z_ts", .{
         .target = target,
@@ -64,7 +70,7 @@ pub fn build(b: *std.Build) void {
     build_web.addFileInput(b.path("web/tsconfig.json"));
     const web_dir = build_web.addOutputDirectoryArg("counter-web");
 
-    const manifest = embedFrontendDir(b, dep, web_dir);
+    const manifest = embedFrontendDir(b, dep, web_dir, embed_gzip);
     const frontend = frontendModule(b, dep, manifest, target, optimize);
 
     const live_imports: []const std.Build.Module.Import = &.{
@@ -124,17 +130,31 @@ pub fn build(b: *std.Build) void {
         .os_tag = .freestanding,
         .cpu_model = .{ .explicit = &std.Target.wasm.cpu.generic },
     });
+    const wasm_dep = b.dependency("z_ts", .{
+        .target = wasm_target,
+        .optimize = wasm_optimize,
+    });
+    const wasm_app_imports: []const std.Build.Module.Import = &.{
+        .{ .name = "zts_foundation", .module = wasm_dep.module("zts_foundation") },
+        .{ .name = "zts_web", .module = wasm_dep.module("zts_web") },
+        .{ .name = "zts_core", .module = wasm_dep.module("zts_core") },
+        .{ .name = "zts_rpc", .module = wasm_dep.module("zts_rpc") },
+        .{ .name = "zts_tauri", .module = wasm_dep.module("zts_tauri") },
+        .{ .name = "zts_wasm", .module = wasm_dep.module("zts_wasm") },
+    };
     const wasm_app_mod = b.createModule(.{
         .root_source_file = b.path("src/wasm_app.zig"),
         .target = wasm_target,
         .optimize = wasm_optimize,
-        .strip = if (wasm_optimize == .small) true else null,
+        .strip = if (wasm_optimize == .small or wasm_optimize == .fast) true else null,
         .unwind_tables = if (wasm_optimize == .small) .none else null,
-        .imports = app_imports,
+        .link_libc = false,
+        .imports = wasm_app_imports,
     });
     const wasm_exe = b.addExecutable(.{ .name = "counter", .root_module = wasm_app_mod });
     // Zig 0.17 は `-rdynamic` なしでは `memory` / `_start` 以外をエクスポートしない。
     wasm_exe.rdynamic = true;
+    wasm_exe.entry = .disabled;
     b.installArtifact(wasm_exe);
 
     const ssg_export_mod = b.createModule(.{
@@ -200,10 +220,15 @@ pub fn build(b: *std.Build) void {
     });
     const live_tests = b.addTest(.{ .root_module = live_test_mod });
 
-    // Exercise the mock even when the installed desktop binary omits it. All imports in
-    // this executable come from the same dependency instance, including the manifest's zts_web.
-    const selftest_dep = b.dependency("z_ts", .{ .target = target, .optimize = optimize, .@"headless-mock" = true });
-    const selftest_frontend = frontendModule(b, selftest_dep, manifest, target, optimize);
+    // Exercise the mock even when the installed desktop binary omits it. Reuse `dep` when it
+    // already includes the mock so we don't compile the full `z_ts` module graph a second time.
+    const dep_has_mock = if (headless_mock) |hm| hm else (optimize != .small and optimize != .fast);
+    const selftest_dep = if (dep_has_mock) dep else b.dependency("z_ts", .{
+        .target = target,
+        .optimize = optimize,
+        .@"headless-mock" = true,
+    });
+    const selftest_frontend = if (dep_has_mock) frontend else frontendModule(b, selftest_dep, manifest, target, optimize);
     const selftest_exe = b.addExecutable(.{
         .name = "counter-selftest",
         .root_module = desktopModule(b, selftest_dep, selftest_frontend, target, optimize),
@@ -226,21 +251,27 @@ pub fn build(b: *std.Build) void {
 // CSP ハッシュ / マニフェスト生成のロジックは全部ライブラリ側 (`src/build_tools/`) に 1 つだけ
 // 置き、このサンプルは「ステップを繋ぐだけ」で済む。
 // ---------------------------------------------------------------------------
-fn embedFrontendDir(b: *std.Build, dep: *std.Build.Dependency, src_dir: std.Build.LazyPath) std.Build.LazyPath {
+fn embedFrontendDir(
+    b: *std.Build,
+    dep: *std.Build.Dependency,
+    src_dir: std.Build.LazyPath,
+    embed_gzip: bool,
+) std.Build.LazyPath {
     const scan_mod = b.createModule(.{
         .root_source_file = dep.builder.path("src/build_tools/embed_main.zig"),
         .target = b.graph.host,
-        .optimize = .debug,
+        .optimize = .safe,
         .link_libc = false,
     });
     const scan_exe = b.addExecutable(.{ .name = "counter_embed_frontend", .root_module = scan_mod });
     const run = b.addRunArtifact(scan_exe);
-    // 出力はディレクトリ（`assets_manifest.zig` + `files/**`）なので Zig は存在検証しない。
-    run.has_side_effects = true;
     run.addArg("--src");
     run.addDirectoryArg(src_dir);
     run.addArg("--out");
     const generated_dir = run.addOutputDirectoryArg("counter_frontend");
+    run.addArg("--depfile");
+    _ = run.addDepFileOutputArg("embed.d");
+    if (!embed_gzip) run.addArg("--no-gzip");
     return generated_dir.path(b, "assets_manifest.zig");
 }
 

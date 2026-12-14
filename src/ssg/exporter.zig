@@ -148,6 +148,7 @@ fn writeHeadSnippet(
     window_label: []const u8,
     wasm_url: []const u8,
     asset_base: []const u8,
+    bootstrap_url: []const u8,
     route_meta: ?PrerenderRoute,
 ) std.Io.Writer.Error!void {
     if (route_meta) |rm| {
@@ -170,11 +171,11 @@ fn writeHeadSnippet(
         }
     }
 
-    try wasm.js_bootstrap.writeInlineHtmlTag(w, .{
+    try wasm.js_bootstrap.writeExternalHtmlTags(w, .{
         .label = window_label,
         .wasm_url = wasm_url,
         .asset_base_url = asset_base,
-    });
+    }, bootstrap_url);
 }
 
 fn writeHtmlHeadSnippet(
@@ -190,12 +191,14 @@ fn writeHtmlHeadSnippet(
     defer allocator.free(wasm_url);
     const asset_base = try std.fmt.allocPrint(allocator, "{s}_zts/assets/", .{prefix});
     defer allocator.free(asset_base);
+    const bootstrap_url = try std.fmt.allocPrint(allocator, "{s}_zts/bootstrap.js", .{prefix});
+    defer allocator.free(bootstrap_url);
 
     var aw: std.Io.Writer.Allocating = .init(allocator);
     errdefer aw.deinit();
     const w = &aw.writer;
 
-    writeHeadSnippet(w, window_label, wasm_url, asset_base, route_meta) catch return error.OutOfMemory;
+    writeHeadSnippet(w, window_label, wasm_url, asset_base, bootstrap_url, route_meta) catch return error.OutOfMemory;
 
     return aw.toOwnedSlice();
 }
@@ -344,7 +347,14 @@ pub fn exportStaticSite(
         }
     }
 
-    // 4. Write the compiled Wasm binary (`_zts/app.wasm`).
+    // 4. Write the shared runtime bootstrap (`_zts/bootstrap.js`) and compiled Wasm binary (`_zts/app.wasm`).
+    if (report.html_pages_written > 0) {
+        var boot_aw: std.Io.Writer.Allocating = .init(allocator);
+        defer boot_aw.deinit();
+        wasm.js_bootstrap.writeSharedRuntimeScript(&boot_aw.writer) catch return error.OutOfMemory;
+        try writeDistFile(io, dist_dir, "_zts/bootstrap.js", boot_aw.written());
+    }
+
     if (opts.wasm_bytes) |wasm_bin| {
         try writeDistFile(io, dist_dir, "_zts/app.wasm", wasm_bin);
         report.wasm_bytes_written = wasm_bin.len;
@@ -369,13 +379,13 @@ pub fn exportStaticSite(
                 continue;
             }
 
-            const data = try src_dir.readFileAlloc(io, entry.path, allocator, .unlimited);
-            defer allocator.free(data);
-
             const dest_path = try std.fmt.allocPrint(allocator, "_zts/assets/{s}", .{norm});
             defer allocator.free(dest_path);
 
-            try writeDistFile(io, dist_dir, dest_path, data);
+            if (std.mem.lastIndexOfScalar(u8, dest_path, '/')) |slash| {
+                try dist_dir.createDirPath(io, dest_path[0..slash]);
+            }
+            try src_dir.copyFile(entry.path, dist_dir, dest_path, io, .{});
             report.bundled_assets_written += 1;
         }
     }
@@ -460,22 +470,33 @@ test "exportStaticSite computes subpath-safe Wasm URLs, pre-renders routes safel
     try testing.expectEqual(@as(usize, 1), report.bundled_assets_written); // `audio/bgm.ogg`
     try testing.expectEqual(@as(usize, 1), report.skipped_out_of_scope_assets); // `secret/key.pem` blocked!
 
-    // Root `/index.html` must reference `./_zts/app.wasm`
+    // Shared runtime script `_zts/bootstrap.js` must be emitted once.
+    const shared_bootstrap = try dist_out.dir.readFileAlloc(testing.io, "_zts/bootstrap.js", testing.allocator, .unlimited);
+    defer testing.allocator.free(shared_bootstrap);
+    try testing.expect(std.mem.indexOf(u8, shared_bootstrap, "function ensureWasm(") != null);
+
+    // Root `/index.html` must reference `./_zts/app.wasm` and `./_zts/bootstrap.js`, without inline runtime JS.
     const root_html = try dist_out.dir.readFileAlloc(testing.io, "index.html", testing.allocator, .unlimited);
     defer testing.allocator.free(root_html);
     try testing.expect(std.mem.indexOf(u8, root_html, "\"./_zts/app.wasm\"") != null);
+    try testing.expect(std.mem.indexOf(u8, root_html, "src=\"./_zts/bootstrap.js\"") != null);
+    try testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, root_html, "function ensureWasm("));
 
-    // Depth-2 `/chapters/prologue/index.html` must reference `../../_zts/app.wasm` AND escape `</script>`!
+    // Depth-2 `/chapters/prologue/index.html` must reference `../../_zts/app.wasm`, `../../_zts/bootstrap.js`, AND escape `</script>`!
     const nested_html = try dist_out.dir.readFileAlloc(testing.io, "chapters/prologue/index.html", testing.allocator, .unlimited);
     defer testing.allocator.free(nested_html);
     try testing.expect(std.mem.indexOf(u8, nested_html, "\"../../_zts/app.wasm\"") != null);
+    try testing.expect(std.mem.indexOf(u8, nested_html, "src=\"../../_zts/bootstrap.js\"") != null);
+    try testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, nested_html, "function ensureWasm("));
     try testing.expect(std.mem.indexOf(u8, nested_html, "<title>Prologue &lt;Chapter 1&gt;</title>") != null);
     try testing.expect(std.mem.indexOf(u8, nested_html, "<div id=\"app\"><article>Pre-rendered Prologue</article></div>") != null);
     try testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, nested_html, "<script>alert(1)"));
 
-    // `.nojekyll` and `_headers` must exist, while `_zts/assets/secret/key.pem` MUST NOT exist!
+    // `.nojekyll` and `_headers` must exist, scoped asset must match byte-for-byte, and `_zts/assets/secret/key.pem` MUST NOT exist!
     try dist_out.dir.access(testing.io, ".nojekyll", .{});
     try dist_out.dir.access(testing.io, "_headers", .{});
-    try dist_out.dir.access(testing.io, "_zts/assets/audio/bgm.ogg", .{});
+    const bgm_bytes = try dist_out.dir.readFileAlloc(testing.io, "_zts/assets/audio/bgm.ogg", testing.allocator, .unlimited);
+    defer testing.allocator.free(bgm_bytes);
+    try testing.expectEqualStrings("OGG_BYTES", bgm_bytes);
     try testing.expectError(error.FileNotFound, dist_out.dir.access(testing.io, "_zts/assets/secret/key.pem", .{}));
 }

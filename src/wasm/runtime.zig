@@ -63,6 +63,7 @@ pub fn Instance(comptime Spec: type) type {
         allocator: Allocator,
         wasm_host: host_mod.WasmHost,
         plugins: *tauri.CorePluginStates,
+        scratch_arena: std.heap.ArenaAllocator,
         user_state: Spec.UserState,
         /// Pinned router storage — `bound.handler()` points directly into this struct.
         bound: MergedSchema.Router,
@@ -78,12 +79,6 @@ pub fn Instance(comptime Spec: type) type {
             const self = try allocator.create(Self);
             errdefer allocator.destroy(self);
 
-            const wh = host_mod.WasmHost.init(allocator);
-            errdefer {
-                var copy = wh;
-                copy.deinit();
-            }
-
             const plugins = try tauri.CorePluginStates.create(
                 allocator,
                 io,
@@ -94,12 +89,15 @@ pub fn Instance(comptime Spec: type) type {
 
             self.* = .{
                 .allocator = allocator,
-                .wasm_host = wh,
+                .wasm_host = host_mod.WasmHost.init(allocator),
                 .plugins = plugins,
+                .scratch_arena = std.heap.ArenaAllocator.init(allocator),
                 .user_state = undefined,
                 .bound = undefined,
                 .main_win_id = .invalid,
             };
+            errdefer self.wasm_host.deinit();
+            errdefer self.scratch_arena.deinit();
 
             self.user_state = try Spec.initUserState(allocator, self.plugins, &self.wasm_host);
             errdefer Spec.deinitUserState(&self.user_state);
@@ -116,6 +114,7 @@ pub fn Instance(comptime Spec: type) type {
         pub fn destroy(self: *Self) void {
             const alloc = self.allocator;
             self.last_response.body.deinit();
+            self.scratch_arena.deinit();
             Spec.deinitUserState(&self.user_state);
             self.plugins.destroy();
             self.wasm_host.deinit();
@@ -125,16 +124,16 @@ pub fn Instance(comptime Spec: type) type {
         /// Dispatches `cmd` with `body` exactly like the native `ipc://` / HTTP bridge transports.
         pub fn invokeRaw(self: *Self, cmd: []const u8, body: []const u8, is_binary: bool) i32 {
             self.last_response.body.deinit();
+            self.last_response.body = foundation.OwnedBytes.static("");
 
-            var arena_state = std.heap.ArenaAllocator.init(self.allocator);
-            defer arena_state.deinit();
+            defer _ = self.scratch_arena.reset(.{ .retain_with_limit = 64 * 1024 });
 
             var call_ctx: core.CallContext = .{
                 .host = self.wasm_host.host(),
                 .window_id = self.main_win_id,
             };
 
-            var ctx = rpc.Ctx.init(io_stub.wasmIo(), arena_state.allocator())
+            var ctx = rpc.Ctx.init(io_stub.wasmIo(), self.scratch_arena.allocator())
                 .withEnv(&call_ctx);
             ctx.origin = "https://zts-ssg.local";
             ctx.raw_body = body;
@@ -283,4 +282,63 @@ test "Wasm Instance executes user RPC + Tauri core plugins with zero leaks in-me
     try testing.expectEqualStrings("42", inst.last_response.body.slice());
     try testing.expectEqual(@as(i32, 1), inst.invokeRaw("plugin:app|name", "{}", false));
     try testing.expectEqualStrings("\"WasmUnit\"", inst.last_response.body.slice());
+}
+
+test "Wasm Instance reuses scratch_arena across repeated invokeRaw calls and trims >64 KiB bursts" {
+    const ScratchCmds = struct {
+        pub const RpcState = u32;
+
+        pub fn burst(state: *u32, ctx: *rpc.Ctx, args: struct { size: u32 }) !u32 {
+            const buf = try ctx.scratch.alloc(u8, args.size);
+            @memset(buf, 0x5a);
+            state.* +%= @intCast(buf.len);
+            return state.*;
+        }
+    };
+    const ScratchSchema = rpc.Schema(.{ .app = ScratchCmds });
+    const Spec = struct {
+        pub const UserSchema = ScratchSchema;
+        pub const UserState = u32;
+        pub const app_config: tauri.AppConfig = .{ .name = "ScratchTest", .version = "1.0.0", .identifier = "jp.zts.scratch" };
+        pub const path_config: tauri.PathState = .{};
+        pub const main_window: core.WindowSpec = .{ .label = "main", .title = "Scratch" };
+        pub fn initUserState(_: Allocator, _: *tauri.CorePluginStates, _: *host_mod.WasmHost) Allocator.Error!u32 {
+            return 0;
+        }
+        pub fn deinitUserState(_: *u32) void {}
+        pub fn bindAll(comptime Full: type, user_state: *u32, plugins: *tauri.CorePluginStates) Full.Router {
+            return Full.bind(.{
+                .app = user_state,
+                .tauri_window = &plugins.windows,
+                .tauri_webview = &plugins.webviews,
+                .tauri_event = &plugins.events,
+                .tauri_path = &plugins.paths,
+                .tauri_app = &plugins.app_state,
+                .tauri_resources = &plugins.resources,
+                .tauri_menu = &plugins.menu_state,
+                .tauri_tray = &plugins.tray_state,
+                .tauri_image = &plugins.image,
+                .tauri_channel = &plugins.channel_queue,
+            });
+        }
+    };
+
+    const inst = try Instance(Spec).create(testing.allocator);
+    defer inst.destroy();
+
+    // Small repeated calls retain scratch capacity within 64 KiB.
+    for (0..10) |_| {
+        try testing.expectEqual(@as(i32, 1), inst.invokeRaw("burst", "{\"size\":1024}", false));
+    }
+    try testing.expect(inst.scratch_arena.queryCapacity() <= 64 * 1024);
+
+    // >64 KiB temporary ctx.scratch burst is reclaimed by retain_with_limit.
+    try testing.expectEqual(@as(i32, 1), inst.invokeRaw("burst", "{\"size\":131072}", false));
+    try testing.expect(inst.scratch_arena.queryCapacity() <= 64 * 1024);
+
+    // Subsequent calls continue cleanly with zero leaks.
+    for (0..5) |_| {
+        try testing.expectEqual(@as(i32, 1), inst.invokeRaw("burst", "{\"size\":2048}", false));
+    }
+    try testing.expectEqual(@as(u32, 10 * 1024 + 131072 + 5 * 2048), inst.user_state);
 }

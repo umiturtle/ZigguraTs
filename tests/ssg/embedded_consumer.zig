@@ -8,31 +8,34 @@ const web = @import("zts_web");
 const frontend = @import("embedded_frontend");
 
 test "embedFrontendDir embeds a deterministic multi-page SSG tree" {
-    try testing.expectEqual(@as(usize, 3), frontend.entries.len);
+    try testing.expectEqual(@as(usize, 4), frontend.entries.len);
 
-    // Deterministic lexicographic ordering (`/about/index.html`, `/assets/app.js`, `/index.html`).
+    // Deterministic lexicographic ordering (`/about/index.html`, `/assets/app.js`, `/assets/style.css`, `/index.html`).
     try testing.expectEqualStrings("/about/index.html", frontend.entries[0].path);
     try testing.expectEqualStrings("/assets/app.js", frontend.entries[1].path);
-    try testing.expectEqualStrings("/index.html", frontend.entries[2].path);
+    try testing.expectEqualStrings("/assets/style.css", frontend.entries[2].path);
+    try testing.expectEqualStrings("/index.html", frontend.entries[3].path);
 
     // SHA-256 digests are emitted for every entry (usable for immutable CSP / ETag handling).
     try testing.expectEqual(frontend.entries.len, frontend.sha256_digests.len);
     try testing.expectEqual(@as(usize, 64), frontend.sha256_digests[0].len);
 }
 
-test "M5-01: the generated manifest carries gzip twins (and skips incompressible files)" {
+test "M5-01: the generated manifest carries gzip twins (and skips html and incompressible files)" {
     try testing.expectEqual(frontend.entries.len, frontend.gzip_entries.len);
 
-    // `about/index.html` and `index.html` compress; the 27-byte `assets/app.js` does not, so its
-    // twin is `null` ("serve the raw bytes") instead of a larger `.gz`.
-    try testing.expect(frontend.gzip_entries[0] != null);
+    // `.html` entries (`about/index.html`, `index.html`) are head-injected so they never carry `.gz` twins;
+    // the tiny `assets/app.js` is skipped; the compressible `assets/style.css` gets a valid `.gz` twin.
+    try testing.expect(frontend.gzip_entries[0] == null);
     try testing.expect(frontend.gzip_entries[1] == null);
     try testing.expect(frontend.gzip_entries[2] != null);
+    try testing.expect(frontend.gzip_entries[3] == null);
 
-    for (frontend.gzip_entries) |maybe| {
+    for (frontend.gzip_entries, 0..) |maybe, idx| {
         const gz = maybe orelse continue;
         // A real gzip member: magic `1f 8b`, and strictly smaller than the original.
         try testing.expect(gz.len > 10);
+        try testing.expect(gz.len < frontend.entries[idx].bytes.len);
         try testing.expectEqual(@as(u8, 0x1f), gz[0]);
         try testing.expectEqual(@as(u8, 0x8b), gz[1]);
     }
@@ -73,18 +76,27 @@ test "embedded multi-page SSG assets resolve directory indices, MIME & 404 corre
 test "P0-4: generated assets serve the gzip twin on Accept-Encoding" {
     try testing.expectEqual(frontend.entries.len, frontend.assets.gzip_entries.len);
 
-    var raw = try frontend.assets.resolve(testing.allocator, "/index.html", .{});
+    var raw = try frontend.assets.resolve(testing.allocator, "/assets/style.css", .{});
     defer raw.deinit();
     try testing.expectEqualStrings(frontend.entries[2].bytes, raw.body.slice());
     try testing.expect(raw.vary_accept_encoding);
+    try testing.expect(raw.content_encoding == null);
 
-    var zipped = try frontend.assets.resolve(testing.allocator, "/index.html", .{
+    var zipped = try frontend.assets.resolve(testing.allocator, "/assets/style.css", .{
         .accept_encoding = "gzip, deflate",
     });
     defer zipped.deinit();
     try testing.expectEqualStrings(frontend.gzip_entries[2].?, zipped.body.slice());
     try testing.expectEqualStrings("gzip", zipped.content_encoding.?);
     try testing.expect(zipped.body.slice().len < raw.body.slice().len);
+
+    // HTML has no `.gz` twin: it stays raw even when gzip is requested.
+    var html = try frontend.assets.resolve(testing.allocator, "/index.html", .{
+        .accept_encoding = "gzip",
+    });
+    defer html.deinit();
+    try testing.expectEqualStrings(frontend.entries[3].bytes, html.body.slice());
+    try testing.expect(html.content_encoding == null);
 
     // The tiny JS file has no twin: it stays raw even when gzip is requested.
     var js = try frontend.assets.resolve(testing.allocator, "/assets/app.js", .{
