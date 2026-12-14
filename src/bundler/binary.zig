@@ -43,9 +43,11 @@ pub fn detect(bytes: []const u8) DetectError!Binary {
         }
     }
     if (bytes.len >= 0x40 and std.mem.eql(u8, bytes[0..2], "MZ")) {
-        const lfanew = readInt(u32, bytes[0x3C..0x40]);
-        if (lfanew + 24 > bytes.len) return error.NotAnExecutable;
-        const coff = bytes[lfanew..];
+        const lfanew: u64 = readInt(u32, bytes[0x3C..0x40]);
+        if (lfanew < 0x40) return error.NotAnExecutable;
+        const coff_end = std.math.add(u64, lfanew, 24) catch return error.NotAnExecutable;
+        if (coff_end > bytes.len) return error.NotAnExecutable;
+        const coff = bytes[@intCast(lfanew)..];
         if (!std.mem.eql(u8, coff[0..4], "PE\x00\x00")) return error.NotAnExecutable;
         return .{ .format = .pe, .arch = try peArch(readInt(u16, coff[4..6])) };
     }

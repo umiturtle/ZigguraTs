@@ -295,12 +295,20 @@ pub fn stripQuery(target: []const u8) []const u8 {
 /// A trailing slash means `index.html`, because `GET /` is the first request every browser sends.
 pub fn assetPath(alloc: Allocator, target: []const u8) Allocator.Error!?[]const u8 {
     const path = stripQuery(target);
+    for (path) |ch| {
+        if (ch < 0x20 or ch == 0x7f) return null;
+    }
     if (std.mem.indexOf(u8, path, "..") != null) return null;
     if (std.mem.indexOfScalar(u8, path, '\\') != null) return null;
     if (std.mem.indexOfScalar(u8, path, ':') != null) return null;
 
     const relative = std.mem.trimStart(u8, path, "/");
     if (relative.len == 0) return try alloc.dupe(u8, "index.html");
+    if (std.mem.indexOf(u8, relative, "//") != null) return null;
+    var it = std.mem.splitScalar(u8, relative, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return null;
+    }
     if (std.mem.endsWith(u8, relative, "/")) {
         return try std.fmt.allocPrint(alloc, "{s}index.html", .{relative});
     }
@@ -567,6 +575,9 @@ test "assetPath maps URLs onto web/ and refuses to escape the root" {
     try testing.expect((try assetPath(alloc, "/../etc/passwd")) == null);
     try testing.expect((try assetPath(alloc, "/a/..\u{5c}b")) == null);
     try testing.expect((try assetPath(alloc, "C:/Windows/win.ini")) == null);
+    try testing.expect((try assetPath(alloc, "/a/\x00b")) == null);
+    try testing.expect((try assetPath(alloc, "/a/./b")) == null);
+    try testing.expect((try assetPath(alloc, "/a//b")) == null);
 
     try testing.expectEqualStrings("/a/b.html", stripQuery("/a/b.html?x=1#y"));
 }

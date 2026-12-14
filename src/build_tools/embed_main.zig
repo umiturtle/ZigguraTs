@@ -10,10 +10,20 @@
 //! `OK build-tools embed files=N raw=B gzip=G csp=H`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const assets = @import("assets.zig");
+
+/// Summary returned by `embedFrontendDir`.
+pub const EmbedSummary = struct {
+    files: usize = 0,
+    raw_bytes: u64 = 0,
+    gzip_count: usize = 0,
+    csp_count: usize = 0,
+    gzip_bytes: u64 = 0,
+};
 
 /// CLI entry point for build-time frontend asset staging, gzipping, and depfile emission.
 pub fn main(init: std.process.Init) !void {
@@ -68,59 +78,29 @@ pub fn main(init: std.process.Init) !void {
     };
     defer src_dir.close(io);
 
-    var path_list: std.ArrayListUnmanaged([]const u8) = .empty;
-    var byte_list: std.ArrayListUnmanaged([]const u8) = .empty;
-    var dep_list: std.ArrayListUnmanaged([]const u8) = .empty;
-
-    var walker = try src_dir.walk(arena);
-    defer walker.deinit();
-    while (try walker.next(io)) |entry| {
-        if (entry.kind != .file) continue;
-        // POSIX-normalized so Windows drive letters / backslashes never leak into generated code.
-        const normalized = try normalizeSlashes(arena, entry.path);
-        const bytes = try src_dir.readFileAlloc(io, entry.path, arena, .unlimited);
-        try path_list.append(arena, normalized);
-        try byte_list.append(arena, bytes);
-        if (depfile_path != null) {
-            try dep_list.append(arena, try joinDepPath(arena, src_dir_path, normalized));
-        }
-    }
-
-    const inputs = try arena.alloc(assets.Input, path_list.items.len);
-    for (inputs, path_list.items, byte_list.items) |*input, path, bytes| {
-        input.* = .{ .path = path, .bytes = bytes };
-    }
-
-    var bundle = assets.build(arena, inputs, .{ .gzip = gzip, .csp = csp }) catch |err| {
-        std.debug.print("embedFrontend: cannot build the asset bundle: {t}\n", .{err});
-        return err;
-    };
-    defer bundle.deinit(arena);
-
     try cwd.createDirPath(io, out_dir_path);
     const out_dir = try cwd.openDir(io, out_dir_path, .{});
     defer out_dir.close(io);
 
-    var raw_bytes: u64 = 0;
-    var gzip_bytes: u64 = 0;
-    var gzip_count: usize = 0;
-
-    for (inputs, 0..) |input, index| {
-        raw_bytes += input.bytes.len;
-        try writeStaged(io, out_dir, arena, input.path, input.bytes);
-        if (bundle.gzip[index]) |compressed| {
-            gzip_bytes += compressed.len;
-            gzip_count += 1;
-            const gz_path = try std.fmt.allocPrint(arena, "{s}.gz", .{input.path});
-            try writeStaged(io, out_dir, arena, gz_path, compressed);
-        }
+    var dep_list: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (dep_list.items) |p| arena.free(p);
+        dep_list.deinit(arena);
     }
 
-    try out_dir.writeFile(io, .{ .sub_path = "assets_manifest.zig", .data = bundle.manifest });
+    const summary = try embedFrontendDir(
+        arena,
+        io,
+        src_dir,
+        out_dir,
+        .{ .gzip = gzip, .csp = csp },
+        if (depfile_path != null) src_dir_path else null,
+        if (depfile_path != null) &dep_list else null,
+    );
 
     if (depfile_path) |dp| {
-        std.mem.sort([]const u8, dep_list.items, {}, struct {
-            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+        std.mem.sort([]u8, dep_list.items, {}, struct {
+            fn lessThan(_: void, a: []u8, b: []u8) bool {
                 return std.mem.order(u8, a, b) == .lt;
             }
         }.lessThan);
@@ -133,16 +113,237 @@ pub fn main(init: std.process.Init) !void {
 
     std.debug.print(
         "OK build-tools embed files={d} raw={d} gzip={d} csp={d} gz={d}\n",
-        .{ inputs.len, raw_bytes, gzip_count, bundle.csp_hashes.len, gzip_bytes },
+        .{ summary.files, summary.raw_bytes, summary.gzip_count, summary.csp_count, summary.gzip_bytes },
     );
 }
 
-fn writeStaged(io: Io, out_dir: Io.Dir, arena: Allocator, path: []const u8, bytes: []const u8) !void {
-    const staged = try std.fmt.allocPrint(arena, "files/{s}", .{path});
-    if (std.mem.lastIndexOfScalar(u8, staged, '/')) |slash| {
-        if (slash > 0) try out_dir.createDirPath(io, staged[0..slash]);
+/// Walks `src_dir`, validates paths and rejects symlinks, builds the manifest/gzip twins/CSP hashes,
+/// and writes `files/**`, `gzip/**`, and `assets_manifest.zig` safely into `out_dir`.
+pub fn embedFrontendDir(
+    allocator: Allocator,
+    io: Io,
+    src_dir: Io.Dir,
+    out_dir: Io.Dir,
+    opts: assets.Options,
+    dep_src_prefix: ?[]const u8,
+    dep_list: ?*std.ArrayListUnmanaged([]u8),
+) !EmbedSummary {
+    var path_list: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (path_list.items) |p| allocator.free(p);
+        path_list.deinit(allocator);
     }
-    try out_dir.writeFile(io, .{ .sub_path = staged, .data = bytes });
+    var byte_list: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (byte_list.items) |b| allocator.free(b);
+        byte_list.deinit(allocator);
+    }
+
+    var walker = try src_dir.walk(allocator);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind == .sym_link) return error.SymlinkNotAllowed;
+        if (entry.kind != .file) continue;
+
+        const normalized = try walkedRelativePathAlloc(allocator, entry.path);
+        errdefer allocator.free(normalized);
+
+        const bytes = try readFileNoSymlinkAlloc(io, src_dir, normalized, allocator);
+        errdefer allocator.free(bytes);
+
+        try path_list.append(allocator, normalized);
+        try byte_list.append(allocator, bytes);
+        if (dep_list) |deps| {
+            const prefix = dep_src_prefix orelse "";
+            try deps.append(allocator, try joinDepPath(allocator, prefix, normalized));
+        }
+    }
+
+    const inputs = try allocator.alloc(assets.Input, path_list.items.len);
+    defer allocator.free(inputs);
+    for (inputs, path_list.items, byte_list.items) |*input, path, bytes| {
+        input.* = .{ .path = path, .bytes = bytes };
+    }
+
+    var bundle = assets.build(allocator, inputs, opts) catch |err| {
+        std.debug.print("embedFrontend: cannot build the asset bundle: {t}\n", .{err});
+        return err;
+    };
+    defer bundle.deinit(allocator);
+
+    var raw_bytes: u64 = 0;
+    var gzip_bytes: u64 = 0;
+    var gzip_count: usize = 0;
+
+    for (inputs, 0..) |input, index| {
+        raw_bytes += input.bytes.len;
+        const staged_raw = try assets.stagedPath(allocator, input.path, false);
+        defer allocator.free(staged_raw);
+        try writeFileNoSymlinks(io, out_dir, staged_raw, input.bytes);
+
+        if (bundle.gzip[index]) |compressed| {
+            gzip_bytes += compressed.len;
+            gzip_count += 1;
+            const staged_gz = try assets.stagedPath(allocator, input.path, true);
+            defer allocator.free(staged_gz);
+            try writeFileNoSymlinks(io, out_dir, staged_gz, compressed);
+        }
+    }
+
+    try writeFileNoSymlinks(io, out_dir, "assets_manifest.zig", bundle.manifest);
+
+    return .{
+        .files = inputs.len,
+        .raw_bytes = raw_bytes,
+        .gzip_count = gzip_count,
+        .csp_count = bundle.csp_hashes.len,
+        .gzip_bytes = gzip_bytes,
+    };
+}
+
+/// Normalizes OS directory separators (on Windows only) and validates the relative POSIX asset path.
+pub fn walkedRelativePathAlloc(allocator: Allocator, raw_path: []const u8) ![]u8 {
+    const norm = try allocator.dupe(u8, raw_path);
+    errdefer allocator.free(norm);
+    if (builtin.os.tag == .windows) {
+        for (norm) |*ch| {
+            if (ch.* == '/') return error.InvalidPath;
+            if (ch.* == '\\') ch.* = '/';
+        }
+    }
+    try assets.validateRelativeAssetPath(norm);
+    return norm;
+}
+
+fn openDirNoSymlinks(io: Io, root_dir: Io.Dir, sub_path: []const u8) !Io.Dir {
+    var cur = root_dir;
+    var owns_cur = false;
+    errdefer if (owns_cur) cur.close(io);
+
+    var it = std.mem.splitScalar(u8, sub_path, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) {
+            return error.InvalidPath;
+        }
+        const st = try cur.statFile(io, seg, .{ .follow_symlinks = false });
+        if (st.kind == .sym_link) return error.SymlinkNotAllowed;
+        if (st.kind != .directory) return error.NotDir;
+
+        const next_dir = try cur.openDir(io, seg, .{ .follow_symlinks = false });
+        if (owns_cur) cur.close(io);
+        cur = next_dir;
+        owns_cur = true;
+    }
+    return cur;
+}
+
+fn openOrCreateDirNoSymlinks(io: Io, root_dir: Io.Dir, sub_path: []const u8) !Io.Dir {
+    var cur = root_dir;
+    var owns_cur = false;
+    errdefer if (owns_cur) cur.close(io);
+
+    var it = std.mem.splitScalar(u8, sub_path, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) {
+            return error.InvalidPath;
+        }
+        if (cur.statFile(io, seg, .{ .follow_symlinks = false })) |st| {
+            if (st.kind == .sym_link) return error.SymlinkNotAllowed;
+            if (st.kind != .directory) return error.NotDir;
+        } else |err| switch (err) {
+            error.FileNotFound => {
+                cur.createDir(io, seg, .default_dir) catch |mkdir_err| switch (mkdir_err) {
+                    error.PathAlreadyExists => {
+                        const st = try cur.statFile(io, seg, .{ .follow_symlinks = false });
+                        if (st.kind == .sym_link) return error.SymlinkNotAllowed;
+                        if (st.kind != .directory) return error.NotDir;
+                    },
+                    else => return mkdir_err,
+                };
+            },
+            else => return err,
+        }
+        const next_dir = try cur.openDir(io, seg, .{ .follow_symlinks = false });
+        if (owns_cur) cur.close(io);
+        cur = next_dir;
+        owns_cur = true;
+    }
+    return cur;
+}
+
+fn readFileNoSymlinkAlloc(io: Io, root_dir: Io.Dir, norm_path: []const u8, allocator: Allocator) ![]u8 {
+    try assets.validateRelativeAssetPath(norm_path);
+    const parent_opt: ?Io.Dir, const leaf: []const u8 = if (std.mem.lastIndexOfScalar(u8, norm_path, '/')) |slash|
+        .{ try openDirNoSymlinks(io, root_dir, norm_path[0..slash]), norm_path[slash + 1 ..] }
+    else
+        .{ null, norm_path };
+    defer if (parent_opt) |d| d.close(io);
+    const parent = parent_opt orelse root_dir;
+
+    const st_link = try parent.statFile(io, leaf, .{ .follow_symlinks = false });
+    if (st_link.kind == .sym_link) return error.SymlinkNotAllowed;
+    if (st_link.kind != .file) return error.InvalidPath;
+
+    const file = try parent.openFile(io, leaf, .{
+        .mode = .read_only,
+        .allow_directory = false,
+        .follow_symlinks = false,
+    });
+    defer file.close(io);
+
+    const st_fd = try file.stat(io);
+    if (st_fd.kind != .file) return error.InvalidPath;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var buf: [8192]u8 = undefined;
+    var bufs = [_][]u8{&buf};
+    while (true) {
+        const n = file.readStreaming(io, &bufs) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        if (n > 0) try out.appendSlice(allocator, buf[0..n]);
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+fn writeFileNoSymlinks(io: Io, root_dir: Io.Dir, rel_path: []const u8, bytes: []const u8) !void {
+    try assets.validateRelativeAssetPath(rel_path);
+    const parent_opt: ?Io.Dir, const leaf: []const u8 = if (std.mem.lastIndexOfScalar(u8, rel_path, '/')) |slash|
+        .{ try openOrCreateDirNoSymlinks(io, root_dir, rel_path[0..slash]), rel_path[slash + 1 ..] }
+    else
+        .{ null, rel_path };
+    defer if (parent_opt) |d| d.close(io);
+    const parent = parent_opt orelse root_dir;
+
+    if (parent.statFile(io, leaf, .{ .follow_symlinks = false })) |st| {
+        if (st.kind == .sym_link) return error.SymlinkNotAllowed;
+        if (st.kind == .directory) return error.IsDir;
+        if (st.kind != .file) return error.InvalidPath;
+        parent.deleteFile(io, leaf) catch |del_err| switch (del_err) {
+            error.AccessDenied => {
+                if (comptime builtin.os.tag != .windows and @hasDecl(Io.File.Permissions, "setReadOnly")) {
+                    if (parent.openFile(io, leaf, .{ .mode = .read_only, .allow_directory = false, .follow_symlinks = false })) |ro| {
+                        defer ro.close(io);
+                        ro.setPermissions(io, st.permissions.setReadOnly(false)) catch {};
+                    } else |_| {}
+                }
+                try parent.deleteFile(io, leaf);
+            },
+            else => return del_err,
+        };
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+
+    const file = try parent.createFile(io, leaf, .{
+        .exclusive = true,
+        .permissions = .default_file,
+    });
+    defer file.close(io);
+    try file.writeStreamingAll(io, bytes);
 }
 
 fn normalizeSlashes(allocator: Allocator, path: []const u8) Allocator.Error![]u8 {
@@ -238,4 +439,141 @@ test "formatDepFile escapes spaces only and round-trips through std.Build.Cache.
         try testing.expectEqualStrings(want, got);
     }
     try testing.expect(tok.next() == null);
+}
+
+test "Item #15: walkedRelativePathAlloc rejects traversal, absolute, colon, control chars and POSIX backslashes" {
+    const testing = std.testing;
+    const bad_paths = [_][]const u8{
+        "",
+        "/",
+        "/abs.js",
+        "../secret.txt",
+        "a/../b.js",
+        "a/./b.js",
+        ".",
+        "C:drive.js",
+        "a:ads.js",
+        "a\x00b.js",
+        "a\x7fb.js",
+    };
+    for (bad_paths) |p| {
+        try testing.expectError(error.InvalidPath, walkedRelativePathAlloc(testing.allocator, p));
+    }
+    if (builtin.os.tag != .windows) {
+        try testing.expectError(error.InvalidPath, walkedRelativePathAlloc(testing.allocator, "sub\\evil.js"));
+    } else {
+        const win_ok = try walkedRelativePathAlloc(testing.allocator, "sub\\ok.js");
+        defer testing.allocator.free(win_ok);
+        try testing.expectEqualStrings("sub/ok.js", win_ok);
+    }
+}
+
+test "Item #15 & PR #137: embedFrontendDir stages gzip twins in gzip/ without colliding with pre-compressed .gz files" {
+    const testing = std.testing;
+    var src_tmp = testing.tmpDir(.{});
+    defer src_tmp.cleanup();
+    var out_tmp = testing.tmpDir(.{});
+    defer out_tmp.cleanup();
+
+    const js_body =
+        "export const x = 1;\nexport const x2 = 1;\n" ++
+        "export const x3 = 1;\nexport const x4 = 1;\n";
+    const pre_gz = "PRECOMPRESSED_ORIGINAL_GZ_BYTES_KEEP_INTACT";
+
+    try src_tmp.dir.createDirPath(testing.io, "assets");
+    try src_tmp.dir.writeFile(testing.io, .{ .sub_path = "assets/app.js", .data = js_body });
+    try src_tmp.dir.writeFile(testing.io, .{ .sub_path = "assets/app.js.gz", .data = pre_gz });
+
+    const src_dir = try src_tmp.dir.openDir(testing.io, ".", .{ .iterate = true });
+    defer src_dir.close(testing.io);
+
+    const summary = try embedFrontendDir(testing.allocator, testing.io, src_dir, out_tmp.dir, .{}, null, null);
+    try testing.expectEqual(@as(usize, 2), summary.files);
+    try testing.expectEqual(@as(usize, 1), summary.gzip_count);
+
+    const staged_pre_gz = try out_tmp.dir.readFileAlloc(testing.io, "files/assets/app.js.gz", testing.allocator, .unlimited);
+    defer testing.allocator.free(staged_pre_gz);
+    try testing.expectEqualStrings(pre_gz, staged_pre_gz);
+
+    const staged_twin_gz = try out_tmp.dir.readFileAlloc(testing.io, "gzip/assets/app.js.gz", testing.allocator, .unlimited);
+    defer testing.allocator.free(staged_twin_gz);
+    const restored = try assets.gunzipAlloc(testing.allocator, staged_twin_gz);
+    defer testing.allocator.free(restored);
+    try testing.expectEqualStrings(js_body, restored);
+
+    const manifest = try out_tmp.dir.readFileAlloc(testing.io, "assets_manifest.zig", testing.allocator, .unlimited);
+    defer testing.allocator.free(manifest);
+    try testing.expect(std.mem.indexOf(u8, manifest, "@embedFile(\"files/assets/app.js\")") != null);
+    try testing.expect(std.mem.indexOf(u8, manifest, "@embedFile(\"files/assets/app.js.gz\")") != null);
+    try testing.expect(std.mem.indexOf(u8, manifest, "@embedFile(\"gzip/assets/app.js.gz\")") != null);
+}
+
+test "Item #15: embedFrontendDir refuses symlink files in src_dir and symlinks in out_dir" {
+    const testing = std.testing;
+    var outside_tmp = testing.tmpDir(.{});
+    defer outside_tmp.cleanup();
+    try outside_tmp.dir.writeFile(testing.io, .{ .sub_path = "secret.txt", .data = "TOP_SECRET" });
+
+    var outside_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const outside_len = try outside_tmp.dir.realPathFile(testing.io, "secret.txt", &outside_buf);
+    const outside_path = outside_buf[0..outside_len];
+
+    // 1. Symlink file in src_dir
+    {
+        var src_tmp = testing.tmpDir(.{});
+        defer src_tmp.cleanup();
+        var out_tmp = testing.tmpDir(.{});
+        defer out_tmp.cleanup();
+
+        src_tmp.dir.symLink(testing.io, outside_path, "leak.txt", .{}) catch |err| switch (err) {
+            error.AccessDenied, error.PermissionDenied => return,
+            else => return err,
+        };
+        const src_dir = try src_tmp.dir.openDir(testing.io, ".", .{ .iterate = true });
+        defer src_dir.close(testing.io);
+        try testing.expectError(error.SymlinkNotAllowed, embedFrontendDir(testing.allocator, testing.io, src_dir, out_tmp.dir, .{}, null, null));
+    }
+
+    // 2. Symlink intermediate directory in out_dir
+    {
+        var src_tmp = testing.tmpDir(.{});
+        defer src_tmp.cleanup();
+        var out_tmp = testing.tmpDir(.{});
+        defer out_tmp.cleanup();
+        var evil_dir_tmp = testing.tmpDir(.{});
+        defer evil_dir_tmp.cleanup();
+
+        var evil_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const evil_len = try evil_dir_tmp.dir.realPath(testing.io, &evil_buf);
+        out_tmp.dir.symLink(testing.io, evil_buf[0..evil_len], "files", .{ .is_directory = true }) catch |err| switch (err) {
+            error.AccessDenied, error.PermissionDenied => return,
+            else => return err,
+        };
+
+        try src_tmp.dir.writeFile(testing.io, .{ .sub_path = "index.html", .data = "<h1>hi</h1>" });
+        const src_dir = try src_tmp.dir.openDir(testing.io, ".", .{ .iterate = true });
+        defer src_dir.close(testing.io);
+        try testing.expectError(error.SymlinkNotAllowed, embedFrontendDir(testing.allocator, testing.io, src_dir, out_tmp.dir, .{}, null, null));
+    }
+
+    // 3. Symlink target file (`assets_manifest.zig`) in out_dir
+    {
+        var src_tmp = testing.tmpDir(.{});
+        defer src_tmp.cleanup();
+        var out_tmp = testing.tmpDir(.{});
+        defer out_tmp.cleanup();
+
+        out_tmp.dir.symLink(testing.io, outside_path, "assets_manifest.zig", .{}) catch |err| switch (err) {
+            error.AccessDenied, error.PermissionDenied => return,
+            else => return err,
+        };
+
+        try src_tmp.dir.writeFile(testing.io, .{ .sub_path = "index.html", .data = "<h1>hi</h1>" });
+        const src_dir = try src_tmp.dir.openDir(testing.io, ".", .{ .iterate = true });
+        defer src_dir.close(testing.io);
+        try testing.expectError(error.SymlinkNotAllowed, embedFrontendDir(testing.allocator, testing.io, src_dir, out_tmp.dir, .{}, null, null));
+        const untouched = try outside_tmp.dir.readFileAlloc(testing.io, "secret.txt", testing.allocator, .unlimited);
+        defer testing.allocator.free(untouched);
+        try testing.expectEqualStrings("TOP_SECRET", untouched);
+    }
 }

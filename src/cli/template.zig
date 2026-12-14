@@ -100,35 +100,72 @@ pub fn normalizeName(alloc: Allocator, raw: []const u8) Allocator.Error![]u8 {
     return out;
 }
 
+pub const RenderError = Allocator.Error || NameError || error{UnsafeString};
+
 /// Renders every file of the template. The returned slice and all contents live in `alloc`; the
 /// order is fixed (and asserted by the tests) so `zts init` is reproducible byte for byte.
-pub fn scaffold(alloc: Allocator, options: Options) Allocator.Error![]File {
+pub fn scaffold(alloc: Allocator, options: Options) RenderError![]File {
+    try validateName(options.name);
     const files = try alloc.alloc(File, sources.len);
+    errdefer alloc.free(files);
+    var initialized: usize = 0;
+    errdefer for (files[0..initialized]) |file| alloc.free(file.contents);
+
     for (sources, files) |source, *dest| {
         dest.* = .{
             .path = source.path,
             .contents = try render(alloc, source.body, options),
         };
+        initialized += 1;
     }
     return files;
+}
+
+/// Validates and escapes a string placed inside a Zig `"..."` literal.
+/// Rejects `\n`, `\r`, `\x00`, and all ASCII control characters (`< 0x20`, `0x7f`), and escapes
+/// `"` and `\` so breaking out of a ZON/Zig string literal is impossible.
+fn writeZigStringEscaped(w: *std.Io.Writer, raw: []const u8) RenderError!void {
+    for (raw) |ch| {
+        if (ch < 0x20 or ch == 0x7f) return error.UnsafeString;
+    }
+    for (raw) |ch| {
+        switch (ch) {
+            '"' => w.writeAll("\\\"") catch return error.OutOfMemory,
+            '\\' => w.writeAll("\\\\") catch return error.OutOfMemory,
+            else => w.writeByte(ch) catch return error.OutOfMemory,
+        }
+    }
 }
 
 /// The `.z_ts = …` expression: a release archive when the binary knows one, a checkout path
 /// otherwise. A published `zts` must never write a path into the user's project — that path is
 /// on the machine that built the binary, not on the reader's.
-fn writeDependency(w: *std.Io.Writer, options: Options) std.Io.Writer.Error!void {
+fn writeDependency(w: *std.Io.Writer, options: Options) RenderError!void {
+    if (options.zts_url) |url| {
+        for (url) |ch| if (ch < 0x20 or ch == 0x7f) return error.UnsafeString;
+    }
+    if (options.zts_hash) |hash| {
+        for (hash) |ch| if (ch < 0x20 or ch == 0x7f) return error.UnsafeString;
+    }
     if (options.zts_url) |url| {
         if (options.zts_hash) |hash| {
-            try w.print(".{{ .url = \"{s}\", .hash = \"{s}\" }}", .{ url, hash });
+            w.writeAll(".{ .url = \"") catch return error.OutOfMemory;
+            try writeZigStringEscaped(w, url);
+            w.writeAll("\", .hash = \"") catch return error.OutOfMemory;
+            try writeZigStringEscaped(w, hash);
+            w.writeAll("\" }") catch return error.OutOfMemory;
             return;
         }
     }
-    try w.print(".{{ .path = \"{s}\" }}", .{options.zts_path});
+    w.writeAll(".{ .path = \"") catch return error.OutOfMemory;
+    try writeZigStringEscaped(w, options.zts_path);
+    w.writeAll("\" }") catch return error.OutOfMemory;
 }
 
 /// Replaces the `{{…}}` placeholders. Written as a manual scan (not `std.fmt`) because the
 /// payload is Zig source full of braces — `{{` means something completely different to `std.fmt`.
-pub fn render(alloc: Allocator, body: []const u8, options: Options) Allocator.Error![]u8 {
+pub fn render(alloc: Allocator, body: []const u8, options: Options) RenderError![]u8 {
+    try validateName(options.name);
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
 
@@ -140,9 +177,9 @@ pub fn render(alloc: Allocator, body: []const u8, options: Options) Allocator.Er
         if (std.mem.eql(u8, token, "NAME")) {
             out.writer.writeAll(options.name) catch return error.OutOfMemory;
         } else if (std.mem.eql(u8, token, "ZTS_PATH")) {
-            out.writer.writeAll(options.zts_path) catch return error.OutOfMemory;
+            try writeZigStringEscaped(&out.writer, options.zts_path);
         } else if (std.mem.eql(u8, token, "Z_TS_DEP")) {
-            writeDependency(&out.writer, options) catch return error.OutOfMemory;
+            try writeDependency(&out.writer, options);
         } else if (std.mem.eql(u8, token, "FINGERPRINT")) {
             out.writer.print("0x{x:0>16}", .{options.fingerprint}) catch return error.OutOfMemory;
         } else {
@@ -568,4 +605,134 @@ test "render echoes unknown tokens instead of dropping them" {
     const rendered = try render(testing.allocator, "a {{nope}} b {{NAME}}", .{ .name = "app" });
     defer testing.allocator.free(rendered);
     try testing.expectEqualStrings("a {{nope}} b app", rendered);
+}
+
+test "Item #4: build.zig.zon prevents Zig string-literal injection across zts_path, zts_url, and zts_hash" {
+    const alloc = testing.allocator;
+
+    // Control chars (\n, \r, \x00, \x1b, \x7f) are rejected cleanly.
+    for ([_][]const u8{ "a\nb", "a\rb", "a\x00b", "a\x1bb", "a\x7fb" }) |bad| {
+        try testing.expectError(error.UnsafeString, scaffold(alloc, .{ .name = "app", .zts_path = bad }));
+        try testing.expectError(error.UnsafeString, scaffold(alloc, .{ .name = "app", .zts_url = bad, .zts_hash = "h" }));
+        try testing.expectError(error.UnsafeString, scaffold(alloc, .{ .name = "app", .zts_url = "https://u", .zts_hash = bad }));
+        try testing.expectError(error.UnsafeString, render(alloc, "{{ZTS_PATH}}", .{ .name = "app", .zts_path = bad }));
+    }
+
+    // Quotes and trailing backslashes are escaped so they cannot break out of "..." into ZON syntax.
+    const files_path = try scaffold(alloc, .{
+        .name = "app",
+        .zts_path = "evil\", .injected = .{ .path = \"pwn\" } //\\",
+    });
+    defer {
+        for (files_path) |f| alloc.free(f.contents);
+        alloc.free(files_path);
+    }
+    const zon_path_z = try alloc.allocSentinel(u8, files_path[3].contents.len, 0);
+    defer alloc.free(zon_path_z);
+    @memcpy(zon_path_z, files_path[3].contents);
+    var tree_path = try std.zig.Ast.parse(alloc, zon_path_z, .{ .mode = .zon });
+    defer tree_path.deinit(alloc);
+    try testing.expectEqual(@as(usize, 0), tree_path.errors.len);
+    var tok = std.zig.Tokenizer.init(zon_path_z);
+    while (true) {
+        const t = tok.next();
+        if (t.tag == .eof) break;
+        if (t.tag == .identifier) {
+            try testing.expect(!std.mem.eql(u8, zon_path_z[t.loc.start..t.loc.end], "injected"));
+        }
+    }
+
+    const files_rel = try scaffold(alloc, .{
+        .name = "app",
+        .zts_url = "https://example.com/a\", .injected = \"1\\",
+        .zts_hash = "h\", .injected2 = \"2\\",
+    });
+    defer {
+        for (files_rel) |f| alloc.free(f.contents);
+        alloc.free(files_rel);
+    }
+    const zon_rel_z = try alloc.allocSentinel(u8, files_rel[3].contents.len, 0);
+    defer alloc.free(zon_rel_z);
+    @memcpy(zon_rel_z, files_rel[3].contents);
+    var tree_rel = try std.zig.Ast.parse(alloc, zon_rel_z, .{ .mode = .zon });
+    defer tree_rel.deinit(alloc);
+    try testing.expectEqual(@as(usize, 0), tree_rel.errors.len);
+    try testing.expect(std.mem.indexOf(u8, files_rel[3].contents, "\\\"") != null);
+    try testing.expect(std.mem.indexOf(u8, files_rel[3].contents, "\\\\") != null);
+}
+
+fn parsePubConstName(line: []const u8) ?[]const u8 {
+    const prefix = "pub const ";
+    if (!std.mem.startsWith(u8, line, prefix)) return null;
+    const rest = line[prefix.len..];
+    var end: usize = 0;
+    while (end < rest.len and (std.ascii.isAlphanumeric(rest[end]) or rest[end] == '_')) : (end += 1) {}
+    return if (end > 0) rest[0..end] else null;
+}
+
+fn appendUniqueName(alloc: Allocator, list: *std.ArrayList([]const u8), name: []const u8) !void {
+    for (list.items) |existing| {
+        if (std.mem.eql(u8, existing, name)) return;
+    }
+    try list.append(alloc, name);
+}
+
+fn containsAllExact(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a) |item| {
+        var found = false;
+        for (b) |other| {
+            if (std.mem.eql(u8, item, other)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
+test "PR #136: assets_manifest_check.zig stub declarations match assets.zig emitted manifest" {
+    const alloc = testing.allocator;
+    const expected = [_][]const u8{ "entries", "sha256_digests", "gzip_entries", "csp_hashes", "assets" };
+
+    // Extract the stub from `build_zig` and parse every `pub const <name>` declaration.
+    const start_marker = "add(\"assets_manifest_check.zig\",";
+    const start_idx = std.mem.indexOf(u8, build_zig, start_marker) orelse return error.TestUnexpectedResult;
+    const end_idx = std.mem.indexOfPos(u8, build_zig, start_idx, "\n    );") orelse return error.TestUnexpectedResult;
+    const stub_block = build_zig[start_idx + start_marker.len .. end_idx];
+
+    var stub_decls: std.ArrayList([]const u8) = .empty;
+    defer stub_decls.deinit(alloc);
+    var stub_lines = std.mem.splitScalar(u8, stub_block, '\n');
+    while (stub_lines.next()) |raw_line| {
+        const trimmed = std.mem.trim(u8, raw_line, " \t\r");
+        if (!std.mem.startsWith(u8, trimmed, "\\\\")) continue;
+        if (parsePubConstName(trimmed[2..])) |decl_name| {
+            try appendUniqueName(alloc, &stub_decls, decl_name);
+        }
+    }
+    try testing.expectEqual(expected.len, stub_decls.items.len);
+    for (expected, stub_decls.items) |exp, got| {
+        try testing.expectEqualStrings(exp, got);
+    }
+
+    // When `src/build_tools/assets.zig` is readable relative to cwd, verify exact set equality.
+    const assets_src = std.Io.Dir.cwd().readFileAlloc(testing.io, "src/build_tools/assets.zig", alloc, .limited(1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer alloc.free(assets_src);
+
+    var emitted_decls: std.ArrayList([]const u8) = .empty;
+    defer emitted_decls.deinit(alloc);
+    var asset_lines = std.mem.splitScalar(u8, assets_src, '\n');
+    while (asset_lines.next()) |raw_line| {
+        const trimmed = std.mem.trim(u8, raw_line, " \t\r");
+        if (!std.mem.startsWith(u8, trimmed, "\\\\")) continue;
+        if (parsePubConstName(trimmed[2..])) |decl_name| {
+            try appendUniqueName(alloc, &emitted_decls, decl_name);
+        }
+    }
+    try testing.expect(containsAllExact(stub_decls.items, emitted_decls.items));
 }

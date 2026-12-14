@@ -42,4 +42,5 @@ test {
     _ = ico;
     _ = icns;
     _ = binary;
+    _ = @import("security_test.zig");
 }

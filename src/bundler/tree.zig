@@ -6,32 +6,152 @@
 //! what the `.deb` payload would contain.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const testing = std.testing;
 
+const app_mod = @import("app.zig");
 const plan = @import("plan.zig");
 const Package = plan.Package;
 
-/// Writes `package` under `root` (created if missing). Existing files are overwritten, so packing
-/// into `zig-out/package` twice does not accumulate stale icons.
+/// Writes `package` under `root` (created if missing). Existing regular files are overwritten,
+/// while symlinks at any intermediate directory or target file are strictly rejected.
 pub fn write(io: Io, root: Io.Dir, package: Package) !void {
     for (package.entries) |entry| {
-        if (std.fs.path.dirname(entry.path)) |parent| {
-            if (parent.len > 0) try root.createDirPath(io, parent);
+        try plan.validateRelativePath(entry.path);
+    }
+
+    for (package.entries) |entry| {
+        const slash = std.mem.lastIndexOfScalar(u8, entry.path, '/');
+        const parent_rel = if (slash) |idx| entry.path[0..idx] else "";
+        const leaf = if (slash) |idx| entry.path[idx + 1 ..] else entry.path;
+
+        var cur: Io.Dir = root;
+        var owns_cur = false;
+        defer if (owns_cur) cur.close(io);
+
+        if (parent_rel.len > 0) {
+            var it = std.mem.splitScalar(u8, parent_rel, '/');
+            while (it.next()) |comp| {
+                const next = try ensureDirComponentNoFollow(io, cur, comp);
+                if (owns_cur) cur.close(io);
+                cur = next;
+                owns_cur = true;
+            }
         }
-        var file = try root.createFile(io, entry.path, .{ .permissions = permissionsFor(entry.mode) });
-        defer file.close(io);
-        try file.writeStreamingAll(io, entry.bytes);
+        try writeFileNoFollow(io, cur, leaf, entry.bytes, entry.mode);
     }
 }
 
-/// Creates `<parent>/<name>/` and writes `package` into it. Used for `.AppDir` and `.app` because
-/// both formats are a named directory that the user double-clicks.
+/// Creates `<parent>/<name>/` and writes `package` into it without following symlinks. Used for
+/// `.AppDir` and `.app` because both formats are a named directory that the user double-clicks.
 pub fn writeNamed(io: Io, parent: Io.Dir, name: []const u8, package: Package) !void {
-    try parent.createDirPath(io, name);
-    var dir = try parent.openDir(io, name, .{});
+    try app_mod.validateDisplayName(name);
+    for (package.entries) |entry| {
+        try plan.validateRelativePath(entry.path);
+    }
+    var dir = try ensureDirComponentNoFollow(io, parent, name);
     defer dir.close(io);
     try write(io, dir, package);
+}
+
+fn openDirComponentNoFollow(io: Io, dir: Io.Dir, comp: []const u8) !Io.Dir {
+    const opened = dir.openDir(io, comp, .{ .access_sub_paths = true, .iterate = false, .follow_symlinks = false }) catch |err| switch (err) {
+        error.NotDir => {
+            if (dir.statFile(io, comp, .{ .follow_symlinks = false })) |st| {
+                if (st.kind == .sym_link) return error.SymLinkLoop;
+            } else |_| {}
+            return error.NotDir;
+        },
+        error.FileNotFound => {
+            if (dir.statFile(io, comp, .{ .follow_symlinks = false })) |st| {
+                if (st.kind == .sym_link) return error.SymLinkLoop;
+                return error.NotDir;
+            } else |lerr| switch (lerr) {
+                error.FileNotFound => return error.FileNotFound,
+                else => return lerr,
+            }
+        },
+        else => return err,
+    };
+    if (builtin.os.tag == .windows) {
+        errdefer opened.close(io);
+        const st = opened.stat(io) catch return error.AccessDenied;
+        if (st.kind == .sym_link) return error.SymLinkLoop;
+    }
+    return opened;
+}
+
+fn ensureDirComponentNoFollow(io: Io, dir: Io.Dir, comp: []const u8) !Io.Dir {
+    return openDirComponentNoFollow(io, dir, comp) catch |err| switch (err) {
+        error.FileNotFound => {
+            dir.createDir(io, comp, .default_dir) catch |cerr| switch (cerr) {
+                error.PathAlreadyExists => {},
+                else => return cerr,
+            };
+            return try openDirComponentNoFollow(io, dir, comp);
+        },
+        else => return err,
+    };
+}
+
+fn writeFileNoFollow(io: Io, dir: Io.Dir, leaf: []const u8, bytes: []const u8, mode: u32) !void {
+    const perms = permissionsFor(mode);
+    if (builtin.os.tag == .windows) {
+        if (dir.statFile(io, leaf, .{ .follow_symlinks = false })) |st| {
+            if (st.kind == .sym_link) return error.SymLinkLoop;
+            if (st.kind == .directory) return error.IsDir;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+        var file = try dir.createFile(io, leaf, .{ .permissions = perms, .truncate = false });
+        defer file.close(io);
+        const st = file.stat(io) catch return error.AccessDenied;
+        if (st.kind == .sym_link) return error.SymLinkLoop;
+        try verifyWinChildPath(io, dir, file, leaf);
+        try file.setLength(io, 0);
+        try file.writeStreamingAll(io, bytes);
+    } else {
+        var flags: std.posix.O = .{
+            .ACCMODE = .WRONLY,
+            .CREAT = true,
+            .TRUNC = true,
+            .NOFOLLOW = true,
+        };
+        if (@hasField(std.posix.O, "LARGEFILE")) flags.LARGEFILE = true;
+        if (@hasField(std.posix.O, "CLOEXEC")) flags.CLOEXEC = true;
+        const posix_mode: std.posix.mode_t = if (@hasDecl(Io.File.Permissions, "toMode")) perms.toMode() else @intCast(mode);
+        const fd = try std.posix.openat(dir.handle, leaf, flags, posix_mode);
+        var file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+        defer file.close(io);
+        if (comptime Io.File.Permissions.has_executable_bit) {
+            try file.setPermissions(io, perms);
+        }
+        try file.writeStreamingAll(io, bytes);
+    }
+}
+
+fn normalizeWinExtended(buf: []u8, len: usize) []const u8 {
+    const s = buf[0..len];
+    if (std.mem.startsWith(u8, s, "\\\\?\\UNC\\")) {
+        buf[6] = '\\';
+        return buf[6..len];
+    }
+    if (std.mem.startsWith(u8, s, "\\\\?\\")) return buf[4..len];
+    return s;
+}
+
+fn verifyWinChildPath(io: Io, dir: Io.Dir, file: Io.File, leaf: []const u8) !void {
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = dir.realPath(io, &dir_buf) catch return error.AccessDenied;
+    const file_len = file.realPath(io, &file_buf) catch return error.AccessDenied;
+    const dir_path = std.mem.trimEnd(u8, normalizeWinExtended(&dir_buf, dir_len), "\\/");
+    const file_path = normalizeWinExtended(&file_buf, file_len);
+    var expected_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const expected = std.fmt.bufPrint(&expected_buf, "{s}\\{s}", .{ dir_path, leaf }) catch return error.NameTooLong;
+    if (!std.ascii.eqlIgnoreCase(file_path, expected)) return error.SymLinkLoop;
 }
 
 /// Maps POSIX permission bits onto `Io.File.Permissions`, which is a bit set on POSIX and an

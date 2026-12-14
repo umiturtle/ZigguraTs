@@ -32,6 +32,13 @@ pub const InjectError = error{
     OutOfMemory,
 };
 
+pub const max_sections: u16 = 64;
+pub const max_file_alignment: u32 = 64 * 1024;
+pub const max_section_alignment: u32 = 16 * 1024 * 1024;
+pub const max_image_bytes: u32 = 512 * 1024 * 1024;
+pub const max_pe_bytes: usize = 512 * 1024 * 1024;
+pub const max_rsrc_bytes: usize = 64 * 1024 * 1024;
+
 /// `RT_ICON`, `RT_GROUP_ICON`, `RT_MANIFEST` — the three resource types a branded app needs.
 pub const rt_icon: u16 = 3;
 pub const rt_group_icon: u16 = 14;
@@ -56,8 +63,16 @@ pub const Resources = struct {
     }
 };
 
+fn alignForwardChecked(comptime T: type, value: T, alignment: T) InjectError!T {
+    if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) return error.UnsupportedPe;
+    const mask = alignment - 1;
+    const added = std.math.add(T, value, mask) catch return error.UnsupportedPe;
+    return added & ~mask;
+}
+
 /// Returns a copy of `bytes` with an `.rsrc` section appended.
 pub fn injectAlloc(allocator: Allocator, bytes: []const u8, resources: Resources) InjectError![]u8 {
+    if (bytes.len > max_pe_bytes) return error.UnsupportedPe;
     if (resources.isEmpty()) return try allocator.dupe(u8, bytes);
     if (resources.icon) |icon| {
         if (icon.images.len > ico.max_images) return error.TooManyResources;
@@ -65,25 +80,43 @@ pub fn injectAlloc(allocator: Allocator, bytes: []const u8, resources: Resources
 
     const view = try View.parse(bytes);
 
+    const table_len = std.math.mul(usize, 40, view.section_count) catch return error.UnsupportedPe;
+    const header_slot = std.math.add(usize, view.section_table, table_len) catch return error.NoHeaderRoom;
+    const header_end = std.math.add(usize, header_slot, 40) catch return error.NoHeaderRoom;
+    if (header_end > view.size_of_headers) return error.NoHeaderRoom;
+
     // An existing `.rsrc` (a resource-carrying linker script) cannot be merged safely, and
     // duplicating the type ids would make Windows pick one at random.
     var index: usize = 0;
     while (index < view.section_count) : (index += 1) {
-        const name = view.sectionHeader(index)[0..8];
+        const sec = view.sectionHeader(index);
+        const name = sec[0..8];
         if (std.mem.eql(u8, std.mem.trimEnd(u8, name, "\x00"), ".rsrc")) return error.ResourceSectionExists;
+        const sec_raw_size = readU32(sec, 16);
+        const sec_raw_ptr = readU32(sec, 20);
+        if (sec_raw_size > 0 and sec_raw_ptr > 0 and sec_raw_ptr < header_end) {
+            return error.NoHeaderRoom;
+        }
     }
 
-    const new_va = std.mem.alignForward(u32, view.image_end(), view.section_alignment);
+    const new_va = try alignForwardChecked(u32, try view.imageEnd(), view.section_alignment);
     const blob = try buildResourceSection(allocator, resources, new_va);
     errdefer allocator.free(blob);
+    if (blob.len > max_rsrc_bytes) return error.TooManyResources;
 
-    const raw_size = std.mem.alignForward(u32, @intCast(blob.len), view.file_alignment);
-    const raw_offset = std.mem.alignForward(u32, @intCast(bytes.len), view.file_alignment);
-    const header_slot = view.section_table + 40 * @as(usize, view.section_count);
-    if (header_slot + 40 > view.size_of_headers) return error.NoHeaderRoom;
-    if (header_slot + 40 > raw_offset) return error.NoHeaderRoom;
+    const blob_len_u32: u32 = @intCast(blob.len);
+    const raw_size = try alignForwardChecked(u32, blob_len_u32, view.file_alignment);
+    const bytes_len_u32 = std.math.cast(u32, bytes.len) orelse return error.UnsupportedPe;
+    const raw_offset = try alignForwardChecked(u32, bytes_len_u32, view.file_alignment);
+    if (header_end > raw_offset) return error.NoHeaderRoom;
 
-    const new_len = @as(usize, raw_offset) + raw_size;
+    const new_len = std.math.add(usize, raw_offset, raw_size) catch return error.UnsupportedPe;
+    if (new_len > max_pe_bytes) return error.UnsupportedPe;
+    const new_init_data = std.math.add(u32, view.size_of_initialized_data, raw_size) catch return error.UnsupportedPe;
+    const rsrc_vsize = try alignForwardChecked(u32, blob_len_u32, view.section_alignment);
+    const new_image_size = std.math.add(u32, new_va, rsrc_vsize) catch return error.UnsupportedPe;
+    if (new_image_size > max_image_bytes) return error.UnsupportedPe;
+
     const out = try allocator.alloc(u8, new_len);
     @memcpy(out[0..bytes.len], bytes);
     @memset(out[bytes.len..raw_offset], 0);
@@ -94,7 +127,7 @@ pub fn injectAlloc(allocator: Allocator, bytes: []const u8, resources: Resources
     const header = out[header_slot .. header_slot + 40];
     @memset(header, 0);
     @memcpy(header[0..5], ".rsrc");
-    writeU32(header, 8, @intCast(blob.len));
+    writeU32(header, 8, blob_len_u32);
     writeU32(header, 12, new_va);
     writeU32(header, 16, raw_size);
     writeU32(header, 20, raw_offset);
@@ -103,10 +136,10 @@ pub fn injectAlloc(allocator: Allocator, bytes: []const u8, resources: Resources
     // COFF: one more section.
     writeU16(out, view.pe_offset + 6, view.section_count + 1);
     // Optional header: SizeOfInitializedData, SizeOfImage, data directory entry 2.
-    writeU32(out, view.optional + 8, view.size_of_initialized_data + raw_size);
-    writeU32(out, view.optional + 56, new_va + std.mem.alignForward(u32, @intCast(blob.len), view.section_alignment));
+    writeU32(out, view.optional + 8, new_init_data);
+    writeU32(out, view.optional + 56, new_image_size);
     writeU32(out, view.data_directory + 2 * 8, new_va);
-    writeU32(out, view.data_directory + 2 * 8 + 4, @intCast(blob.len));
+    writeU32(out, view.data_directory + 2 * 8 + 4, blob_len_u32);
     updateChecksum(out, view.optional + 64);
 
     allocator.free(blob);
@@ -128,29 +161,60 @@ const View = struct {
     size_of_headers: usize,
 
     fn parse(bytes: []const u8) InjectError!View {
+        if (bytes.len > max_pe_bytes) return error.UnsupportedPe;
         if (bytes.len < 0x40 or !std.mem.eql(u8, bytes[0..2], "MZ")) return error.NotAPe;
-        const pe_offset: usize = readU32(bytes, 0x3c);
-        if (pe_offset + 24 > bytes.len) return error.NotAPe;
+
+        const pe_offset_u64: u64 = readU32(bytes, 0x3c);
+        if (pe_offset_u64 < 0x40) return error.NotAPe;
+        const coff_end = std.math.add(u64, pe_offset_u64, 24) catch return error.NotAPe;
+        if (coff_end > bytes.len) return error.NotAPe;
+        const pe_offset: usize = @intCast(pe_offset_u64);
         if (!std.mem.eql(u8, bytes[pe_offset .. pe_offset + 4], "PE\x00\x00")) return error.NotAPe;
 
         const section_count = readU16(bytes, pe_offset + 6);
         const size_of_optional = readU16(bytes, pe_offset + 20);
-        const optional = pe_offset + 24;
-        if (optional + size_of_optional > bytes.len) return error.NotAPe;
-        if (section_count > 64) return error.UnsupportedPe;
+        if (section_count == 0 or section_count > max_sections) return error.UnsupportedPe;
+
+        const optional: usize = @intCast(coff_end);
+        const optional_end = std.math.add(u64, coff_end, size_of_optional) catch return error.NotAPe;
+        if (optional_end > bytes.len) return error.NotAPe;
+        if (size_of_optional < 2) return error.UnsupportedPe;
 
         const magic = readU16(bytes, optional);
-        const data_directory = switch (magic) {
-            0x10b => optional + 96, // PE32
-            0x20b => optional + 112, // PE32+
+        const dir_rel: usize = switch (magic) {
+            0x10b => 96, // PE32
+            0x20b => 112, // PE32+
             else => return error.UnsupportedPe,
         };
-        if (data_directory + 16 * 8 > optional + size_of_optional) return error.UnsupportedPe;
+        if (@as(usize, size_of_optional) < dir_rel + 16 * 8) return error.UnsupportedPe;
+        const num_rva_and_sizes = readU32(bytes, optional + dir_rel - 4);
+        if (num_rva_and_sizes < 3) return error.UnsupportedPe;
+        const data_directory = optional + dir_rel;
 
-        const section_table = optional + size_of_optional;
-        if (section_table + 40 * @as(usize, section_count) > bytes.len) return error.NotAPe;
+        const section_table: usize = @intCast(optional_end);
+        const table_bytes = std.math.mul(u64, 40, section_count) catch return error.NotAPe;
+        const section_table_end = std.math.add(u64, optional_end, table_bytes) catch return error.NotAPe;
+        if (section_table_end > bytes.len) return error.NotAPe;
 
-        return .{
+        const section_alignment = readU32(bytes, optional + 32);
+        const file_alignment = readU32(bytes, optional + 36);
+        if (file_alignment == 0 or !std.math.isPowerOfTwo(file_alignment) or file_alignment > max_file_alignment) {
+            return error.UnsupportedPe;
+        }
+        if (section_alignment == 0 or !std.math.isPowerOfTwo(section_alignment) or section_alignment > max_section_alignment) {
+            return error.UnsupportedPe;
+        }
+        if (section_alignment < file_alignment) return error.UnsupportedPe;
+
+        const size_of_image = readU32(bytes, optional + 56);
+        if (size_of_image == 0 or size_of_image > max_image_bytes) return error.UnsupportedPe;
+
+        const size_of_headers = readU32(bytes, optional + 60);
+        if (@as(u64, size_of_headers) > bytes.len or @as(u64, size_of_headers) < section_table_end) {
+            return error.NotAPe;
+        }
+
+        const view = View{
             .bytes = bytes,
             .pe_offset = pe_offset,
             .optional = optional,
@@ -158,11 +222,13 @@ const View = struct {
             .section_count = section_count,
             .size_of_optional = size_of_optional,
             .data_directory = data_directory,
-            .section_alignment = readU32(bytes, optional + 32),
-            .file_alignment = readU32(bytes, optional + 36),
+            .section_alignment = section_alignment,
+            .file_alignment = file_alignment,
             .size_of_initialized_data = readU32(bytes, optional + 8),
-            .size_of_headers = readU32(bytes, optional + 60),
+            .size_of_headers = size_of_headers,
         };
+        _ = try view.imageEnd();
+        return view;
     }
 
     fn sectionHeader(self: *const View, index: usize) []const u8 {
@@ -171,7 +237,7 @@ const View = struct {
     }
 
     /// One past the highest `VirtualAddress + max(VirtualSize, SizeOfRawData)`.
-    fn image_end(self: *const View) u32 {
+    fn imageEnd(self: *const View) InjectError!u32 {
         var end: u32 = 0;
         var index: usize = 0;
         while (index < self.section_count) : (index += 1) {
@@ -179,8 +245,19 @@ const View = struct {
             const virtual_size = readU32(header, 8);
             const virtual_address = readU32(header, 12);
             const raw_size = readU32(header, 16);
+            const raw_ptr = readU32(header, 20);
+            if (virtual_size > max_image_bytes or raw_size > max_image_bytes or virtual_address > max_image_bytes) {
+                return error.UnsupportedPe;
+            }
+            if (raw_size > 0) {
+                const raw_end = std.math.add(u64, raw_ptr, raw_size) catch return error.NotAPe;
+                if (raw_end > self.bytes.len) return error.NotAPe;
+            }
             const size = @max(virtual_size, raw_size);
-            end = @max(end, virtual_address + std.mem.alignForward(u32, size, self.section_alignment));
+            const aligned = try alignForwardChecked(u32, size, self.section_alignment);
+            const sec_end = std.math.add(u32, virtual_address, aligned) catch return error.UnsupportedPe;
+            if (sec_end > max_image_bytes) return error.UnsupportedPe;
+            end = @max(end, sec_end);
         }
         return end;
     }
@@ -196,12 +273,16 @@ fn buildResourceSection(allocator: Allocator, resources: Resources, base_rva: u3
     var leaves: std.ArrayListUnmanaged(Leaf) = .empty;
     defer leaves.deinit(allocator);
     if (resources.icon) |icon| {
+        if (icon.images.len > ico.max_images) return error.TooManyResources;
+        if (icon.group.len > max_rsrc_bytes) return error.TooManyResources;
         for (icon.images, 0..) |image, index| {
+            if (image.len > max_rsrc_bytes) return error.TooManyResources;
             leaves.append(allocator, .{ .kind = rt_icon, .id = @intCast(index + 1), .bytes = image }) catch return error.OutOfMemory;
         }
         leaves.append(allocator, .{ .kind = rt_group_icon, .id = 1, .bytes = icon.group }) catch return error.OutOfMemory;
     }
     if (resources.manifest) |manifest| {
+        if (manifest.len > max_rsrc_bytes) return error.TooManyResources;
         leaves.append(allocator, .{ .kind = rt_manifest, .id = 1, .bytes = manifest }) catch return error.OutOfMemory;
     }
     if (leaves.items.len == 0) return error.TooManyResources;
@@ -227,10 +308,14 @@ fn buildResourceSection(allocator: Allocator, resources: Resources, base_rva: u3
     var data_offsets = try allocator.alloc(u32, leaves.items.len);
     defer allocator.free(data_offsets);
     for (leaves.items, 0..) |leaf, index| {
-        offset = std.mem.alignForward(usize, offset, 4);
+        offset = try alignForwardChecked(usize, offset, 4);
+        if (offset > max_rsrc_bytes) return error.TooManyResources;
         data_offsets[index] = @intCast(offset);
-        offset += leaf.bytes.len;
+        offset = std.math.add(usize, offset, leaf.bytes.len) catch return error.TooManyResources;
+        if (offset > max_rsrc_bytes) return error.TooManyResources;
     }
+    const end_rva = std.math.add(u32, base_rva, @intCast(offset)) catch return error.UnsupportedPe;
+    if (end_rva > max_image_bytes) return error.UnsupportedPe;
 
     const blob = try allocator.alloc(u8, offset);
     @memset(blob, 0);

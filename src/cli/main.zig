@@ -28,6 +28,7 @@ const devserver = @import("devserver.zig");
 const incremental = @import("incremental.zig");
 const check_server = @import("check_server.zig");
 const migrate = @import("migrate.zig");
+const safe_fs = @import("safe_fs.zig");
 const bundler = @import("zts_bundler");
 
 /// Absolute path of the ziggurats checkout that built this binary, injected by `build.zig`. `zts init`
@@ -145,26 +146,31 @@ fn runInit(
         try relativePath(io, arena, env, opts.dir, build_options.zts_root);
 
     const cwd = Io.Dir.cwd();
-    if (cwd.access(io, opts.dir, .{})) |_| {
-        if (!opts.force and !try dirIsScaffoldable(io, cwd, opts.dir)) {
+    switch (try safe_fs.checkScaffoldTarget(io, gpa, cwd, opts.dir, opts.force)) {
+        .ok => {},
+        .exists_non_empty => {
             printErr(io, "zts init: '{s}' already has files — pass --force to write into it anyway\n", .{opts.dir});
             return exit_failure;
-        }
-    } else |_| {}
+        },
+        .symlink_refused => {
+            printErr(io, "zts init: refusing symlink target '{s}'\n", .{opts.dir});
+            return exit_failure;
+        },
+    }
 
-    const files = try template.scaffold(arena, .{
+    const files = template.scaffold(arena, .{
         .name = name,
         .zts_path = zts_path,
         .zts_url = if (release) |r| r.url else null,
         .zts_hash = if (release) |r| r.hash else null,
-    });
-    for (files) |file| {
-        const full = try std.fmt.allocPrint(arena, "{s}/{s}", .{ opts.dir, file.path });
-        if (std.fs.path.dirname(full)) |parent| {
-            if (parent.len > 0) try cwd.createDirPath(io, parent);
-        }
-        try cwd.writeFile(io, .{ .sub_path = full, .data = file.contents });
-    }
+    }) catch |err| {
+        printErr(io, "zts init: invalid template option ({s})\n", .{@errorName(err)});
+        return exit_usage;
+    };
+    safe_fs.writeScaffoldFilesSafe(io, cwd, opts.dir, files) catch |err| {
+        printErr(io, "zts init: cannot write scaffold into '{s}' ({s})\n", .{ opts.dir, @errorName(err) });
+        return exit_failure;
+    };
 
     printOut(io, "zts: created {s} ({d} files)\n", .{ opts.dir, files.len });
     // The `.fingerprint` is the one value the template cannot compute (see template.zig): ask Zig
@@ -179,24 +185,6 @@ fn runInit(
 
     printOut(io, "\nNext:\n  cd {s}\n  zts dev        # preview web/ in a browser\n  zts build      # single executable in zig-out/bin/\n", .{opts.dir});
     return 0;
-}
-
-/// A directory is safe to scaffold into when it has no entries at all, or when every entry is one
-/// the template would overwrite anyway. `.gitignore` counts as ours: `git init` writes it and the
-/// template replaces it.
-fn dirIsScaffoldable(io: Io, cwd: Io.Dir, dir_path: []const u8) !bool {
-    const dir = cwd.openDir(io, dir_path, .{ .iterate = true }) catch return false;
-    defer dir.close(io);
-
-    var walker = dir.walk(std.heap.page_allocator) catch return false;
-    defer walker.deinit();
-
-    while (try walker.next(io)) |entry| {
-        if (entry.kind != .file) continue;
-        if (std.mem.eql(u8, entry.path, ".gitignore")) continue;
-        return false;
-    }
-    return true;
 }
 
 /// Runs `zig build` once and, if Zig complains about the zero fingerprint, writes the suggested
@@ -215,77 +203,13 @@ fn patchFingerprintViaBuild(io: Io, gpa: Allocator, arena: Allocator, dir: []con
 
     const patched = try template.patchFingerprint(arena, zon, suggestion);
     if (std.mem.eql(u8, patched, zon)) return false;
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zon_path, .data = patched });
+    safe_fs.writeFileInDirSafe(io, Io.Dir.cwd(), dir, "build.zig.zon", patched) catch return false;
     return true;
 }
 
 // ---------------------------------------------------------------------------------------------
 // zts migrate (P0-5)
 // ---------------------------------------------------------------------------------------------
-
-fn sourceFileLess(_: void, a: migrate.SourceFile, b: migrate.SourceFile) bool {
-    return std.mem.lessThan(u8, a.path, b.path);
-}
-
-/// Reads every file under `root` into `arena`, skipping directories and files that cannot be read.
-/// `entry.path` uses `\` on Windows, so paths are normalised to `/` before planning.
-fn collectFiles(io: Io, arena: Allocator, root: []const u8) ![]migrate.SourceFile {
-    const cwd = Io.Dir.cwd();
-    var out: std.ArrayList(migrate.SourceFile) = .empty;
-    const dir = cwd.openDir(io, root, .{ .iterate = true }) catch return &.{};
-    defer dir.close(io);
-
-    var walker = dir.walk(std.heap.page_allocator) catch return &.{};
-    defer walker.deinit();
-    while (true) {
-        const maybe = walker.next(io) catch break;
-        const entry = maybe orelse break;
-        if (entry.kind != .file) continue;
-        const rel = migrate.normalizePath(arena, entry.path) catch continue;
-        if (!migrate.isSafeRelativePath(rel)) continue;
-        const full = try std.fmt.allocPrint(arena, "{s}/{s}", .{ root, rel });
-        const bytes = cwd.readFileAlloc(io, full, arena, .limited(8 * 1024 * 1024)) catch continue;
-        try out.append(arena, .{ .path = rel, .contents = bytes });
-    }
-    const slice = try out.toOwnedSlice(arena);
-    std.mem.sort(migrate.SourceFile, slice, {}, sourceFileLess);
-    return slice;
-}
-
-/// Lists the Rust sources (relative paths only — their contents are never translated).
-fn collectRustFiles(io: Io, arena: Allocator, root: []const u8) ![]const []const u8 {
-    const cwd = Io.Dir.cwd();
-    var out: std.ArrayList([]const u8) = .empty;
-    const dir = cwd.openDir(io, root, .{ .iterate = true }) catch return &.{};
-    defer dir.close(io);
-    var walker = dir.walk(std.heap.page_allocator) catch return &.{};
-    defer walker.deinit();
-    while (true) {
-        const maybe = walker.next(io) catch break;
-        const entry = maybe orelse break;
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.path, ".rs")) continue;
-        try out.append(arena, try migrate.normalizePath(arena, entry.path));
-    }
-    const slice = try out.toOwnedSlice(arena);
-    std.mem.sort([]const u8, slice, {}, struct {
-        fn less(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.less);
-    return slice;
-}
-
-/// `tauri.conf.json` lives directly in `src-tauri/`, or one level down when the caller points at
-/// the Tauri *project root* instead.
-fn findConfigPath(io: Io, arena: Allocator, src: []const u8) ![]const u8 {
-    const cwd = Io.Dir.cwd();
-    const direct = try std.fmt.allocPrint(arena, "{s}/tauri.conf.json", .{src});
-    if (cwd.access(io, direct, .{})) |_| return direct else |_| {}
-    const nested = try std.fmt.allocPrint(arena, "{s}/src-tauri/tauri.conf.json", .{src});
-    if (cwd.access(io, nested, .{})) |_| return nested else |_| {}
-    return error.ConfigNotFound;
-}
 
 fn runMigrate(
     io: Io,
@@ -295,15 +219,17 @@ fn runMigrate(
     opts: args_mod.Migrate,
 ) !u8 {
     const cwd = Io.Dir.cwd();
-    const conf_path = findConfigPath(io, arena, opts.src) catch {
-        printErr(io, "zts migrate: no tauri.conf.json under '{s}' (or '{s}/src-tauri/')\n", .{ opts.src, opts.src });
+    const loaded = safe_fs.readTauriConfigSafe(io, arena, cwd, opts.src, 4 * 1024 * 1024) catch |err| {
+        if (err == error.ConfigNotFound or err == error.FileNotFound) {
+            printErr(io, "zts migrate: no tauri.conf.json under '{s}' (or '{s}/src-tauri/')\n", .{ opts.src, opts.src });
+        } else {
+            printErr(io, "zts migrate: cannot safely read config under '{s}' ({s})\n", .{ opts.src, @errorName(err) });
+        }
         return exit_failure;
     };
-    const config_json = cwd.readFileAlloc(io, conf_path, arena, .limited(4 * 1024 * 1024)) catch {
-        printErr(io, "zts migrate: cannot read {s}\n", .{conf_path});
-        return exit_failure;
-    };
-    const src_root = std.fs.path.dirname(conf_path) orelse opts.src;
+    const conf_path = loaded.conf_path;
+    const src_root = loaded.src_root;
+    const config_json = loaded.config_json;
 
     const cfg = migrate.parseConfig(arena, config_json) catch |err| {
         printErr(io, "zts migrate: {s} is not valid tauri.conf.json ({s})\n", .{ conf_path, @errorName(err) });
@@ -317,17 +243,30 @@ fn runMigrate(
     };
 
     const out_dir = opts.dir orelse try migrate.defaultOutDir(arena, opts.src, name);
-    const frontend_root = try std.fs.path.join(arena, &.{ src_root, cfg.frontend_dist });
-    const capabilities_root = try std.fmt.allocPrint(arena, "{s}/capabilities", .{src_root});
-    const icons_root = try std.fmt.allocPrint(arena, "{s}/icons", .{src_root});
-    const rust_root = try std.fmt.allocPrint(arena, "{s}/src", .{src_root});
+    const max_asset = 8 * 1024 * 1024;
+    const frontend_files = safe_fs.collectFrontendFilesSafe(io, gpa, arena, src_root, cfg.frontend_dist, max_asset) catch |err| {
+        printErr(io, "zts migrate: unsafe frontendDist '{s}' ({s})\n", .{ cfg.frontend_dist, @errorName(err) });
+        return exit_failure;
+    };
+    const capability_files = safe_fs.collectSubdirFilesSafe(io, gpa, arena, src_root, "capabilities", max_asset) catch |err| {
+        printErr(io, "zts migrate: unsafe capabilities directory ({s})\n", .{@errorName(err)});
+        return exit_failure;
+    };
+    const icon_files = safe_fs.collectSubdirFilesSafe(io, gpa, arena, src_root, "icons", max_asset) catch |err| {
+        printErr(io, "zts migrate: unsafe icons directory ({s})\n", .{@errorName(err)});
+        return exit_failure;
+    };
+    const rust_files = safe_fs.collectRustPathsSafe(io, gpa, arena, src_root) catch |err| {
+        printErr(io, "zts migrate: unsafe src directory ({s})\n", .{@errorName(err)});
+        return exit_failure;
+    };
 
     const source = migrate.Source{
         .config_json = config_json,
-        .frontend_files = try collectFiles(io, arena, frontend_root),
-        .capability_files = try collectFiles(io, arena, capabilities_root),
-        .icon_files = try collectFiles(io, arena, icons_root),
-        .rust_files = try collectRustFiles(io, arena, rust_root),
+        .frontend_files = frontend_files,
+        .capability_files = capability_files,
+        .icon_files = icon_files,
+        .rust_files = rust_files,
     };
 
     // Same resolution as `zts init`: a release binary writes `.url`/`.hash` (its baked-in archive),
@@ -366,20 +305,22 @@ fn runMigrate(
         return 0;
     }
 
-    if (cwd.access(io, out_dir, .{})) |_| {
-        if (!opts.force and !try dirIsScaffoldable(io, cwd, out_dir)) {
+    switch (try safe_fs.checkScaffoldTarget(io, gpa, cwd, out_dir, opts.force)) {
+        .ok => {},
+        .exists_non_empty => {
             printErr(io, "zts migrate: '{s}' already has files — pass --force to write into it anyway\n", .{out_dir});
             return exit_failure;
-        }
-    } else |_| {}
-
-    for (planned.files) |file| {
-        const full = try std.fmt.allocPrint(arena, "{s}/{s}", .{ out_dir, file.path });
-        if (std.fs.path.dirname(full)) |parent| {
-            if (parent.len > 0) try cwd.createDirPath(io, parent);
-        }
-        try cwd.writeFile(io, .{ .sub_path = full, .data = file.contents });
+        },
+        .symlink_refused => {
+            printErr(io, "zts migrate: refusing symlink target '{s}'\n", .{out_dir});
+            return exit_failure;
+        },
     }
+
+    safe_fs.writeScaffoldFilesSafe(io, cwd, out_dir, planned.files) catch |err| {
+        printErr(io, "zts migrate: cannot write files into '{s}' ({s})\n", .{ out_dir, @errorName(err) });
+        return exit_failure;
+    };
     printOut(io, "zts: migrated {s} ({d} files, MIGRATION.md is bilingual)\n", .{ out_dir, planned.files.len });
 
     const patched = try patchFingerprintViaBuild(io, gpa, arena, out_dir);
