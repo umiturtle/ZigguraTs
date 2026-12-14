@@ -97,39 +97,60 @@ fn ensureDirComponentNoFollow(io: Io, dir: Io.Dir, comp: []const u8) !Io.Dir {
 
 fn writeFileNoFollow(io: Io, dir: Io.Dir, leaf: []const u8, bytes: []const u8, mode: u32) !void {
     const perms = permissionsFor(mode);
-    if (builtin.os.tag == .windows) {
-        if (dir.statFile(io, leaf, .{ .follow_symlinks = false })) |st| {
-            if (st.kind == .sym_link) return error.SymLinkLoop;
-            if (st.kind == .directory) return error.IsDir;
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
+    if (dir.statFile(io, leaf, .{ .follow_symlinks = false })) |st| {
+        switch (st.kind) {
+            .file => {},
+            .sym_link => return error.SymLinkLoop,
+            .directory => return error.IsDir,
+            else => return error.AccessDenied,
         }
-        var file = try dir.createFile(io, leaf, .{ .read = true, .permissions = perms, .truncate = false });
-        defer file.close(io);
-        const st = file.stat(io) catch return error.AccessDenied;
-        if (st.kind == .sym_link) return error.SymLinkLoop;
-        try verifyWinChildPath(io, dir, file, leaf);
-        try file.setLength(io, 0);
-        try file.writeStreamingAll(io, bytes);
-    } else {
-        var flags: std.posix.O = .{
-            .ACCMODE = .WRONLY,
-            .CREAT = true,
-            .TRUNC = true,
-            .NOFOLLOW = true,
-        };
-        if (@hasField(std.posix.O, "LARGEFILE")) flags.LARGEFILE = true;
-        if (@hasField(std.posix.O, "CLOEXEC")) flags.CLOEXEC = true;
-        const posix_mode: std.posix.mode_t = if (@hasDecl(Io.File.Permissions, "toMode")) perms.toMode() else @intCast(mode);
-        const fd = try std.posix.openat(dir.handle, leaf, flags, posix_mode);
-        var file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
-        defer file.close(io);
-        if (comptime Io.File.Permissions.has_executable_bit) {
-            try file.setPermissions(io, perms);
-        }
-        try file.writeStreamingAll(io, bytes);
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
     }
+
+    var file = if (dir.createFile(io, leaf, .{
+        .read = true,
+        .exclusive = true,
+        .permissions = perms,
+    })) |created| blk: {
+        errdefer created.close(io);
+        if (builtin.os.tag == .windows) {
+            const st = try created.stat(io);
+            if (st.kind == .sym_link) return error.SymLinkLoop;
+            if (st.kind != .file) return error.AccessDenied;
+            try verifyWinChildPath(io, dir, created, leaf);
+        }
+        break :blk created;
+    } else |err| switch (err) {
+        error.PathAlreadyExists => blk: {
+            var existing = try dir.openFile(io, leaf, .{
+                .mode = .read_write,
+                .follow_symlinks = false,
+                .allow_directory = false,
+            });
+            errdefer existing.close(io);
+            const st = try existing.stat(io);
+            switch (st.kind) {
+                .file => {},
+                .sym_link => return error.SymLinkLoop,
+                .directory => return error.IsDir,
+                else => return error.AccessDenied,
+            }
+            if (builtin.os.tag == .windows) {
+                try verifyWinChildPath(io, dir, existing, leaf);
+            }
+            try existing.setLength(io, 0);
+            break :blk existing;
+        },
+        else => return err,
+    };
+    defer file.close(io);
+
+    if (comptime Io.File.Permissions.has_executable_bit) {
+        try file.setPermissions(io, perms);
+    }
+    try file.writeStreamingAll(io, bytes);
 }
 
 fn normalizeWinExtended(buf: []u8, len: usize) []const u8 {
@@ -220,4 +241,98 @@ test "writeNamed creates a package directory (the AppDir shape)" {
     const app_run = try tmp.dir.readFileAlloc(io, "Demo.AppDir/AppRun", alloc, .limited(1024));
     defer alloc.free(app_run);
     try testing.expectEqualStrings("#!/bin/sh\n", app_run);
+}
+
+test "write truncates longer existing file with shorter bytes and updates mode" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const initial = [_]plan.Entry{
+        .{ .path = "bin/tool", .bytes = "very-long-initial-payload-0123456789abcdef", .mode = 0o644 },
+    };
+    try write(io, tmp.dir, .{ .entries = @constCast(&initial) });
+
+    const shorter_exec = [_]plan.Entry{
+        .{ .path = "bin/tool", .bytes = "short", .mode = 0o755 },
+    };
+    try write(io, tmp.dir, .{ .entries = @constCast(&shorter_exec) });
+
+    const after_exec = try tmp.dir.readFileAlloc(io, "bin/tool", alloc, .limited(1024));
+    defer alloc.free(after_exec);
+    try testing.expectEqualStrings("short", after_exec);
+
+    if (comptime builtin.os.tag != .windows) {
+        const st_exec = try tmp.dir.statFile(io, "bin/tool", .{});
+        try testing.expect(@as(u32, @intCast(st_exec.permissions.toMode())) & 0o111 != 0);
+    }
+
+    const shorter_plain = [_]plan.Entry{
+        .{ .path = "bin/tool", .bytes = "x", .mode = 0o644 },
+    };
+    try write(io, tmp.dir, .{ .entries = @constCast(&shorter_plain) });
+
+    const after_plain = try tmp.dir.readFileAlloc(io, "bin/tool", alloc, .limited(1024));
+    defer alloc.free(after_plain);
+    try testing.expectEqualStrings("x", after_plain);
+
+    if (comptime builtin.os.tag != .windows) {
+        const st_plain = try tmp.dir.statFile(io, "bin/tool", .{});
+        try testing.expect(@as(u32, @intCast(st_plain.permissions.toMode())) & 0o111 == 0);
+    }
+}
+
+test "write rejects pre-existing symlink leaf without touching valid or dangling target" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "pkg", .default_dir);
+    try tmp.dir.createDir(io, "outside", .default_dir);
+
+    var pkg_dir = try tmp.dir.openDir(io, "pkg", .{ .iterate = true });
+    defer pkg_dir.close(io);
+
+    const target = try tmp.dir.createFile(io, "outside/target.txt", .{});
+    try target.writeStreamingAll(io, "untouched-target");
+    target.close(io);
+
+    const valid_ok = blk: {
+        tmp.dir.symLink(io, "../outside/target.txt", "pkg/valid_leaf", .{}) catch |err| switch (err) {
+            error.AccessDenied, error.PermissionDenied => break :blk false,
+            else => return err,
+        };
+        break :blk true;
+    };
+    if (valid_ok) {
+        try testing.expectEqual(Io.File.Kind.file, (try pkg_dir.statFile(io, "valid_leaf", .{})).kind);
+        const entry = [_]plan.Entry{.{ .path = "valid_leaf", .bytes = "pwnd", .mode = 0o644 }};
+        try testing.expectError(error.SymLinkLoop, write(io, pkg_dir, .{ .entries = @constCast(&entry) }));
+
+        const kept = try tmp.dir.readFileAlloc(io, "outside/target.txt", alloc, .limited(64));
+        defer alloc.free(kept);
+        try testing.expectEqualStrings("untouched-target", kept);
+
+        const link_st = try pkg_dir.statFile(io, "valid_leaf", .{ .follow_symlinks = false });
+        try testing.expectEqual(Io.File.Kind.sym_link, link_st.kind);
+    }
+
+    const dangling_ok = blk: {
+        tmp.dir.symLink(io, "../outside/missing.txt", "pkg/dangling_leaf", .{}) catch |err| switch (err) {
+            error.AccessDenied, error.PermissionDenied => break :blk false,
+            else => return err,
+        };
+        break :blk true;
+    };
+    if (dangling_ok) {
+        const entry = [_]plan.Entry{.{ .path = "dangling_leaf", .bytes = "pwnd", .mode = 0o644 }};
+        try testing.expectError(error.SymLinkLoop, write(io, pkg_dir, .{ .entries = @constCast(&entry) }));
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "outside/missing.txt", .{}));
+
+        const link_st = try pkg_dir.statFile(io, "dangling_leaf", .{ .follow_symlinks = false });
+        try testing.expectEqual(Io.File.Kind.sym_link, link_st.kind);
+    }
 }

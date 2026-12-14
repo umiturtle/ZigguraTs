@@ -302,3 +302,122 @@ test "Item #16: build scans .htm and case-insensitive .HTML/.HTM extensions for 
     try testing.expect(containsHash(out.csp_hashes, hb));
     try testing.expect(containsHash(out.csp_hashes, hc));
 }
+
+test "M3: inlineCspHashes handles stray apostrophes, unquoted quotes, unclosed quote attr fallback, and quoted > after =" {
+    // 1. Stray apostrophe after `<y` without `=` must not open a quoted attribute.
+    {
+        const html = "<p>x<y and it's fine</p><script>real()</script>";
+        const hashes = try assets.inlineCspHashes(testing.allocator, html);
+        defer freeHashes(hashes);
+        const h = try assets.cspHashOf(testing.allocator, "real()");
+        defer testing.allocator.free(h);
+        try testing.expectEqual(@as(usize, 1), hashes.len);
+        try testing.expect(containsHash(hashes, h));
+    }
+
+    // 2. Unquoted attribute value containing `'` / `"` stays unquoted until whitespace/`>`.
+    {
+        const html = "<div data-x=foo'bar data-y=baz\"qux><script>unquotedOk()</script></div>";
+        const hashes = try assets.inlineCspHashes(testing.allocator, html);
+        defer freeHashes(hashes);
+        const h = try assets.cspHashOf(testing.allocator, "unquotedOk()");
+        defer testing.allocator.free(h);
+        try testing.expectEqual(@as(usize, 1), hashes.len);
+        try testing.expect(containsHash(hashes, h));
+    }
+
+    // 3. Unclosed quote inside a likely tag falls back to `lt + 1` rather than aborting scan.
+    {
+        const html = "<p>x<y attr=\"unclosed</p><script>recovered()</script>";
+        const hashes = try assets.inlineCspHashes(testing.allocator, html);
+        defer freeHashes(hashes);
+        const h = try assets.cspHashOf(testing.allocator, "recovered()");
+        defer testing.allocator.free(h);
+        try testing.expectEqual(@as(usize, 1), hashes.len);
+        try testing.expect(containsHash(hashes, h));
+    }
+
+    // 4. Quoted `>` after `=` (with optional whitespace) keeps attributes sealed until matching quote.
+    {
+        const html =
+            \\<div data-a = "1 > <script>poison1()</script> 2" data-b = 'x > <style>p{}</style> y'></div>
+            \\<script data-c = "a > b">quotedDoubleEq()</script>
+            \\<script data-d = 'a > b'>quotedSingleEq()</script>
+        ;
+        const hashes = try assets.inlineCspHashes(testing.allocator, html);
+        defer freeHashes(hashes);
+        const h1 = try assets.cspHashOf(testing.allocator, "quotedDoubleEq()");
+        defer testing.allocator.free(h1);
+        const h2 = try assets.cspHashOf(testing.allocator, "quotedSingleEq()");
+        defer testing.allocator.free(h2);
+        try testing.expectEqual(@as(usize, 2), hashes.len);
+        try testing.expect(containsHash(hashes, h1));
+        try testing.expect(containsHash(hashes, h2));
+    }
+}
+
+test "M3: inlineCspHashes breaks on unclosed script/style/plaintext and skips RCDATA/RAWTEXT elements" {
+    // 1. Unclosed `<script src="...">` never falls through to inner or following tags.
+    {
+        const h_src_nested = try assets.inlineCspHashes(testing.allocator, "<script src=\"app.js\"><script>evil()</script>");
+        defer freeHashes(h_src_nested);
+        try testing.expectEqual(@as(usize, 0), h_src_nested.len);
+
+        const h_src_unclosed = try assets.inlineCspHashes(testing.allocator, "<script src=\"app.js\"><style>evil{}</style>");
+        defer freeHashes(h_src_unclosed);
+        try testing.expectEqual(@as(usize, 0), h_src_unclosed.len);
+    }
+
+    // 2. Unclosed `<style>` breaks to EOF without hashing subsequent tags.
+    {
+        const hashes = try assets.inlineCspHashes(testing.allocator, "<style>body{color:red}<script>evil()</script>");
+        defer freeHashes(hashes);
+        try testing.expectEqual(@as(usize, 0), hashes.len);
+    }
+
+    // 3. `<plaintext>` consumes everything to EOF.
+    {
+        const hashes = try assets.inlineCspHashes(testing.allocator, "<script>before()</script><plaintext><script>evil()</script><style>evil{}</style>");
+        defer freeHashes(hashes);
+        const h = try assets.cspHashOf(testing.allocator, "before()");
+        defer testing.allocator.free(h);
+        try testing.expectEqual(@as(usize, 1), hashes.len);
+        try testing.expect(containsHash(hashes, h));
+    }
+
+    // 4. All RCDATA/RAWTEXT elements skip inner `<script>` / `<style>`, resume after closing tag, and break if unclosed.
+    const raw_tags = [_][]const u8{
+        "textarea",
+        "title",
+        "xmp",
+        "iframe",
+        "noembed",
+        "noframes",
+        "noscript",
+    };
+    for (raw_tags) |tag| {
+        const closed_html = try std.fmt.allocPrint(
+            testing.allocator,
+            "<{s} data-x=\"a > b\"><script>poison()</script><style>p{{}}</style></{s}><script>after()</script>",
+            .{ tag, tag },
+        );
+        defer testing.allocator.free(closed_html);
+
+        const closed_hashes = try assets.inlineCspHashes(testing.allocator, closed_html);
+        defer freeHashes(closed_hashes);
+        const h_after = try assets.cspHashOf(testing.allocator, "after()");
+        defer testing.allocator.free(h_after);
+        try testing.expectEqual(@as(usize, 1), closed_hashes.len);
+        try testing.expect(containsHash(closed_hashes, h_after));
+
+        const unclosed_html = try std.fmt.allocPrint(
+            testing.allocator,
+            "<{s}><script>poison()</script>",
+            .{tag},
+        );
+        defer testing.allocator.free(unclosed_html);
+        const unclosed_hashes = try assets.inlineCspHashes(testing.allocator, unclosed_html);
+        defer freeHashes(unclosed_hashes);
+        try testing.expectEqual(@as(usize, 0), unclosed_hashes.len);
+    }
+}

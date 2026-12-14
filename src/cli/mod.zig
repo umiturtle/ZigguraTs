@@ -28,11 +28,11 @@ test {
     _ = check_server;
     _ = project;
     _ = safe_fs;
+    _ = @import("safe_fs_test.zig");
     _ = template;
 }
 
 const std = @import("std");
-const builtin = @import("builtin");
 const Io = std.Io;
 const testing = std.testing;
 
@@ -102,8 +102,8 @@ test "DevServer enforces Host validation, canonical symlink containment, and Slo
         try testing.expect(std.mem.find(u8, resp, " 403 ") != null);
     }
 
-    // Slowloris stalled client times out on POSIX without starving subsequent requests.
-    if (comptime builtin.os.tag != .windows) {
+    // Slowloris stalled client times out across POSIX and Windows without starving subsequent requests.
+    {
         const addr = try Io.net.IpAddress.parse("127.0.0.1", port);
         const slow = try addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
         defer slow.close(io);
@@ -135,4 +135,34 @@ test "DevServer enforces Host validation, canonical symlink containment, and Slo
     defer testing.allocator.free(leak_resp);
     try testing.expect(std.mem.find(u8, leak_resp, " 200 ") == null);
     try testing.expect(std.mem.find(u8, leak_resp, "SECRET_LEAK") == null);
+}
+
+test "P1 regression: clean URL /docs resolves docs/index.html with text/html MIME and live-reload script" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(testing.io, "docs");
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "docs/index.html",
+        .data = "<!doctype html><html><body><h1>Docs</h1></body></html>",
+    });
+
+    const root_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer testing.allocator.free(root_path);
+    var server = try devserver.DevServer.start(testing.allocator, testing.io, root_path, "127.0.0.1", 0);
+    defer server.deinit();
+
+    const req = try std.fmt.allocPrint(testing.allocator, "GET /docs HTTP/1.1\r\nhost: localhost:{d}\r\nconnection: close\r\n\r\n", .{server.port()});
+    defer testing.allocator.free(req);
+    const raw = try sendRawHttp(testing.allocator, server.port(), req);
+    defer testing.allocator.free(raw);
+
+    const split = std.mem.find(u8, raw, "\r\n\r\n") orelse return error.InvalidHttpResponse;
+    const head = raw[0..split];
+    const body = raw[split + 4 ..];
+
+    try testing.expect(std.mem.find(u8, head, " 200 ") != null);
+    try testing.expect(std.mem.find(u8, head, "text/html") != null);
+    try testing.expect(std.mem.find(u8, body, "<h1>Docs</h1>") != null);
+    try testing.expect(std.mem.find(u8, body, "data-zts-dev") != null);
 }

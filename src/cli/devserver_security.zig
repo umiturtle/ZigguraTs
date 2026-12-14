@@ -8,9 +8,12 @@
 //! 2. **Canonical Path Containment (`readAssetSafe`)**: Resolves the canonical path of both `web/`
 //!    and the opened target file (`file.realPath`) before reading any bytes, blocking symlink escapes
 //!    out of `web/`.
-//! 3. **Slowloris Defense (`TimeoutStreamReader` / `TimeoutStreamWriter`)**: Enforces absolute
-//!    monotonic deadlines on every accepted socket using Pure Zig `std.Io` / `io.operateTimeout`
-//!    (`link_libc = false`, cross-platform across Linux, macOS, and Windows).
+//! 3. **Slowloris Defense (`TimeoutStreamReader` / `TimeoutStreamWriter` / `WindowsDeadlineWatchdog`)**:
+//!    Enforces absolute monotonic read and write deadlines in Pure Zig (`link_libc = false`):
+//!    on POSIX targets (Linux / macOS) via `io.operateTimeout` (failing closed on
+//!    `error.ConcurrencyUnavailable`), and on Windows via `WindowsDeadlineWatchdog` (`Io.Mutex` +
+//!    `Io.Condition.waitTimeout`, zero-polling single-slot) triggering `abortiveDisconnect`
+//!    (`AFD.PARTIAL_DISCONNECT` `ABORTIVE`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -226,6 +229,7 @@ pub const TimeoutStreamReader = struct {
 
     fn streamImpl(io_r: *Io.Reader, io_w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
         const dest = limit.slice(try io_w.writableSliceGreedy(1));
+        if (dest.len == 0) return 0;
         var data: [1][]u8 = .{dest};
         const n = try readVec(io_r, &data);
         io_w.advance(n);
@@ -252,15 +256,9 @@ pub const TimeoutStreamReader = struct {
                     return error.ReadFailed;
                 }
                 if (comptime builtin.os.tag != .windows) {
-                    break :blk io.operateTimeout(op, .{ .deadline = deadline }) catch |err| switch (err) {
-                        error.ConcurrencyUnavailable => io.operate(op) catch |op_err| {
-                            r.err = op_err;
-                            return error.ReadFailed;
-                        },
-                        else => {
-                            r.err = err;
-                            return error.ReadFailed;
-                        },
+                    break :blk io.operateTimeout(op, .{ .deadline = deadline }) catch |err| {
+                        r.err = err;
+                        return error.ReadFailed;
                     };
                 }
             }
@@ -340,15 +338,9 @@ pub const TimeoutStreamWriter = struct {
                     return error.WriteFailed;
                 }
                 if (comptime builtin.os.tag != .windows) {
-                    break :blk io.operateTimeout(op, .{ .deadline = deadline }) catch |err| switch (err) {
-                        error.ConcurrencyUnavailable => io.operate(op) catch |op_err| {
-                            w.err = op_err;
-                            return error.WriteFailed;
-                        },
-                        else => {
-                            w.err = err;
-                            return error.WriteFailed;
-                        },
+                    break :blk io.operateTimeout(op, .{ .deadline = deadline }) catch |err| {
+                        w.err = err;
+                        return error.WriteFailed;
                     };
                 }
             }
@@ -365,6 +357,146 @@ pub const TimeoutStreamWriter = struct {
         return io_w.consume(n);
     }
 };
+
+/// Forces an immediate abortive disconnect (`AFD.PARTIAL_DISCONNECT` with `ABORTIVE = true` on
+/// Windows, falling back to `stream.shutdown(io, .both)`) so blocking Windows socket I/O wakes
+/// immediately when a deadline expires or the server stops.
+pub fn abortiveDisconnect(io: Io, stream: Io.net.Stream) void {
+    if (comptime builtin.os.tag == .windows) {
+        const info: std.os.windows.AFD.PARTIAL_DISCONNECT_INFO = .{
+            .DisconnectMode = .{ .SEND = true, .RECEIVE = true, .ABORTIVE = true },
+            .Timeout = -1,
+        };
+        _ = io.operate(.{ .device_io_control = .{
+            .file = .{ .handle = stream.socket.handle, .flags = .{ .nonblocking = false } },
+            .code = std.os.windows.IOCTL.AFD.PARTIAL_DISCONNECT,
+            .in = std.mem.asBytes(&info),
+        } }) catch {
+            stream.shutdown(io, .both) catch {};
+        };
+    } else {
+        stream.shutdown(io, .both) catch {};
+    }
+}
+
+const WindowsWatchdogImpl = struct {
+    io: Io = undefined,
+    mu: Io.Mutex = .init,
+    cond: Io.Condition = .init,
+    done_cond: Io.Condition = .init,
+    thread: std.Thread = undefined,
+    started: bool = false,
+    stopping: bool = false,
+    stream: ?Io.net.Stream = null,
+    deadline_ns: i96 = 0,
+    in_flight: u32 = 0,
+
+    pub fn init(self: *WindowsWatchdogImpl, io: Io) !void {
+        self.io = io;
+        self.stopping = false;
+        self.stream = null;
+        self.deadline_ns = 0;
+        self.in_flight = 0;
+        self.thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, loop, .{self});
+        self.started = true;
+    }
+
+    pub fn deinit(self: *WindowsWatchdogImpl) void {
+        if (!self.started) return;
+        self.mu.lockUncancelable(self.io);
+        self.stopping = true;
+        self.cond.broadcast(self.io);
+        self.mu.unlock(self.io);
+        self.thread.join();
+        self.started = false;
+    }
+
+    pub fn arm(self: *WindowsWatchdogImpl, stream: Io.net.Stream, deadline: ?Io.Clock.Timestamp) void {
+        self.mu.lockUncancelable(self.io);
+        if (self.stopping) {
+            self.stream = null;
+            self.deadline_ns = 0;
+            self.mu.unlock(self.io);
+            abortiveDisconnect(self.io, stream);
+            return;
+        }
+        self.stream = stream;
+        self.deadline_ns = if (deadline) |d| d.raw.nanoseconds else 0;
+        self.cond.signal(self.io);
+        self.mu.unlock(self.io);
+    }
+
+    pub fn disarm(self: *WindowsWatchdogImpl) void {
+        self.mu.lockUncancelable(self.io);
+        self.stream = null;
+        self.deadline_ns = 0;
+        while (self.in_flight > 0) {
+            self.done_cond.waitUncancelable(self.io, &self.mu);
+        }
+        self.mu.unlock(self.io);
+    }
+
+    pub fn abortActive(self: *WindowsWatchdogImpl) void {
+        self.mu.lockUncancelable(self.io);
+        self.stopping = true;
+        const maybe_stream = self.stream;
+        self.stream = null;
+        self.deadline_ns = 0;
+        if (maybe_stream != null) self.in_flight += 1;
+        self.cond.broadcast(self.io);
+        self.mu.unlock(self.io);
+
+        if (maybe_stream) |stream| {
+            abortiveDisconnect(self.io, stream);
+            self.mu.lockUncancelable(self.io);
+            self.in_flight -= 1;
+            if (self.in_flight == 0) self.done_cond.broadcast(self.io);
+            self.mu.unlock(self.io);
+        }
+    }
+
+    fn loop(self: *WindowsWatchdogImpl) void {
+        const io = self.io;
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+
+        while (!self.stopping) {
+            if (self.stream) |stream| {
+                const d = self.deadline_ns;
+                if (d > 0) {
+                    const now_ns = Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
+                    if (d <= now_ns) {
+                        self.deadline_ns = 0;
+                        self.in_flight += 1;
+                        self.mu.unlock(io);
+                        abortiveDisconnect(io, stream);
+                        self.mu.lockUncancelable(io);
+                        self.in_flight -= 1;
+                        if (self.in_flight == 0) self.done_cond.broadcast(io);
+                        continue;
+                    }
+                    self.cond.waitTimeout(io, &self.mu, .{
+                        .deadline = .{ .raw = .{ .nanoseconds = d }, .clock = .awake },
+                    }) catch {};
+                    continue;
+                }
+            }
+            self.cond.waitUncancelable(io, &self.mu);
+        }
+    }
+};
+
+const NoopWatchdog = struct {
+    pub fn init(_: *@This(), _: Io) !void {}
+    pub fn deinit(_: *@This()) void {}
+    pub fn arm(_: *@This(), _: Io.net.Stream, _: ?Io.Clock.Timestamp) void {}
+    pub fn disarm(_: *@This()) void {}
+    pub fn abortActive(_: *@This()) void {}
+};
+
+/// Zero-polling single-slot deadline watchdog for Windows (no-op on POSIX where `operateTimeout`
+/// natively enforces socket deadlines).
+pub const WindowsDeadlineWatchdog = if (builtin.os.tag == .windows) WindowsWatchdogImpl else NoopWatchdog;
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -522,4 +654,17 @@ test "TimeoutStreamReader and TimeoutStreamWriter fail immediately when deadline
     try writer.interface.writeAll("hello");
     try testing.expectError(error.WriteFailed, writer.interface.flush());
     try testing.expectEqual(@as(?TimeoutStreamWriter.Error, error.Timeout), writer.err);
+}
+
+test "TimeoutStreamReader.streamImpl handles Io.Limit.nothing without panicking" {
+    const dummy_stream: Io.net.Stream = .{ .socket = .{
+        .handle = undefined,
+        .address = .{ .ip4 = .loopback(0) },
+    } };
+    var rbuf: [64]u8 = undefined;
+    var reader = TimeoutStreamReader.init(dummy_stream, testing.io, &rbuf);
+    var out_buf: [16]u8 = undefined;
+    var out_w = Io.Writer.fixed(&out_buf);
+    try testing.expectEqual(@as(usize, 0), try reader.interface.vtable.stream(&reader.interface, &out_w, .nothing));
+    try testing.expectEqual(@as(usize, 0), try reader.interface.stream(&out_w, .nothing));
 }

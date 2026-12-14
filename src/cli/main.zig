@@ -244,7 +244,7 @@ fn runMigrate(
 
     const out_dir = opts.dir orelse try migrate.defaultOutDir(arena, opts.src, name);
     const max_asset = 8 * 1024 * 1024;
-    const frontend_files = safe_fs.collectFrontendFilesSafe(io, gpa, arena, src_root, cfg.frontend_dist, max_asset) catch |err| {
+    const frontend_files = safe_fs.collectFrontendFilesSafe(io, gpa, arena, src_root, cfg.frontend_dist, loaded.config_in_src_tauri, max_asset) catch |err| {
         printErr(io, "zts migrate: unsafe frontendDist '{s}' ({s})\n", .{ cfg.frontend_dist, @errorName(err) });
         return exit_failure;
     };
@@ -286,6 +286,7 @@ fn runMigrate(
         .zts_hash = if (release) |r| r.hash else null,
         .src = opts.src,
         .out_dir = out_dir,
+        .config_in_src_tauri = loaded.config_in_src_tauri,
     }) catch |err| {
         printErr(io, "zts migrate: planning failed ({s})\n", .{@errorName(err)});
         return exit_failure;
@@ -726,7 +727,10 @@ fn packageAll(
 
     // Depends is only used by `.deb` control files on ELF binaries.
     if (detected.format == .elf and std.mem.indexOfScalar(bundler.Format, formats, .deb) != null) {
-        app = app.withDepends(try bundler.app.runtimeDependencies(arena, binary));
+        app = app.withDepends(try bundler.app.runtimeDependencies(arena, binary)) catch |err| {
+            printErr(io, "zts package: {s}: {s}\n", .{ @errorName(err), describeAppError(err) });
+            return error.Reported;
+        };
     }
 
     const icon_png = try readOptional(io, arena, opts.icon);
@@ -775,7 +779,7 @@ fn packageAll(
     printOut(io, "zts: packaged {d} artifact(s) into {s}\n", .{ formats.len, out_dir });
 }
 
-fn describeAppError(err: bundler.app.InitError) []const u8 {
+fn describeAppError(err: bundler.app.RenderError) []const u8 {
     return switch (err) {
         error.EmptyName => "the name is empty",
         error.InvalidName => "names are [a-z][a-z0-9_-]*",
@@ -784,6 +788,7 @@ fn describeAppError(err: bundler.app.InitError) []const u8 {
         error.InvalidIdentifier => "the identifier must be reverse-DNS (com.example.demo)",
         error.EmptyMaintainer => "pass --maintainer \"Name <email>\"",
         error.EmptyDescription => "pass --description",
+        error.InvalidMetadata => "metadata contains invalid control characters",
         error.OutOfMemory => "out of memory",
     };
 }

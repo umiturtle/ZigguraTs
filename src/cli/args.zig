@@ -346,7 +346,7 @@ pub const usage_text =
     \\
     \\dev options:
     \\  --dir <path>        Project directory                 (default ".")
-    \\  --host <addr>       Bind address                      (default "127.0.0.1")
+    \\  --host <addr>       Bind address (loopback Host only) (default "127.0.0.1")
     \\  --port <n>          HTTP port                         (default 5173)
     \\  --browser           Open the system browser once the server is up
     \\

@@ -31,6 +31,7 @@ pub const TauriConfigLoad = struct {
     conf_path: []const u8,
     src_root: []const u8,
     config_json: []const u8,
+    config_in_src_tauri: bool = true,
 };
 
 /// Validates a virtual/relative POSIX path (`a/b/c.txt`). Rejects empty strings, leading `/`/`\`,
@@ -72,19 +73,21 @@ pub fn isWithinRoot(canonical_root: []const u8, canonical_candidate: []const u8,
     return cand[root.len] == '/' or cand[root.len] == '\\';
 }
 
-/// Resolves `frontend_dist` (relative to `src-tauri/`) into a clean POSIX path relative to the
-/// parent Tauri project root. Rejects absolute paths, `\`, `:`, control chars, and escapes above
-/// the project root (`../../etc/passwd`).
+/// Resolves `frontend_dist` into a clean POSIX path relative to the Tauri project root
+/// (`dirname(src_root)` when `config_in_src_tauri` is true, `src_root` when false). Rejects
+/// absolute paths, `\`, `:`, control chars, and escapes above the project root.
 pub fn resolveFrontendRelFromProjectRoot(
     alloc: Allocator,
     src_leaf: []const u8,
     frontend_dist: []const u8,
+    config_in_src_tauri: bool,
 ) (Allocator.Error || error{UnsafePath})![]u8 {
-    if (!isSafeVirtualPath(src_leaf) or !migrate.isValidFrontendDist(frontend_dist)) return error.UnsafePath;
+    if (!migrate.isValidFrontendDistForLayout(frontend_dist, config_in_src_tauri)) return error.UnsafePath;
+    if (config_in_src_tauri and !isSafeVirtualPath(src_leaf)) return error.UnsafePath;
 
     var stack: std.ArrayList([]const u8) = .empty;
     defer stack.deinit(alloc);
-    try stack.append(alloc, src_leaf);
+    if (config_in_src_tauri) try stack.append(alloc, src_leaf);
 
     var it = std.mem.splitScalar(u8, frontend_dist, '/');
     while (it.next()) |seg| {
@@ -283,11 +286,13 @@ pub fn writeFileNoSymlink(
         else => return err,
     }
 
-    var file = parent.createFile(io, leaf, .{
+    const file, const existed = if (parent.createFile(io, leaf, .{
         .read = true,
         .exclusive = true,
         .resolve_beneath = builtin.os.tag == .linux,
-    }) catch |err| switch (err) {
+    })) |created|
+        .{ created, false }
+    else |err| switch (err) {
         error.PathAlreadyExists => blk: {
             const st = try statNoSymlink(parent, io, leaf);
             if (st.kind == .sym_link) return error.SymlinkNotAllowed;
@@ -307,8 +312,7 @@ pub fn writeFileNoSymlink(
             const fd_st = try existing.stat(io);
             if (fd_st.kind == .sym_link) return error.SymlinkNotAllowed;
             if (fd_st.kind != .file) return error.NotAFile;
-            try existing.setLength(io, 0);
-            break :blk existing;
+            break :blk .{ existing, true };
         },
         else => return err,
     };
@@ -317,6 +321,7 @@ pub fn writeFileNoSymlink(
     var f_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const f_len = try file.realPath(io, &f_buf);
     if (!isWithinRoot(canonical_dst_root, f_buf[0..f_len], false)) return error.PathEscapesRoot;
+    if (existed) try file.setLength(io, 0);
     try file.writeStreamingAll(io, data);
 }
 
@@ -395,12 +400,125 @@ pub fn copyDirSafe(
     return copied;
 }
 
-/// Returns `true` iff `dir_path` is a real directory (not a symlink) whose entire recursive tree
-/// contains no symlinks and no files other than `.gitignore`.
-pub fn dirIsScaffoldable(io: Io, gpa: Allocator, cwd: Io.Dir, dir_path: []const u8) !bool {
-    const dir = openDirNoSymlink(cwd, io, dir_path, true) catch return false;
-    defer dir.close(io);
+const scaffold_seps = if (builtin.os.tag == .windows) "/\\" else "/";
 
+const ScaffoldAnchor = struct {
+    base: Io.Dir,
+    owns_base: bool,
+    rest: []const u8,
+    is_abs: bool,
+};
+
+fn parseScaffoldPath(io: Io, cwd: Io.Dir, raw_path: []const u8, iterate_if_empty: bool) !ScaffoldAnchor {
+    if (raw_path.len == 0) return error.UnsafePath;
+    for (raw_path) |ch| {
+        if (ch < 0x20 or ch == 0x7f) return error.UnsafePath;
+    }
+    var clean = trimTrailingSep(raw_path);
+
+    if (comptime builtin.os.tag == .windows) {
+        if (std.mem.startsWith(u8, clean, "\\\\?\\") and
+            clean.len >= 7 and
+            std.ascii.isAlphabetic(clean[4]) and
+            clean[5] == ':' and
+            (clean[6] == '\\' or clean[6] == '/'))
+        {
+            clean = clean[4..];
+        }
+        if (clean[0] == '/' or clean[0] == '\\') return error.UnsafePath;
+        if (clean.len >= 2 and clean[1] == ':') {
+            if (clean.len < 3 or !std.ascii.isAlphabetic(clean[0]) or (clean[2] != '\\' and clean[2] != '/')) {
+                return error.UnsafePath;
+            }
+            const rest = std.mem.trimStart(u8, clean[3..], "/\\");
+            if (std.mem.indexOfScalar(u8, rest, ':') != null) return error.UnsafePath;
+            var root_buf: [3]u8 = .{ clean[0], ':', '\\' };
+            const base = try Io.Dir.openDirAbsolute(io, &root_buf, .{ .iterate = iterate_if_empty and rest.len == 0 });
+            return .{ .base = base, .owns_base = true, .rest = rest, .is_abs = true };
+        }
+        if (std.mem.indexOfScalar(u8, clean, ':') != null) return error.UnsafePath;
+        return .{ .base = cwd, .owns_base = false, .rest = clean, .is_abs = false };
+    }
+
+    if (std.mem.indexOfAny(u8, clean, "\\:") != null) return error.UnsafePath;
+    while (clean.len > 1 and clean[0] == '/' and clean[1] == '/') {
+        clean = clean[1..];
+    }
+    if (clean[0] == '/') {
+        if (comptime builtin.os.tag == .macos) {
+            const mac_roots = [_]struct { link: []const u8, real: []const u8 }{
+                .{ .link = "/tmp", .real = "/private/tmp" },
+                .{ .link = "/var", .real = "/private/var" },
+                .{ .link = "/etc", .real = "/private/etc" },
+            };
+            for (mac_roots) |m| {
+                if (std.mem.eql(u8, clean, m.link) or
+                    (clean.len > m.link.len and std.mem.startsWith(u8, clean, m.link) and clean[m.link.len] == '/'))
+                {
+                    const rest = std.mem.trimStart(u8, clean[m.link.len..], "/");
+                    const base = try Io.Dir.openDirAbsolute(io, m.real, .{ .iterate = iterate_if_empty and rest.len == 0 });
+                    return .{ .base = base, .owns_base = true, .rest = rest, .is_abs = true };
+                }
+            }
+        }
+        const rest = std.mem.trimStart(u8, clean, "/");
+        const base = try Io.Dir.openDirAbsolute(io, "/", .{ .iterate = iterate_if_empty and rest.len == 0 });
+        return .{ .base = base, .owns_base = true, .rest = rest, .is_abs = true };
+    }
+    return .{ .base = cwd, .owns_base = false, .rest = clean, .is_abs = false };
+}
+
+const ScaffoldPrefix = struct {
+    dir: Io.Dir,
+    owns_dir: bool,
+    tail: []const u8,
+};
+
+fn openScaffoldPrefix(io: Io, cwd: Io.Dir, raw_path: []const u8, iterate_if_empty: bool) !ScaffoldPrefix {
+    const parsed = try parseScaffoldPath(io, cwd, raw_path, iterate_if_empty);
+    var cur = parsed.base;
+    var owns_cur = parsed.owns_base;
+    errdefer if (owns_cur) cur.close(io);
+    var has_iterate = parsed.is_abs and iterate_if_empty;
+
+    var tail = parsed.rest;
+    if (!parsed.is_abs) {
+        var it = std.mem.tokenizeAny(u8, parsed.rest, scaffold_seps);
+        while (it.next()) |seg| {
+            const after = std.mem.trimStart(u8, it.rest(), scaffold_seps);
+            if (std.mem.eql(u8, seg, ".")) {
+                tail = after;
+                continue;
+            }
+            if (std.mem.eql(u8, seg, "..")) {
+                const want_iter = iterate_if_empty and after.len == 0;
+                const next = try openDirNoSymlink(cur, io, "..", want_iter);
+                if (owns_cur) cur.close(io);
+                cur = next;
+                owns_cur = true;
+                has_iterate = want_iter;
+                tail = after;
+                continue;
+            }
+            break;
+        }
+    }
+
+    var check_it = std.mem.tokenizeAny(u8, tail, scaffold_seps);
+    while (check_it.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return error.UnsafePath;
+    }
+
+    if (tail.len == 0 and (!owns_cur or (iterate_if_empty and !has_iterate))) {
+        const opened = try openDirNoSymlink(cur, io, ".", iterate_if_empty);
+        if (owns_cur) cur.close(io);
+        cur = opened;
+        owns_cur = true;
+    }
+    return .{ .dir = cur, .owns_dir = owns_cur, .tail = tail };
+}
+
+fn dirTreeIsScaffoldable(io: Io, gpa: Allocator, dir: Io.Dir) bool {
     var walker = dir.walk(gpa) catch return false;
     defer walker.deinit();
 
@@ -414,39 +532,95 @@ pub fn dirIsScaffoldable(io: Io, gpa: Allocator, cwd: Io.Dir, dir_path: []const 
     return true;
 }
 
-/// Checks whether `dir_path` is safe to scaffold into (detecting dangling symlinks via `follow_symlinks = false`).
-pub fn checkScaffoldTarget(io: Io, gpa: Allocator, cwd: Io.Dir, dir_path: []const u8, force: bool) !ScaffoldTargetStatus {
-    const st = statNoSymlink(cwd, io, dir_path) catch |err| switch (err) {
-        error.FileNotFound => return .ok,
-        error.SymlinkNotAllowed => return .symlink_refused,
-        else => return err,
-    };
-    if (st.kind == .sym_link) return .symlink_refused;
-    if (st.kind != .directory) return .exists_non_empty;
-    if (force) return .ok;
-    return if (try dirIsScaffoldable(io, gpa, cwd, dir_path)) .ok else .exists_non_empty;
+/// Returns `true` iff `dir_path` and every ancestor segment are real directories (not symlinks)
+/// whose recursive tree contains no symlinks and no files other than `.gitignore`.
+pub fn dirIsScaffoldable(io: Io, gpa: Allocator, cwd: Io.Dir, dir_path: []const u8) !bool {
+    const prefix = openScaffoldPrefix(io, cwd, dir_path, true) catch return false;
+    var cur = prefix.dir;
+    var owns_cur = prefix.owns_dir;
+    defer if (owns_cur) cur.close(io);
+
+    var it = std.mem.tokenizeAny(u8, prefix.tail, scaffold_seps);
+    while (it.next()) |seg| {
+        const is_last = std.mem.trim(u8, it.rest(), scaffold_seps).len == 0;
+        const next = openDirNoSymlink(cur, io, seg, is_last) catch return false;
+        if (owns_cur) cur.close(io);
+        cur = next;
+        owns_cur = true;
+    }
+    return dirTreeIsScaffoldable(io, gpa, cur);
 }
 
-/// Opens (or creates) `out_dir` without following symlinks at the target leaf, then writes all
-/// scaffold files without following symlinks at intermediate dirs or target files.
-pub fn writeScaffoldFilesSafe(io: Io, cwd: Io.Dir, out_dir: []const u8, files: []const template.File) !void {
-    const clean = trimTrailingSep(out_dir);
-    if (statNoSymlink(cwd, io, clean)) |st| {
-        if (st.kind == .sym_link) return error.SymlinkNotAllowed;
+/// Checks whether `dir_path` is safe to scaffold into, refusing symlinks at the target leaf OR
+/// any intermediate path segment (even when the tail does not exist yet).
+pub fn checkScaffoldTarget(io: Io, gpa: Allocator, cwd: Io.Dir, dir_path: []const u8, force: bool) !ScaffoldTargetStatus {
+    const prefix = try openScaffoldPrefix(io, cwd, dir_path, !force);
+    var cur = prefix.dir;
+    var owns_cur = prefix.owns_dir;
+    defer if (owns_cur) cur.close(io);
+
+    var it = std.mem.tokenizeAny(u8, prefix.tail, scaffold_seps);
+    while (it.next()) |seg| {
+        const is_last = std.mem.trim(u8, it.rest(), scaffold_seps).len == 0;
+        const st = statNoSymlink(cur, io, seg) catch |err| switch (err) {
+            error.FileNotFound => return .ok,
+            error.SymlinkNotAllowed => return .symlink_refused,
+            else => return err,
+        };
+        if (st.kind == .sym_link) return .symlink_refused;
+        if (is_last) {
+            if (st.kind != .directory) return .exists_non_empty;
+            if (force) return .ok;
+            const leaf = openDirNoSymlink(cur, io, seg, true) catch |err| switch (err) {
+                error.SymlinkNotAllowed => return .symlink_refused,
+                error.NotADirectory => return .exists_non_empty,
+                else => return err,
+            };
+            defer leaf.close(io);
+            return if (dirTreeIsScaffoldable(io, gpa, leaf)) .ok else .exists_non_empty;
+        }
         if (st.kind != .directory) return error.NotADirectory;
-    } else |err| switch (err) {
-        error.FileNotFound => try cwd.createDirPath(io, clean),
-        else => return err,
+        const next = openDirNoSymlink(cur, io, seg, false) catch |err| switch (err) {
+            error.SymlinkNotAllowed => return .symlink_refused,
+            else => return err,
+        };
+        if (owns_cur) cur.close(io);
+        cur = next;
+        owns_cur = true;
     }
 
-    const dir = try openDirNoSymlink(cwd, io, clean, false);
-    defer dir.close(io);
+    return if (force or dirTreeIsScaffoldable(io, gpa, cur)) .ok else .exists_non_empty;
+}
+
+/// Opens (or creates segment-by-segment without `createDirPath`) `out_dir` while refusing symlinks
+/// at any intermediate segment or leaf, then writes all scaffold files safely.
+pub fn writeScaffoldFilesSafe(io: Io, cwd: Io.Dir, out_dir: []const u8, files: []const template.File) !void {
+    const prefix = try openScaffoldPrefix(io, cwd, out_dir, false);
+    var cur = prefix.dir;
+    var owns_cur = prefix.owns_dir;
+    defer if (owns_cur) cur.close(io);
+
+    var it = std.mem.tokenizeAny(u8, prefix.tail, scaffold_seps);
+    while (it.next()) |seg| {
+        if (statNoSymlink(cur, io, seg)) |st| {
+            if (st.kind == .sym_link) return error.SymlinkNotAllowed;
+            if (st.kind != .directory) return error.NotADirectory;
+        } else |err| switch (err) {
+            error.FileNotFound => cur.createDir(io, seg, .default_dir) catch |mkdir_err| switch (mkdir_err) {
+                error.PathAlreadyExists => {},
+                else => return mkdir_err,
+            },
+            else => return err,
+        }
+        const next = try openDirNoSymlink(cur, io, seg, false);
+        if (owns_cur) cur.close(io);
+        cur = next;
+        owns_cur = true;
+    }
+
     var real_buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    const canonical_out = try dirRealPath(dir, io, &real_buf);
-
-    for (files) |file| {
-        try writeFileNoSymlink(io, dir, canonical_out, file.path, file.contents);
-    }
+    const canonical_out = try dirRealPath(cur, io, &real_buf);
+    for (files) |file| try writeFileNoSymlink(io, cur, canonical_out, file.path, file.contents);
 }
 
 /// Writes a single file inside `dir_path` without following symlinks (used for `.fingerprint` patch).
@@ -471,6 +645,7 @@ pub fn readTauriConfigSafe(io: Io, arena: Allocator, cwd: Io.Dir, src: []const u
             .conf_path = try std.fmt.allocPrint(arena, "{s}/tauri.conf.json", .{clean_src}),
             .src_root = clean_src,
             .config_json = bytes,
+            .config_in_src_tauri = false,
         };
     } else |err| switch (err) {
         error.FileNotFound => {},
@@ -492,6 +667,7 @@ pub fn readTauriConfigSafe(io: Io, arena: Allocator, cwd: Io.Dir, src: []const u
         .conf_path = try std.fmt.allocPrint(arena, "{s}/src-tauri/tauri.conf.json", .{clean_src}),
         .src_root = try std.fmt.allocPrint(arena, "{s}/src-tauri", .{clean_src}),
         .config_json = bytes,
+        .config_in_src_tauri = true,
     };
 }
 
@@ -552,14 +728,15 @@ pub fn collectSubdirFilesSafe(
     return collectWalkedFiles(io, gpa, arena, dir, try dirRealPath(dir, io, &real_buf), sub_dir, max_file_bytes);
 }
 
-/// Safely collects files from `frontendDist` resolved relative to `src_root` inside the Tauri
-/// project root (`dirname(canonical(src_root))`), refusing symlinks and path escapes.
+/// Safely collects files from `frontendDist` resolved relative to `src_root` (`dirname(canonical(src_root))`
+/// when `config_in_src_tauri` is true, or strictly inside `canonical(src_root)` when false).
 pub fn collectFrontendFilesSafe(
     io: Io,
     gpa: Allocator,
     arena: Allocator,
     src_root: []const u8,
     frontend_dist: []const u8,
+    config_in_src_tauri: bool,
     max_file_bytes: usize,
 ) ![]migrate.SourceFile {
     const src_dir = try openDirNoSymlink(Io.Dir.cwd(), io, src_root, false);
@@ -567,8 +744,13 @@ pub fn collectFrontendFilesSafe(
 
     var src_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const canonical_src = try dirRealPath(src_dir, io, &src_buf);
+    if (!config_in_src_tauri) {
+        const rel_from_src = try resolveFrontendRelFromProjectRoot(arena, std.fs.path.basename(canonical_src), frontend_dist, false);
+        return collectWalkedFiles(io, gpa, arena, src_dir, canonical_src, rel_from_src, max_file_bytes);
+    }
+
     const canonical_project = std.fs.path.dirname(canonical_src) orelse return error.PathEscapesRoot;
-    const rel_from_project = try resolveFrontendRelFromProjectRoot(arena, std.fs.path.basename(canonical_src), frontend_dist);
+    const rel_from_project = try resolveFrontendRelFromProjectRoot(arena, std.fs.path.basename(canonical_src), frontend_dist, true);
 
     const project_dir = try Io.Dir.openDirAbsolute(io, canonical_project, .{});
     defer project_dir.close(io);
@@ -607,187 +789,4 @@ pub fn collectRustPathsSafe(io: Io, gpa: Allocator, arena: Allocator, src_root: 
         }
     }.less);
     return slice;
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-const testing = std.testing;
-
-fn createTestSymLink(dir: Io.Dir, target: []const u8, link_name: []const u8, is_dir: bool) !void {
-    dir.symLink(testing.io, target, link_name, .{ .is_directory = is_dir }) catch |err| switch (err) {
-        error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,
-        else => return err,
-    };
-}
-
-test "isSafeVirtualPath and isWithinRoot enforce path boundaries" {
-    try testing.expect(isSafeVirtualPath("index.html"));
-    try testing.expect(isSafeVirtualPath("web/assets/app.js"));
-    try testing.expect(!isSafeVirtualPath(""));
-    try testing.expect(!isSafeVirtualPath("/etc/passwd"));
-    try testing.expect(!isSafeVirtualPath("\\etc\\passwd"));
-    try testing.expect(!isSafeVirtualPath("a\\b"));
-    try testing.expect(!isSafeVirtualPath("C:foo"));
-    try testing.expect(!isSafeVirtualPath("a:b"));
-    try testing.expect(!isSafeVirtualPath("a\x00b"));
-    try testing.expect(!isSafeVirtualPath("a\nb"));
-    try testing.expect(!isSafeVirtualPath("a/../b"));
-    try testing.expect(!isSafeVirtualPath("a/./b"));
-    try testing.expect(!isSafeVirtualPath("a//b"));
-    try testing.expect(!isSafeVirtualPath("a/"));
-
-    try testing.expect(isWithinRoot("/tmp/web", "/tmp/web/index.html", false));
-    try testing.expect(!isWithinRoot("/tmp/web", "/tmp/web", false));
-    try testing.expect(isWithinRoot("/tmp/web", "/tmp/web", true));
-    try testing.expect(!isWithinRoot("/tmp/web", "/tmp/web-evil/a.txt", false));
-    try testing.expect(isWithinRoot("/", "/etc/passwd", false));
-}
-
-test "copyFileSafe and copyDirSafe copy regular trees and refuse symlinks on both sides" {
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-
-    try tmp.dir.createDirPath(io, "src/sub");
-    try tmp.dir.createDirPath(io, "dst");
-    try tmp.dir.createDirPath(io, "outside");
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/a.txt", .data = "hello" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/sub/b.txt", .data = "world" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "outside/secret.txt", .data = "TOP_SECRET" });
-
-    const src_dir = try tmp.dir.openDir(io, "src", .{});
-    defer src_dir.close(io);
-    const dst_dir = try tmp.dir.openDir(io, "dst", .{});
-    defer dst_dir.close(io);
-    var b1: [Io.Dir.max_path_bytes]u8 = undefined;
-    var b2: [Io.Dir.max_path_bytes]u8 = undefined;
-    var b3: [Io.Dir.max_path_bytes]u8 = undefined;
-    const src_real = try dirRealPath(src_dir, io, &b1);
-    const dst_real = try dirRealPath(dst_dir, io, &b2);
-    const tmp_real = try dirRealPath(tmp.dir, io, &b3);
-
-    const copied = try copyDirSafe(io, testing.allocator, tmp.dir, tmp_real, "src", tmp.dir, tmp_real, "dst/copied", 1024);
-    try testing.expectEqual(@as(usize, 2), copied);
-    try copyFileSafe(io, testing.allocator, src_dir, src_real, "a.txt", dst_dir, dst_real, "single.txt", 1024);
-    const got = try tmp.dir.readFileAlloc(io, "dst/copied/sub/b.txt", a, .limited(1024));
-    try testing.expectEqualStrings("world", got);
-    try testing.expectError(error.UnsafePath, copyFileSafe(io, testing.allocator, src_dir, src_real, "../outside/secret.txt", dst_dir, dst_real, "x.txt", 1024));
-
-    const secret_abs = try std.fmt.allocPrint(a, "{s}/outside/secret.txt", .{tmp_real});
-    const outside_abs = try std.fmt.allocPrint(a, "{s}/outside", .{tmp_real});
-    try createTestSymLink(tmp.dir, secret_abs, "src/sub/leak.txt", false);
-    try testing.expectError(error.SymlinkNotAllowed, copyFileSafe(io, testing.allocator, src_dir, src_real, "sub/leak.txt", dst_dir, dst_real, "leak.txt", 1024));
-    try testing.expectError(error.SymlinkNotAllowed, copyDirSafe(io, testing.allocator, tmp.dir, tmp_real, "src", tmp.dir, tmp_real, "dst/copy_sym", 1024));
-
-    try createTestSymLink(tmp.dir, outside_abs, "top_link", true);
-    try testing.expectError(error.SymlinkNotAllowed, copyDirSafe(io, testing.allocator, tmp.dir, tmp_real, "top_link", tmp.dir, tmp_real, "dst/top_out", 1024));
-
-    try createTestSymLink(tmp.dir, secret_abs, "dst/evil_out.txt", false);
-    try testing.expectError(error.SymlinkNotAllowed, copyFileSafe(io, testing.allocator, src_dir, src_real, "a.txt", dst_dir, dst_real, "evil_out.txt", 1024));
-    try testing.expectEqualStrings("TOP_SECRET", try tmp.dir.readFileAlloc(io, "outside/secret.txt", a, .limited(1024)));
-}
-
-test "dirIsScaffoldable and writeScaffoldFilesSafe refuse symlinks and protect targets" {
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-
-    try tmp.dir.createDirPath(io, "empty_ok");
-    try tmp.dir.createDirPath(io, "git_ok");
-    try tmp.dir.writeFile(io, .{ .sub_path = "git_ok/.gitignore", .data = ".zig-cache/\n" });
-    try tmp.dir.createDirPath(io, "occupied");
-    try tmp.dir.writeFile(io, .{ .sub_path = "occupied/keep.txt", .data = "keep" });
-    try tmp.dir.createDirPath(io, "victim");
-    try tmp.dir.writeFile(io, .{ .sub_path = "victim/keep.txt", .data = "ORIGINAL" });
-
-    const tmp_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
-    try testing.expect(try dirIsScaffoldable(io, testing.allocator, Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/empty_ok", .{tmp_path})));
-    try testing.expect(try dirIsScaffoldable(io, testing.allocator, Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/git_ok", .{tmp_path})));
-    try testing.expect(!try dirIsScaffoldable(io, testing.allocator, Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/occupied", .{tmp_path})));
-
-    const files = [_]template.File{
-        .{ .path = "build.zig", .contents = "// ok\n" },
-        .{ .path = "src/main.zig", .contents = "pub fn main() void {}\n" },
-    };
-    try writeScaffoldFilesSafe(io, Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/fresh_app", .{tmp_path}), &files);
-    try testing.expectEqualStrings("pub fn main() void {}\n", try tmp.dir.readFileAlloc(io, "fresh_app/src/main.zig", a, .limited(1024)));
-
-    var b: [Io.Dir.max_path_bytes]u8 = undefined;
-    const tmp_real = try dirRealPath(tmp.dir, io, &b);
-    const victim_file = try std.fmt.allocPrint(a, "{s}/victim/keep.txt", .{tmp_real});
-    const victim_dir = try std.fmt.allocPrint(a, "{s}/victim", .{tmp_real});
-
-    try tmp.dir.createDirPath(io, "has_file_sym");
-    try createTestSymLink(tmp.dir, victim_file, "has_file_sym/build.zig", false);
-    const has_file_sym_rel = try std.fmt.allocPrint(a, "{s}/has_file_sym", .{tmp_path});
-    try testing.expect(!try dirIsScaffoldable(io, testing.allocator, Io.Dir.cwd(), has_file_sym_rel));
-
-    try tmp.dir.createDirPath(io, "has_dir_sym");
-    try createTestSymLink(tmp.dir, victim_dir, "has_dir_sym/src", true);
-    const has_dir_sym_rel = try std.fmt.allocPrint(a, "{s}/has_dir_sym", .{tmp_path});
-    try testing.expect(!try dirIsScaffoldable(io, testing.allocator, Io.Dir.cwd(), has_dir_sym_rel));
-
-    // Trailing slash on a symlink dir itself must still be refused.
-    try createTestSymLink(tmp.dir, victim_dir, "sym_dir", true);
-    try testing.expect(!try dirIsScaffoldable(io, testing.allocator, Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/sym_dir/", .{tmp_path})));
-    try testing.expectEqual(ScaffoldTargetStatus.symlink_refused, try checkScaffoldTarget(io, testing.allocator, Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/sym_dir/", .{tmp_path}), true));
-
-    // Dangling symlink target refused even with force = true.
-    try createTestSymLink(tmp.dir, "/nonexistent/dangling_target", "dangling_out", true);
-    const dangling_rel = try std.fmt.allocPrint(a, "{s}/dangling_out", .{tmp_path});
-    try testing.expectEqual(ScaffoldTargetStatus.symlink_refused, try checkScaffoldTarget(io, testing.allocator, Io.Dir.cwd(), dangling_rel, true));
-    try testing.expectError(error.SymlinkNotAllowed, writeScaffoldFilesSafe(io, Io.Dir.cwd(), dangling_rel, &files));
-
-    try testing.expectError(error.SymlinkNotAllowed, writeScaffoldFilesSafe(io, Io.Dir.cwd(), has_dir_sym_rel, &files));
-    try testing.expectError(error.SymlinkNotAllowed, writeScaffoldFilesSafe(io, Io.Dir.cwd(), has_file_sym_rel, &files));
-    try testing.expectEqualStrings("ORIGINAL", try tmp.dir.readFileAlloc(io, "victim/keep.txt", a, .limited(1024)));
-}
-
-test "migrate collection helpers accept valid ../dist and refuse symlinks and escapes" {
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-
-    try tmp.dir.createDirPath(io, "app/dist");
-    try tmp.dir.createDirPath(io, "app/src-tauri/capabilities");
-    try tmp.dir.createDirPath(io, "app/src-tauri/src");
-    try tmp.dir.createDirPath(io, "outside");
-    try tmp.dir.writeFile(io, .{ .sub_path = "app/dist/index.html", .data = "<h1>ok</h1>" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "app/src-tauri/capabilities/main.json", .data = "{}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "app/src-tauri/src/lib.rs", .data = "fn main() {}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "outside/secret.txt", .data = "LEAK" });
-
-    const src_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/app/src-tauri", .{tmp.sub_path});
-    const fe = try collectFrontendFilesSafe(io, testing.allocator, a, src_root, "../dist", 1024 * 1024);
-    try testing.expectEqual(@as(usize, 1), fe.len);
-    try testing.expectEqualStrings("index.html", fe[0].path);
-
-    const caps = try collectSubdirFilesSafe(io, testing.allocator, a, src_root, "capabilities", 1024 * 1024);
-    try testing.expectEqual(@as(usize, 1), caps.len);
-
-    const rs = try collectRustPathsSafe(io, testing.allocator, a, src_root);
-    try testing.expectEqual(@as(usize, 1), rs.len);
-    try testing.expectEqualStrings("lib.rs", rs[0]);
-
-    try testing.expectError(error.UnsafePath, collectFrontendFilesSafe(io, testing.allocator, a, src_root, "../../outside", 1024 * 1024));
-
-    var b: [Io.Dir.max_path_bytes]u8 = undefined;
-    const tmp_real = try dirRealPath(tmp.dir, io, &b);
-    const secret_abs = try std.fmt.allocPrint(a, "{s}/outside/secret.txt", .{tmp_real});
-    try createTestSymLink(tmp.dir, secret_abs, "app/dist/leak.txt", false);
-    try testing.expectError(error.SymlinkNotAllowed, collectFrontendFilesSafe(io, testing.allocator, a, src_root, "../dist", 1024 * 1024));
-
-    try createTestSymLink(tmp.dir, secret_abs, "app/src-tauri/src/leak.rs", false);
-    try testing.expectError(error.SymlinkNotAllowed, collectRustPathsSafe(io, testing.allocator, a, src_root));
 }

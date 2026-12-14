@@ -132,7 +132,10 @@ test "Item #6: controlFile and copyrightFile prevent Debian field and stanza inj
         try testing.expectError(error.InvalidMetadata, validApp().withLicense(bad));
         try testing.expectError(error.InvalidMetadata, validApp().withHomepage(bad));
 
-        var forged_deps = validApp().withDepends(bad);
+        try testing.expectError(error.InvalidMetadata, validApp().withDepends(bad));
+
+        var forged_deps = validApp();
+        forged_deps.depends = bad;
         try testing.expectError(error.InvalidMetadata, forged_deps.controlFile(alloc, 1, "amd64"));
 
         var forged_maint = validApp();
@@ -161,6 +164,19 @@ test "Item #6: controlFile and copyrightFile prevent Debian field and stanza inj
     try testing.expect(std.mem.find(u8, control, "\nPackage: injected") == null);
     try testing.expect(std.mem.find(u8, control, "\nDepends: evil") == null);
     try testing.expect(std.mem.find(u8, control, "Description: Summary line\n Package: injected\n .\n Depends: evil\n") != null);
+
+    // Space/tab-only continuation lines must emit " .\n" so dpkg sees a paragraph break.
+    const ws_blank = try App.init(
+        "demo",
+        "Demo",
+        "1.0.0",
+        "com.a.b",
+        "Summary line\n   \nBody",
+        "Dev <a@b>",
+    );
+    const ws_control = try ws_blank.controlFile(alloc, 128, "amd64");
+    defer alloc.free(ws_control);
+    try testing.expect(std.mem.find(u8, ws_control, "Description: Summary line\n .\n Body\n") != null);
 }
 
 test "Item #7: infoPlist XML-escapes special characters across all string fields" {
@@ -325,7 +341,8 @@ test "Item #8 (tree.zig): rejects invalid paths and never follows or overwrites 
     try secret.writeStreamingAll(io, "keep-me");
     secret.close(io);
 
-    if (try trySymLink(tmp.dir, "../../outside/secret.txt", "pkg/file_link.txt")) {
+    if (try trySymLink(tmp.dir, "../outside/secret.txt", "pkg/file_link.txt")) {
+        try testing.expectEqual(std.Io.File.Kind.file, (try pkg_dir.statFile(io, "file_link.txt", .{})).kind);
         const overwrite_link = [_]plan.Entry{.{ .path = "file_link.txt", .bytes = "pwnd", .mode = 0o644 }};
         try testing.expectError(error.SymLinkLoop, tree.write(io, pkg_dir, .{ .entries = @constCast(&overwrite_link) }));
         const content = try tmp.dir.readFileAlloc(io, "outside/secret.txt", alloc, .limited(64));
@@ -333,7 +350,7 @@ test "Item #8 (tree.zig): rejects invalid paths and never follows or overwrites 
         try testing.expectEqualStrings("keep-me", content);
     }
 
-    if (try trySymLink(tmp.dir, "../../outside/created_via_link.txt", "pkg/dangling_file")) {
+    if (try trySymLink(tmp.dir, "../outside/created_via_link.txt", "pkg/dangling_file")) {
         const dangling_write = [_]plan.Entry{.{ .path = "dangling_file", .bytes = "pwnd", .mode = 0o644 }};
         try testing.expectError(error.SymLinkLoop, tree.write(io, pkg_dir, .{ .entries = @constCast(&dangling_write) }));
         try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "outside/created_via_link.txt", .{}));
@@ -503,6 +520,31 @@ test "Item #10 (pe.zig): rejects overflows, invalid alignments, and GiB allocati
         std.mem.writeInt(u32, m[sec + 20 ..][0..4], 0x170, .little);
         try testing.expectError(error.NoHeaderRoom, pe.injectAlloc(alloc, m, .{ .manifest = "<a/>" }));
     }
+}
+
+test "Item #10 (pe.zig): zero-VA and zero-size section places .rsrc after aligned headers" {
+    const alloc = testing.allocator;
+    const m = try makeMinimalPe(alloc);
+    defer alloc.free(m);
+
+    const opt = 0x58;
+    const sec = opt + 0xf0;
+    const section_alignment = std.mem.readInt(u32, m[opt + 32 ..][0..4], .little);
+    const size_of_headers = std.mem.readInt(u32, m[opt + 60 ..][0..4], .little);
+
+    std.mem.writeInt(u32, m[sec + 8 ..][0..4], 0, .little); // VirtualSize
+    std.mem.writeInt(u32, m[sec + 12 ..][0..4], 0, .little); // VirtualAddress
+    std.mem.writeInt(u32, m[sec + 16 ..][0..4], 0, .little); // SizeOfRawData
+
+    const out = try pe.injectAlloc(alloc, m, .{ .manifest = "<a/>" });
+    defer alloc.free(out);
+
+    const rsrc_sec = sec + 40;
+    try testing.expectEqualStrings(".rsrc\x00\x00\x00", out[rsrc_sec .. rsrc_sec + 8]);
+    const new_va = std.mem.readInt(u32, out[rsrc_sec + 12 ..][0..4], .little);
+    const min_va = std.mem.alignForward(u32, size_of_headers, section_alignment);
+    try testing.expect(new_va >= min_va);
+    try testing.expectEqual(new_va, std.mem.readInt(u32, out[opt + 112 + 2 * 8 ..][0..4], .little));
 }
 
 test "Item #14 (icns.zig & ico.zig): blocks 32-bit overflows and memory amplification" {

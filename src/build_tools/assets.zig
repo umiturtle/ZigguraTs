@@ -167,8 +167,18 @@ pub fn inlineCspHashes(allocator: Allocator, html: []const u8) Allocator.Error![
         out.deinit(allocator);
     }
 
+    const raw_skip_tags = [_][]const u8{
+        "textarea",
+        "title",
+        "xmp",
+        "iframe",
+        "noembed",
+        "noframes",
+        "noscript",
+    };
+
     var cursor: usize = 0;
-    while (cursor < html.len) {
+    outer: while (cursor < html.len) {
         const lt = std.mem.indexOfScalarPos(u8, html, cursor, '<') orelse break;
 
         if (std.mem.startsWith(u8, html[lt..], "<!--")) {
@@ -180,13 +190,7 @@ pub fn inlineCspHashes(allocator: Allocator, html: []const u8) Allocator.Error![
             const tag_end = findTagEnd(html, after_name) orelse break;
             const attributes = html[after_name..tag_end];
             const content_start = tag_end + 1;
-            const close = findClosingTag(html, content_start, "script") orelse {
-                if (hasAttribute(attributes, "src")) {
-                    cursor = content_start;
-                    continue;
-                }
-                break;
-            };
+            const close = findClosingTag(html, content_start, "script") orelse break;
             if (!hasAttribute(attributes, "src")) {
                 const body = html[content_start..close.start];
                 if (body.len > 0) try appendUnique(allocator, &out, try cspHashOf(allocator, body));
@@ -205,12 +209,24 @@ pub fn inlineCspHashes(allocator: Allocator, html: []const u8) Allocator.Error![
             continue;
         }
 
-        if (isLikelyTagStart(html, lt)) {
-            const tag_end = findTagEnd(html, lt + 1) orelse break;
-            cursor = tag_end + 1;
-        } else {
-            cursor = lt + 1;
+        if (matchTagAt(html, lt, "plaintext") != null) break;
+
+        inline for (raw_skip_tags) |raw_tag| {
+            if (matchTagAt(html, lt, raw_tag)) |after_name| {
+                const tag_end = findTagEnd(html, after_name) orelse break :outer;
+                const close = findClosingTag(html, tag_end + 1, raw_tag) orelse break :outer;
+                cursor = close.after_tag;
+                continue :outer;
+            }
         }
+
+        if (isLikelyTagStart(html, lt)) {
+            if (findTagEnd(html, lt + 1)) |tag_end| {
+                cursor = tag_end + 1;
+                continue;
+            }
+        }
+        cursor = lt + 1;
     }
 
     const slice = try out.toOwnedSlice(allocator);
@@ -273,18 +289,44 @@ fn findClosingTag(haystack: []const u8, from: usize, comptime name: []const u8) 
     return null;
 }
 
-/// Index of the `>` that closes the opening tag, ignoring `>` inside quotes.
+/// Index of the `>` that closes the opening tag, ignoring `>` inside HTML5 quoted attributes.
 fn findTagEnd(haystack: []const u8, from: usize) ?usize {
-    var quote: ?u8 = null;
+    const State = enum {
+        in_tag,
+        after_eq,
+        unquoted_val,
+        quoted_single,
+        quoted_double,
+    };
+    var state: State = .in_tag;
     var i = from;
     while (i < haystack.len) : (i += 1) {
         const ch = haystack[i];
-        if (quote) |q| {
-            if (ch == q) quote = null;
-        } else switch (ch) {
-            '"', '\'' => quote = ch,
-            '>' => return i,
-            else => {},
+        switch (state) {
+            .in_tag => switch (ch) {
+                '>' => return i,
+                '=' => state = .after_eq,
+                else => {},
+            },
+            .after_eq => if (std.ascii.isWhitespace(ch)) {
+                continue;
+            } else switch (ch) {
+                '"' => state = .quoted_double,
+                '\'' => state = .quoted_single,
+                '>' => return i,
+                else => state = .unquoted_val,
+            },
+            .unquoted_val => if (std.ascii.isWhitespace(ch)) {
+                state = .in_tag;
+            } else if (ch == '>') {
+                return i;
+            },
+            .quoted_single => if (ch == '\'') {
+                state = .in_tag;
+            },
+            .quoted_double => if (ch == '"') {
+                state = .in_tag;
+            },
         }
     }
     return null;

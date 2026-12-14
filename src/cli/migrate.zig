@@ -93,6 +93,8 @@ pub const PlanOptions = struct {
     src: []const u8 = "src-tauri",
     /// Output directory (for the report).
     out_dir: []const u8 = ".",
+    /// `true` when `tauri.conf.json` lives inside `src-tauri/`; `false` when at project root.
+    config_in_src_tauri: bool = true,
 };
 
 pub const Plan = struct {
@@ -261,15 +263,17 @@ pub fn parseConfig(allocator: Allocator, json_text: []const u8) ParseError!Confi
     return cfg;
 }
 
-/// Validates `build.frontendDist` (relative to `src-tauri/`): rejects empty strings, absolute
-/// paths, `\`, `:`, NUL/control chars, and any `..` escaping above the Tauri project root.
-pub fn isValidFrontendDist(path: []const u8) bool {
+/// Validates `build.frontendDist` for the project layout (`src-tauri/tauri.conf.json` when
+/// `config_in_src_tauri` is true, or `<project_root>/tauri.conf.json` when false): rejects
+/// empty strings, absolute paths, `\`, `:`, NUL/control chars, and any `..` escaping above
+/// the Tauri project root.
+pub fn isValidFrontendDistForLayout(path: []const u8, config_in_src_tauri: bool) bool {
     if (path.len == 0) return false;
     if (path[0] == '/' or path[0] == '\\') return false;
     for (path) |ch| {
         if (ch == '\\' or ch == ':' or ch < 0x20 or ch == 0x7f) return false;
     }
-    var depth: i32 = 1; // `src-tauri/` sits 1 level below the Tauri project root.
+    var depth: i32 = if (config_in_src_tauri) 1 else 0;
     var it = std.mem.splitScalar(u8, path, '/');
     while (it.next()) |seg| {
         if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
@@ -281,6 +285,12 @@ pub fn isValidFrontendDist(path: []const u8) bool {
         }
     }
     return depth >= 1;
+}
+
+/// Validates `build.frontendDist` (relative to `src-tauri/`): rejects empty strings, absolute
+/// paths, `\`, `:`, NUL/control chars, and any `..` escaping above the Tauri project root.
+pub fn isValidFrontendDist(path: []const u8) bool {
+    return isValidFrontendDistForLayout(path, true);
 }
 
 /// Rejects absolute paths, `..`, `.`, empty segments, NUL/control chars, and colons (`:`).
@@ -460,7 +470,7 @@ pub fn report(
 /// Builds the complete, deterministic file list for `zts migrate`.
 pub fn plan(allocator: Allocator, source: Source, options: PlanOptions) ParseError!Plan {
     const cfg = try parseConfig(allocator, source.config_json);
-    if (!isValidFrontendDist(cfg.frontend_dist)) return error.UnsafePath;
+    if (!isValidFrontendDistForLayout(cfg.frontend_dist, options.config_in_src_tauri)) return error.UnsafePath;
     var files: std.ArrayList(template.File) = .empty;
 
     const scaffold_files = template.scaffold(allocator, .{
@@ -720,4 +730,41 @@ test "Item #12: safeWindowDim rejects NaN, Inf, negative, and i64-overflow dimen
     try testing.expectError(error.InvalidNumber, parseConfig(a, "{\"app\":{\"windows\":[{\"width\":800,\"height\":-5}]}}"));
     try testing.expectError(error.InvalidNumber, parseConfig(a, "{\"app\":{\"windows\":[{\"width\":9223372036854775808,\"height\":600}]}}"));
     try testing.expectError(error.InvalidNumber, report(a, .{ .first_window_width = std.math.nan(f64) }, .{ .name = "app" }, .{ .config_json = "{}" }, &.{}, 1));
+}
+
+test "M2: isValidFrontendDistForLayout and plan enforce src-tauri vs root tauri.conf.json layout" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // `src-tauri/tauri.conf.json` layout (`config_in_src_tauri = true`).
+    try testing.expect(isValidFrontendDistForLayout("../dist", true));
+    try testing.expect(isValidFrontendDistForLayout(".", true));
+    try testing.expect(!isValidFrontendDistForLayout("../../secret", true));
+
+    // Root `<project>/tauri.conf.json` layout (`config_in_src_tauri = false`).
+    for ([_][]const u8{ "dist", "./dist", "web/dist", "sub/../dist" }) |valid| {
+        try testing.expect(isValidFrontendDistForLayout(valid, false));
+    }
+    for ([_][]const u8{ ".", "./", "..", "../dist", "dist/..", "../apps/web/dist" }) |bad| {
+        try testing.expect(!isValidFrontendDistForLayout(bad, false));
+    }
+
+    const flat_ok = try plan(a, .{ .config_json = "{\"build\":{\"frontendDist\":\"dist\"}}" }, .{
+        .name = "flat_app",
+        .config_in_src_tauri = false,
+    });
+    try testing.expectEqualStrings("dist", flat_ok.config.frontend_dist);
+
+    try testing.expectError(error.UnsafePath, plan(a, .{
+        .config_json = "{\"build\":{\"frontendDist\":\"../dist\"}}",
+    }, .{
+        .name = "flat_app",
+        .config_in_src_tauri = false,
+    }));
+    // Omitted `frontendDist` defaults to `../dist`, which also cannot escape root layout.
+    try testing.expectError(error.UnsafePath, plan(a, .{ .config_json = "{}" }, .{
+        .name = "flat_app",
+        .config_in_src_tauri = false,
+    }));
 }

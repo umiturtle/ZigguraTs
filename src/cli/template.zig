@@ -122,9 +122,10 @@ pub fn scaffold(alloc: Allocator, options: Options) RenderError![]File {
 }
 
 /// Validates and escapes a string placed inside a Zig `"..."` literal.
-/// Rejects `\n`, `\r`, `\x00`, and all ASCII control characters (`< 0x20`, `0x7f`), and escapes
-/// `"` and `\` so breaking out of a ZON/Zig string literal is impossible.
+/// Rejects invalid UTF-8, `\n`, `\r`, `\x00`, and all ASCII control characters (`< 0x20`, `0x7f`),
+/// and escapes `"` and `\` so breaking out of a ZON/Zig string literal is impossible.
 fn writeZigStringEscaped(w: *std.Io.Writer, raw: []const u8) RenderError!void {
+    if (!std.unicode.utf8ValidateSlice(raw)) return error.UnsafeString;
     for (raw) |ch| {
         if (ch < 0x20 or ch == 0x7f) return error.UnsafeString;
     }
@@ -142,9 +143,11 @@ fn writeZigStringEscaped(w: *std.Io.Writer, raw: []const u8) RenderError!void {
 /// on the machine that built the binary, not on the reader's.
 fn writeDependency(w: *std.Io.Writer, options: Options) RenderError!void {
     if (options.zts_url) |url| {
+        if (!std.unicode.utf8ValidateSlice(url)) return error.UnsafeString;
         for (url) |ch| if (ch < 0x20 or ch == 0x7f) return error.UnsafeString;
     }
     if (options.zts_hash) |hash| {
+        if (!std.unicode.utf8ValidateSlice(hash)) return error.UnsafeString;
         for (hash) |ch| if (ch < 0x20 or ch == 0x7f) return error.UnsafeString;
     }
     if (options.zts_url) |url| {
@@ -618,6 +621,23 @@ test "Item #4: build.zig.zon prevents Zig string-literal injection across zts_pa
         try testing.expectError(error.UnsafeString, render(alloc, "{{ZTS_PATH}}", .{ .name = "app", .zts_path = bad }));
     }
 
+    // Invalid UTF-8 sequences are rejected cleanly (Zig string literals require valid UTF-8).
+    for ([_][]const u8{ "\xff", "a\xc3\x28b", "\xe2\x82", "ok\x80" }) |bad_utf8| {
+        try testing.expectError(error.UnsafeString, scaffold(alloc, .{ .name = "app", .zts_path = bad_utf8 }));
+        try testing.expectError(error.UnsafeString, scaffold(alloc, .{ .name = "app", .zts_url = bad_utf8, .zts_hash = "h" }));
+        try testing.expectError(error.UnsafeString, scaffold(alloc, .{ .name = "app", .zts_url = "https://u", .zts_hash = bad_utf8 }));
+        try testing.expectError(error.UnsafeString, scaffold(alloc, .{ .name = "app", .zts_url = bad_utf8 }));
+        try testing.expectError(error.UnsafeString, scaffold(alloc, .{ .name = "app", .zts_hash = bad_utf8 }));
+        try testing.expectError(error.UnsafeString, render(alloc, "{{ZTS_PATH}}", .{ .name = "app", .zts_path = bad_utf8 }));
+    }
+    // Valid multi-byte UTF-8 remains accepted.
+    const utf8_files = try scaffold(alloc, .{ .name = "app", .zts_path = "../日本語/Z-Ts" });
+    defer {
+        for (utf8_files) |f| alloc.free(f.contents);
+        alloc.free(utf8_files);
+    }
+    try testing.expect(std.mem.indexOf(u8, utf8_files[3].contents, "../日本語/Z-Ts") != null);
+
     // Quotes and trailing backslashes are escaped so they cannot break out of "..." into ZON syntax.
     const files_path = try scaffold(alloc, .{
         .name = "app",
@@ -724,9 +744,13 @@ test "PR #136: assets_manifest_check.zig stub declarations match assets.zig emit
     };
     defer alloc.free(assets_src);
 
+    const fn_start = std.mem.indexOf(u8, assets_src, "pub fn renderManifest(") orelse return error.TestUnexpectedResult;
+    const fn_end = std.mem.indexOfPos(u8, assets_src, fn_start, "\n}\n") orelse return error.TestUnexpectedResult;
+    const render_body = assets_src[fn_start..fn_end];
+
     var emitted_decls: std.ArrayList([]const u8) = .empty;
     defer emitted_decls.deinit(alloc);
-    var asset_lines = std.mem.splitScalar(u8, assets_src, '\n');
+    var asset_lines = std.mem.splitScalar(u8, render_body, '\n');
     while (asset_lines.next()) |raw_line| {
         const trimmed = std.mem.trim(u8, raw_line, " \t\r");
         if (!std.mem.startsWith(u8, trimmed, "\\\\")) continue;

@@ -78,9 +78,24 @@ pub fn openDirNoSymlinks(io: Io, root_dir: Io.Dir, sub_path: []const u8) !Io.Dir
         if (st.kind == .sym_link) return error.SymlinkNotAllowed;
         if (st.kind != .directory) return error.NotDir;
 
-        const next_dir = try cur.openDir(io, seg, .{ .follow_symlinks = false });
+        const opened = cur.openDir(io, seg, .{ .follow_symlinks = false }) catch |open_err| switch (open_err) {
+            error.SymLinkLoop => return error.SymlinkNotAllowed,
+            else => return open_err,
+        };
+        const fd_st = opened.stat(io) catch |stat_err| {
+            opened.close(io);
+            return stat_err;
+        };
+        if (fd_st.kind == .sym_link) {
+            opened.close(io);
+            return error.SymlinkNotAllowed;
+        }
+        if (fd_st.kind != .directory) {
+            opened.close(io);
+            return error.NotDir;
+        }
         if (owns_cur) cur.close(io);
-        cur = next_dir;
+        cur = opened;
         owns_cur = true;
     }
     return cur;
@@ -113,9 +128,24 @@ pub fn openOrCreateDirNoSymlinks(io: Io, root_dir: Io.Dir, sub_path: []const u8)
             },
             else => return err,
         }
-        const next_dir = try cur.openDir(io, seg, .{ .follow_symlinks = false });
+        const opened = cur.openDir(io, seg, .{ .follow_symlinks = false }) catch |open_err| switch (open_err) {
+            error.SymLinkLoop => return error.SymlinkNotAllowed,
+            else => return open_err,
+        };
+        const fd_st = opened.stat(io) catch |stat_err| {
+            opened.close(io);
+            return stat_err;
+        };
+        if (fd_st.kind == .sym_link) {
+            opened.close(io);
+            return error.SymlinkNotAllowed;
+        }
+        if (fd_st.kind != .directory) {
+            opened.close(io);
+            return error.NotDir;
+        }
         if (owns_cur) cur.close(io);
-        cur = next_dir;
+        cur = opened;
         owns_cur = true;
     }
     return cur;
@@ -147,6 +177,79 @@ pub fn openRegularFileNoSymlink(io: Io, root_dir: Io.Dir, norm_path: []const u8)
     return file;
 }
 
+fn clearWindowsReadOnlyNoSymlink(parent: Io.Dir, leaf: []const u8, current_perms: Io.File.Permissions) void {
+    if (comptime builtin.os.tag != .windows) return;
+    const windows = std.os.windows;
+
+    const perm_attrs = current_perms.toAttributes();
+    if (perm_attrs.REPARSE_POINT or perm_attrs.DIRECTORY) return;
+
+    var wide_buf: [1024]u16 = undefined;
+    if (leaf.len == 0 or leaf.len > wide_buf.len) return;
+    const wide_len = std.unicode.wtf8ToWtf16Le(&wide_buf, leaf) catch return;
+    var obj_name = windows.UNICODE_STRING.init(wide_buf[0..wide_len]);
+    const obj_attr: windows.OBJECT.ATTRIBUTES = .{
+        .RootDirectory = parent.handle,
+        .ObjectName = &obj_name,
+    };
+
+    var iosb: windows.IO_STATUS_BLOCK = undefined;
+    var handle: windows.HANDLE = undefined;
+    if (windows.ntdll.NtCreateFile(
+        &handle,
+        .{
+            .SPECIFIC = .{ .FILE = .{
+                .READ_ATTRIBUTES = true,
+                .WRITE_ATTRIBUTES = true,
+            } },
+            .STANDARD = .{ .SYNCHRONIZE = true },
+        },
+        &obj_attr,
+        &iosb,
+        null,
+        .{},
+        .VALID_FLAGS,
+        .OPEN,
+        .{
+            .NON_DIRECTORY_FILE = true,
+            .IO = .SYNCHRONOUS_NONALERT,
+            .OPEN_REPARSE_POINT = true,
+        },
+        null,
+        0,
+    ) != .SUCCESS) return;
+    defer windows.CloseHandle(handle);
+
+    var current_info: windows.FILE.BASIC_INFORMATION = undefined;
+    if (windows.ntdll.NtQueryInformationFile(
+        handle,
+        &iosb,
+        &current_info,
+        @sizeOf(windows.FILE.BASIC_INFORMATION),
+        .Basic,
+    ) != .SUCCESS) return;
+    if (current_info.FileAttributes.REPARSE_POINT or current_info.FileAttributes.DIRECTORY) return;
+
+    var attrs = current_info.FileAttributes;
+    attrs.READONLY = false;
+    if (@as(windows.ULONG, @bitCast(attrs)) == 0) attrs.NORMAL = true;
+
+    var next_info: windows.FILE.BASIC_INFORMATION = .{
+        .CreationTime = 0,
+        .LastAccessTime = 0,
+        .LastWriteTime = 0,
+        .ChangeTime = 0,
+        .FileAttributes = attrs,
+    };
+    _ = windows.ntdll.NtSetInformationFile(
+        handle,
+        &iosb,
+        &next_info,
+        @sizeOf(windows.FILE.BASIC_INFORMATION),
+        .Basic,
+    );
+}
+
 /// Creates a fresh writable regular file at `rel_path`, replacing any prior non-symlink file safely.
 pub fn createWritableFileNoSymlink(io: Io, root_dir: Io.Dir, rel_path: []const u8) !Io.File {
     try validateRelativeAssetPath(rel_path);
@@ -163,7 +266,9 @@ pub fn createWritableFileNoSymlink(io: Io, root_dir: Io.Dir, rel_path: []const u
         if (st.kind != .file) return error.InvalidPath;
         parent.deleteFile(io, leaf) catch |del_err| switch (del_err) {
             error.AccessDenied => {
-                if (comptime builtin.os.tag != .windows and @hasDecl(Io.File.Permissions, "setReadOnly")) {
+                if (comptime builtin.os.tag == .windows) {
+                    clearWindowsReadOnlyNoSymlink(parent, leaf, st.permissions);
+                } else if (comptime @hasDecl(Io.File.Permissions, "setReadOnly")) {
                     if (parent.openFile(io, leaf, .{ .mode = .read_only, .allow_directory = false, .follow_symlinks = false })) |ro| {
                         defer ro.close(io);
                         ro.setPermissions(io, st.permissions.setReadOnly(false)) catch {};

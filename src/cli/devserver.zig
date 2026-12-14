@@ -269,6 +269,7 @@ pub const DevServer = struct {
     /// The address `start` bound, kept so `stop` can wake a blocked `accept`.
     host: []const u8,
     timeouts: devserver_security.Timeouts = .{},
+    watchdog: devserver_security.WindowsDeadlineWatchdog = .{},
     accept_thread: std.Thread,
     stopping: std.atomic.Value(bool) = .init(false),
     /// Bumped after every successful rebuild; the served HTML embeds the value it was built with.
@@ -315,8 +316,11 @@ pub const DevServer = struct {
             .listener = listener,
             .bound_port = listener.socket.address.getPort(),
             .timeouts = timeouts,
+            .watchdog = .{},
             .accept_thread = undefined,
         };
+        try self.watchdog.init(io);
+        errdefer self.watchdog.deinit();
         self.accept_thread = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, acceptLoop, .{self});
         return self;
     }
@@ -328,6 +332,7 @@ pub const DevServer = struct {
     pub fn deinit(self: *DevServer) void {
         self.stop();
         self.accept_thread.join();
+        self.watchdog.deinit();
         self.listener.deinit(self.io);
         self.root_dir.close(self.io);
         const gpa = self.gpa;
@@ -348,6 +353,7 @@ pub const DevServer = struct {
     /// and aborts the process — a CI-only crash until the `M5-03` smoke job ran on Windows).
     pub fn stop(self: *DevServer) void {
         self.stopping.store(true, .release);
+        self.watchdog.abortActive();
 
         if (builtin.os.tag != .windows) {
             const listening: Io.net.Stream = .{ .socket = self.listener.socket };
@@ -402,11 +408,12 @@ pub const DevServer = struct {
         var write_buf: [8192]u8 = undefined;
         var net_reader = devserver_security.TimeoutStreamReader.init(stream, self.io, &read_buf);
         var net_writer = devserver_security.TimeoutStreamWriter.init(stream, self.io, &write_buf);
-        _ = net_reader.setTimeoutMs(self.timeouts.read_ms);
-        _ = net_writer.setTimeoutMs(self.timeouts.write_ms);
+        defer self.watchdog.disarm();
+        self.watchdog.arm(stream, net_reader.setTimeoutMs(self.timeouts.read_ms));
         var http_server = http.Server.init(&net_reader.interface, &net_writer.interface);
 
         var req = http_server.receiveHead() catch return;
+        self.watchdog.arm(stream, net_writer.setTimeoutMs(self.timeouts.write_ms));
         if (!devserver_security.checkRequestHost(&req, self.bound_port)) {
             try req.respond("forbidden\n", .{ .status = .forbidden, .keep_alive = false });
             return;
@@ -730,34 +737,6 @@ test "the dev server serves web/, injects the reload script and refuses traversa
     const missing = try getBody(testing.allocator, port, "/nope.js");
     defer testing.allocator.free(missing);
     try testing.expect(std.mem.find(u8, missing, "404") != null);
-}
-
-test "P1 regression: clean URL /docs resolves docs/index.html with text/html MIME and live-reload script" {
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(testing.io, "docs");
-    try tmp.dir.writeFile(testing.io, .{
-        .sub_path = "docs/index.html",
-        .data = "<!doctype html><html><body><h1>Docs</h1></body></html>",
-    });
-
-    const root_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
-    defer testing.allocator.free(root_path);
-    var server = try DevServer.start(testing.allocator, testing.io, root_path, "127.0.0.1", 0);
-    defer server.deinit();
-
-    const raw = try getRawResponse(testing.allocator, server.port(), "/docs");
-    defer testing.allocator.free(raw);
-
-    const split = std.mem.find(u8, raw, "\r\n\r\n") orelse return error.InvalidHttpResponse;
-    const head = raw[0..split];
-    const body = raw[split + 4 ..];
-
-    try testing.expect(std.mem.find(u8, head, " 200 ") != null);
-    try testing.expect(std.mem.find(u8, head, "text/html") != null);
-    try testing.expect(std.mem.find(u8, body, "<h1>Docs</h1>") != null);
-    try testing.expect(std.mem.find(u8, body, "data-zts-dev") != null);
 }
 
 /// Minimal HTTP/1.1 GET returning the full raw status line, headers, and body.

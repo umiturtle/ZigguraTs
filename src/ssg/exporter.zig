@@ -750,7 +750,10 @@ test "PR #137 Comment #3: re-exporting POSIX 0o444 read-only source assets into 
     const first = try exportStaticSite(testing.allocator, testing.io, dist_out.dir, export_opts);
     try testing.expectEqual(@as(usize, 1), first.bundled_assets_written);
 
-    if (comptime builtin.os.tag != .windows and @hasDecl(Io.File.Permissions, "readOnly")) {
+    if (comptime builtin.os.tag == .windows) {
+        const dest_st = try dist_out.dir.statFile(testing.io, "_zts/assets/audio/ro.ogg", .{ .follow_symlinks = false });
+        try testing.expect(!dest_st.permissions.toAttributes().READONLY);
+    } else if (comptime @hasDecl(Io.File.Permissions, "readOnly")) {
         const dest_st = try dist_out.dir.statFile(testing.io, "_zts/assets/audio/ro.ogg", .{ .follow_symlinks = false });
         try testing.expect(!dest_st.permissions.readOnly());
     }

@@ -134,8 +134,8 @@ pub const App = struct {
     }
 
     /// The same metadata with a Debian `Depends:` line (builder-style).
-    /// Note: `controlFile` and `validate` enforce single-line safety on `depends`.
-    pub fn withDepends(self: App, depends: ?[]const u8) App {
+    pub fn withDepends(self: App, depends: ?[]const u8) RenderError!App {
+        if (depends) |deps| try validateSingleLineMeta(deps);
         var copy = self;
         copy.depends = depends;
         return copy;
@@ -209,7 +209,7 @@ pub const App = struct {
         var it = std.mem.splitScalar(u8, self.description, '\n');
         _ = it.next();
         while (it.next()) |line| {
-            if (line.len == 0) {
+            if (std.mem.trim(u8, line, " \t").len == 0) {
                 w.writeAll(" .\n") catch return error.OutOfMemory;
             } else {
                 w.print(" {s}\n", .{line}) catch return error.OutOfMemory;
@@ -633,7 +633,7 @@ test "controlFile writes Depends only when the binary actually links a toolkit" 
     try testing.expect(std.mem.find(u8, plain, "Depends:") == null);
     try testing.expect(std.mem.find(u8, plain, "License:") == null);
 
-    const linked = try sample().withDepends("libgtk-3-0, libwebkit2gtk-4.1-0").controlFile(alloc, 1024, "amd64");
+    const linked = try (try sample().withDepends("libgtk-3-0, libwebkit2gtk-4.1-0")).controlFile(alloc, 1024, "amd64");
     defer alloc.free(linked);
     try testing.expect(std.mem.find(u8, linked, "Depends: libgtk-3-0, libwebkit2gtk-4.1-0\n") != null);
 }

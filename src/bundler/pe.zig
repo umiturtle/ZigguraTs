@@ -236,9 +236,10 @@ const View = struct {
         return self.bytes[offset .. offset + 40];
     }
 
-    /// One past the highest `VirtualAddress + max(VirtualSize, SizeOfRawData)`.
+    /// One past the highest `VirtualAddress + max(VirtualSize, SizeOfRawData)`, floored at
+    /// `size_of_headers` so zero-VA/size sections cannot overlap PE headers.
     fn imageEnd(self: *const View) InjectError!u32 {
-        var end: u32 = 0;
+        var end: u32 = @intCast(self.size_of_headers);
         var index: usize = 0;
         while (index < self.section_count) : (index += 1) {
             const header = self.sectionHeader(index);
