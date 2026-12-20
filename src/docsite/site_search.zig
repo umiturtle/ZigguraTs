@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const syntax = @import("markdown_syntax.zig");
 
 /// `std.Io.Writer.Allocating` reports allocation failure as `error.WriteFailed`.
 const Error = Allocator.Error || error{WriteFailed};
@@ -22,6 +23,14 @@ pub const SearchEntry = struct {
     lang: []const u8 = "ja",
 };
 
+fn trimAsciiControls(raw: []const u8) []const u8 {
+    var start: usize = 0;
+    while (start < raw.len and raw[start] <= 0x20) : (start += 1) {}
+    var end: usize = raw.len;
+    while (end > start and raw[end - 1] <= 0x20) : (end -= 1) {}
+    return raw[start..end];
+}
+
 /// A tiny client-side index: `window.ZTS_SEARCH = [...]`. No server, no dependency, ~1 byte per
 /// character and it works from `file://` as well (see `docs/` previews).
 pub fn renderSearchIndex(arena: Allocator, entries: []const SearchEntry) Error![]const u8 {
@@ -32,8 +41,13 @@ pub fn renderSearchIndex(arena: Allocator, entries: []const SearchEntry) Error![
     try out.writer.writeAll("[");
     for (entries, 0..) |entry, index| {
         if (index > 0) try out.writer.writeAll(",");
+        const trimmed_href = trimAsciiControls(entry.href);
+        const safe_href = if (syntax.isSafeUrl(entry.href, false) and !std.mem.startsWith(u8, trimmed_href, "//"))
+            entry.href
+        else
+            "";
         try out.writer.writeAll("{\"u\":\"");
-        try writeJsString(&out.writer, entry.href);
+        try writeJsString(&out.writer, safe_href);
         try out.writer.writeAll("\",\"t\":\"");
         try writeJsString(&out.writer, entry.title);
         try out.writer.writeAll("\",\"g\":\"");
@@ -58,7 +72,18 @@ fn truncate(text: []const u8, max: usize) []const u8 {
 
 fn writeJsString(writer: *std.Io.Writer, text: []const u8) !void {
     var start: usize = 0;
-    for (text, 0..) |ch, i| {
+    var i: usize = 0;
+    while (i < text.len) {
+        if (i + 2 < text.len and text[i] == 0xE2 and text[i + 1] == 0x80 and
+            (text[i + 2] == 0xA8 or text[i + 2] == 0xA9))
+        {
+            if (i > start) try writer.writeAll(text[start..i]);
+            try writer.writeAll(if (text[i + 2] == 0xA8) "\\u2028" else "\\u2029");
+            i += 3;
+            start = i;
+            continue;
+        }
+        const ch = text[i];
         const replacement: ?[]const u8 = switch (ch) {
             '"' => "\\\"",
             '\\' => "\\\\",
@@ -68,7 +93,12 @@ fn writeJsString(writer: *std.Io.Writer, text: []const u8) !void {
             '<' => "\\u003c",
             '>' => "\\u003e",
             '&' => "\\u0026",
-            else => if (ch < 0x20) null else continue,
+            0x7f => "\\u007f",
+            0x00...0x08, 0x0b...0x0c, 0x0e...0x1f => null,
+            else => {
+                i += 1;
+                continue;
+            },
         };
         if (i > start) try writer.writeAll(text[start..i]);
         if (replacement) |rep| {
@@ -76,7 +106,8 @@ fn writeJsString(writer: *std.Io.Writer, text: []const u8) !void {
         } else {
             try writer.print("\\u{x:0>4}", .{ch});
         }
-        start = i + 1;
+        i += 1;
+        start = i;
     }
     if (start < text.len) try writer.writeAll(text[start..]);
 }
@@ -95,6 +126,26 @@ test "search index is valid-ish JSON with escaped payloads" {
     try testing.expect(std.mem.startsWith(u8, json, "window.ZTS_SEARCH=[{\"u\":\"docs/a.html\",\"t\":\"A \\\"quoted\\\" title\""));
     try testing.expect(std.mem.indexOf(u8, json, "line one\\n\\t\\\\line \\u003ctwo\\u003e \\u0026 three\\u0007") != null);
     try testing.expect(std.mem.endsWith(u8, json, "];"));
+}
+
+test "search index escapes DEL, U+2028, U+2029 and neutralizes unsafe hrefs" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const entries = [_]SearchEntry{
+        .{ .href = "javascript:alert(1)", .title = "bad1", .group = "G", .text = "a\x7fb\xE2\x80\xA8c\xE2\x80\xA9d" },
+        .{ .href = "data:text/html,<script>", .title = "bad2", .group = "G", .text = "ok" },
+        .{ .href = "//evil.example/x", .title = "bad3", .group = "G", .text = "ok" },
+        .{ .href = " //evil.example/x", .title = "bad4", .group = "G", .text = "ok" },
+        .{ .href = "docs/guide.html#sec", .title = "good", .group = "G", .text = "ok" },
+    };
+    const json = try renderSearchIndex(arena, &entries);
+    try testing.expect(std.mem.indexOf(u8, json, "javascript:") == null);
+    try testing.expect(std.mem.indexOf(u8, json, "data:text/html") == null);
+    try testing.expect(std.mem.indexOf(u8, json, "//evil.example") == null);
+    try testing.expect(std.mem.indexOf(u8, json, "\"u\":\"docs/guide.html#sec\"") != null);
+    try testing.expect(std.mem.indexOf(u8, json, "a\\u007fb\\u2028c\\u2029d") != null);
 }
 
 test "truncate never splits a UTF-8 sequence" {

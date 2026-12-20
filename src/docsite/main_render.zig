@@ -11,6 +11,7 @@ const paths = @import("paths.zig");
 const i18n = @import("i18n.zig");
 const learn_path = @import("learn_path.zig");
 const frameworks = @import("frameworks.zig");
+const escape = @import("escape.zig");
 
 /// Renders one source file into `out` (no link rewrites).
 ///
@@ -120,17 +121,20 @@ pub fn renderRelatedApi(arena: Allocator, page_href: []const u8, lang: i18n.Lang
         .ja => "このページに出てくる API",
         .en => "API mentioned on this page",
     };
-    try w.print("<aside class=\"related\"><h2>{s}</h2><ul>", .{title});
+    try w.writeAll("<aside class=\"related\"><h2>");
+    try escape.writeStrict(w, title);
+    try w.writeAll("</h2><ul>");
     var seen: usize = 0;
     outer: for (xrefs) |xref| {
         for (xrefs[0..seen]) |earlier| {
             if (std.mem.eql(u8, earlier.href, xref.href)) continue :outer;
         }
         seen += 1;
-        try w.print("<li><a href=\"{s}\"><code>{s}</code></a></li>", .{
-            try paths.relativeHref(arena, page_href, xref.href),
-            xref.name,
-        });
+        try w.writeAll("<li><a href=\"");
+        try escape.writeStrict(w, try paths.relativeHref(arena, page_href, xref.href));
+        try w.writeAll("\"><code>");
+        try escape.writeStrict(w, xref.name);
+        try w.writeAll("</code></a></li>");
         if (seen >= 24) break;
     }
     try w.writeAll("</ul></aside>\n");

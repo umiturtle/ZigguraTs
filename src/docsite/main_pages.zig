@@ -9,10 +9,12 @@ const i18n = @import("i18n.zig");
 const corpus = @import("main_corpus.zig");
 const link_mod = @import("main_links.zig");
 const render = @import("main_render.zig");
+const escape = @import("escape.zig");
+const syntax = @import("markdown_syntax.zig");
 
 const GroupKey = corpus.GroupKey;
 const errors_href = corpus.errors_href;
-const ErrorEntry = link_mod.ErrorEntry;
+pub const ErrorEntry = link_mod.ErrorEntry;
 
 pub const Section = struct { dir: []const u8, entries: []const site.DirectoryEntry };
 
@@ -150,7 +152,10 @@ pub fn renderSitemap(arena: Allocator, pages: []const []const u8) ![]const u8 {
     try w.writeAll("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     try w.writeAll("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
     for (pages) |page| {
-        try w.print("  <url><loc>{s}{s}</loc></url>\n", .{ site_url, page });
+        try w.writeAll("  <url><loc>");
+        try escape.writeStrict(w, site_url);
+        try escape.writeStrict(w, page);
+        try w.writeAll("</loc></url>\n");
     }
     try w.writeAll("</urlset>\n");
     return out.toOwnedSlice();
@@ -161,8 +166,11 @@ pub fn renderNotFoundBody(arena: Allocator, lang: i18n.Lang, prefix: []const u8)
     var out: std.Io.Writer.Allocating = .init(arena);
     defer out.deinit();
     const w = &out.writer;
-    try w.print("<h1>{s}</h1>\n<p>{s}</p>\n", .{ s.not_found_title, s.not_found_body });
-    try w.writeAll("<ul class=\"notfound\">");
+    try w.writeAll("<h1>");
+    try escape.writeText(w, s.not_found_title);
+    try w.writeAll("</h1>\n<p>");
+    try syntax.writeSanitizedHtmlLine(w, s.not_found_body);
+    try w.writeAll("</p>\n<ul class=\"notfound\">");
     // Five links, not a menu: two ways back into the path (the first step and its hub), the map of
     // every page, and the dictionary. The 404 used to list six section pages, which asked a lost
     // reader to pick a section before knowing where they were.
@@ -181,7 +189,12 @@ pub fn renderNotFoundBody(arena: Allocator, lang: i18n.Lang, prefix: []const u8)
         .{ .href = "docs/api/index.html", .label = "API リファレンス（A–Z）" },
     };
     for (links) |link| {
-        try w.print("<li><a href=\"{s}{s}\">{s}</a></li>", .{ prefix, link.href, link.label });
+        try w.writeAll("<li><a href=\"");
+        try escape.writeText(w, prefix);
+        try escape.writeText(w, link.href);
+        try w.writeAll("\">");
+        try escape.writeText(w, link.label);
+        try w.writeAll("</a></li>");
     }
     try w.writeAll("</ul>\n");
     return out.toOwnedSlice();
@@ -209,12 +222,18 @@ pub fn renderErrorsBody(arena: Allocator, errors: []const ErrorEntry) ![]const u
 
     try w.writeAll("<div class=\"error-grid\">\n");
     for (errors) |entry| {
-        try w.print("<section class=\"error-entry\" id=\"error.{s}\">\n", .{entry.name});
-        try w.print("<h2><code>error.{s}</code></h2>\n", .{entry.name});
-        try w.writeAll("<p class=\"error-files\">");
+        try w.writeAll("<section class=\"error-entry\" id=\"error.");
+        try escape.writeStrict(w, entry.name);
+        try w.writeAll("\">\n<h2><code>error.");
+        try escape.writeStrict(w, entry.name);
+        try w.writeAll("</code></h2>\n<p class=\"error-files\">");
         for (entry.files, 0..) |file, i| {
             if (i > 0) try w.writeAll(" · ");
-            try w.print("<a href=\"https://github.com/umiturtle/ZigguraTs/blob/main/{s}\">{s}</a>", .{ file, file });
+            try w.writeAll("<a href=\"https://github.com/umiturtle/ZigguraTs/blob/main/");
+            try escape.writeStrict(w, file);
+            try w.writeAll("\">");
+            try escape.writeStrict(w, file);
+            try w.writeAll("</a>");
         }
         try w.writeAll("</p>\n</section>\n");
     }

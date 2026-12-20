@@ -23,4 +23,5 @@ test {
     // The generator's own tests (`groupFor`, the link checker, the directive preprocessor) only
     // run when the file is imported from a test block; without this line they were dead code.
     _ = @import("main.zig");
+    _ = @import("security_test.zig");
 }

@@ -317,7 +317,7 @@ fn renderRawHtml(self: *Parser, out: *std.Io.Writer, lines: []const []const u8, 
     _ = self;
     var i = start;
     while (i < lines.len and !isBlank(lines[i])) : (i += 1) {
-        try out.writeAll(lines[i]);
+        try syntax.writeSanitizedHtmlLine(out, lines[i]);
         try out.writeAll("\n");
     }
     return i;
