@@ -212,13 +212,22 @@ pub const Parser = struct {
         if (target.len == 0) return null;
 
         if (image) {
+            if (!syntax.isSafeUrl(target, false)) {
+                try writeEscaped(out, label);
+                return close_paren + 1;
+            }
             try out.writeAll("<img src=\"");
             try writeEscaped(out, target);
             try out.writeAll("\" alt=\"");
             try writeEscaped(out, label);
             try out.writeAll("\" loading=\"lazy\" />");
         } else {
+            const target_safe = syntax.isSafeUrl(target, true);
             const href = try self.rewriteHref(target);
+            if (!target_safe or !syntax.isSafeUrl(href, true)) {
+                try self.renderInline(out, label);
+                return close_paren + 1;
+            }
             try out.writeAll("<a href=\"");
             try writeEscaped(out, href);
             try out.writeAll("\"");

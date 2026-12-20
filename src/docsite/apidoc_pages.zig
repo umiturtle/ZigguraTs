@@ -8,6 +8,7 @@ const xref_index = @import("links.zig");
 const model = @import("apidoc_model.zig");
 const scan = @import("apidoc_scan.zig");
 const html = @import("apidoc_html.zig");
+const escape = @import("escape.zig");
 
 const Error = model.Error;
 const Decl = model.Decl;
@@ -25,6 +26,7 @@ const writeInlineCode = html.writeInlineCode;
 const renderDocMarkdown = html.renderDocMarkdown;
 const firstParagraph = html.firstParagraph;
 const relativePrefix = html.relativePrefix;
+const writeEscaped = escape.writeStrict;
 
 /// One declaration (plus its members) as an HTML section.
 fn renderDecl(
@@ -37,13 +39,17 @@ fn renderDecl(
     link_list: *std.ArrayListUnmanaged(markdown.Link),
     index: *const xref_index.Index,
 ) Error!void {
-    try writer.print("<section class=\"api-decl\" id=\"{s}\">\n", .{decl.name});
+    try writer.writeAll("<section class=\"api-decl\" id=\"");
+    try writeEscaped(writer, decl.name);
+    try writer.writeAll("\">\n");
     try writer.writeAll("<h2 class=\"api-sig\"><span class=\"api-kind\">");
     try writer.writeAll(kindGlyph(decl.kind));
     try writer.writeAll("</span><code>");
     try writeSignature(writer, decl.signature);
     try writer.writeAll("</code><a class=\"api-line\" href=\"");
-    try writer.print("{s}{s}#L{d}\" title=\"ソースを開く\">L{d}</a></h2>\n", .{ repo_blob_base, source_path, decl.line, decl.line });
+    try writeEscaped(writer, repo_blob_base);
+    try writeEscaped(writer, source_path);
+    try writer.print("#L{d}\" title=\"ソースを開く\">L{d}</a></h2>\n", .{ decl.line, decl.line });
 
     if (decl.doc.len > 0) {
         try writer.writeAll("<div class=\"api-doc prose\">");
@@ -68,10 +74,16 @@ fn renderDecl(
         }
         try writer.writeAll("</p>\n<div class=\"api-members\">\n");
         for (decl.members) |member| {
-            const anchor = try std.fmt.allocPrint(arena, "{s}.{s}", .{ decl.name, member.name });
-            try writer.print("<div class=\"api-member\" id=\"{s}\">\n<div class=\"api-member-sig\"><span class=\"api-kind\">{s}</span><code>", .{ anchor, kindGlyph(member.kind) });
+            try writer.writeAll("<div class=\"api-member\" id=\"");
+            try writeEscaped(writer, decl.name);
+            try writer.writeByte('.');
+            try writeEscaped(writer, member.name);
+            try writer.print("\">\n<div class=\"api-member-sig\"><span class=\"api-kind\">{s}</span><code>", .{kindGlyph(member.kind)});
             try writeSignature(writer, member.signature);
-            try writer.print("</code><a class=\"api-line\" href=\"{s}{s}#L{d}\">L{d}</a></div>\n", .{ repo_blob_base, source_path, member.line, member.line });
+            try writer.writeAll("</code><a class=\"api-line\" href=\"");
+            try writeEscaped(writer, repo_blob_base);
+            try writeEscaped(writer, source_path);
+            try writer.print("#L{d}\">L{d}</a></div>\n", .{ member.line, member.line });
             if (member.doc.len > 0) {
                 try writer.writeAll("<div class=\"api-doc prose\">");
                 try writer.writeAll(try renderDocMarkdown(arena, member.doc, page, source_path, link_list, index));
@@ -91,7 +103,11 @@ fn renderDecl(
         if (std.mem.indexOf(u8, other.signature, decl.name) == null) continue;
         if (related == 0) try writer.writeAll("<p class=\"api-related\"><span>関連</span> ");
         if (related > 0) try writer.writeAll(" · ");
-        try writer.print("<a href=\"#{s}\">{s}</a>", .{ other.name, other.name });
+        try writer.writeAll("<a href=\"#");
+        try writeEscaped(writer, other.name);
+        try writer.writeAll("\">");
+        try writeEscaped(writer, other.name);
+        try writer.writeAll("</a>");
         related += 1;
         if (related >= 6) break;
     }
@@ -129,9 +145,11 @@ fn renderModuleEntry(
     index: *const xref_index.Index,
 ) Error!void {
     const summary = try firstParagraph(arena, module.doc);
-    try writer.print("<li><a href=\"{s}.html\">{s}.zig</a> <span class=\"api-count\">{d}</span>", .{
-        module.slug, module.slug, declCount(module),
-    });
+    try writer.writeAll("<li><a href=\"");
+    try writeEscaped(writer, module.slug);
+    try writer.writeAll(".html\">");
+    try writeEscaped(writer, module.slug);
+    try writer.print(".zig</a> <span class=\"api-count\">{d}</span>", .{declCount(module)});
     if (summary.len > 0) {
         try writer.writeAll("<div class=\"api-summary prose\">");
         try writer.writeAll(try renderDocMarkdown(arena, summary, page, source_path, links, index));
@@ -155,37 +173,64 @@ pub fn buildPages(arena: Allocator, packages_in: []const Package, index: *const 
             defer body.deinit();
             const writer = &body.writer;
 
-            try writer.print("<p class=\"api-crumbs\"><a href=\"{s}\">API</a> / <a href=\"{s}\">{s}</a> / <code>{s}</code></p>\n", .{
-                try std.fmt.allocPrint(arena, "{s}index.html", .{try relativePrefix(arena, href)}),
-                try std.fmt.allocPrint(arena, "{s}index.html", .{try relativePrefix(arena, href)}),
-                pkg.spec.name,
-                module.name,
-            });
+            const prefix = try relativePrefix(arena, href);
+            try writer.writeAll("<p class=\"api-crumbs\"><a href=\"");
+            try writeEscaped(writer, prefix);
+            try writer.writeAll("index.html\">API</a> / <a href=\"");
+            try writeEscaped(writer, prefix);
+            try writer.writeAll("index.html\">");
+            try writeEscaped(writer, pkg.spec.name);
+            try writer.writeAll("</a> / <code>");
+            try writeEscaped(writer, module.name);
+            try writer.writeAll("</code></p>\n");
 
-            try writer.print("<h1>{s}<span class=\"api-pkg\">{s}</span></h1>\n", .{ module.name, pkg.spec.name });
+            try writer.writeAll("<h1>");
+            try writeEscaped(writer, module.name);
+            try writer.writeAll("<span class=\"api-pkg\">");
+            try writeEscaped(writer, pkg.spec.name);
+            try writer.writeAll("</span></h1>\n");
             if (module.audience == .internal) {
                 // Say it out loud: this page exists for completeness, not for learning.
                 try writer.writeAll("<p class=\"internal-banner\"><span>内部実装</span> ");
                 try writeInlineCode(writer, "このファイルは FFI 宣言・契約テストなどの内部実装です。ライブラリを使うだけなら読む必要はありません。");
-                try writer.print(
-                    " 使い方は <a href=\"{s}docs/learn/ja/start.html\">はじめての ziggurats（10 分）</a> と API リファレンスの公開モジュールから入ってください。</p>\n",
-                    .{try relativePrefix(arena, href)},
-                );
+                try writer.writeAll(" 使い方は <a href=\"");
+                try writeEscaped(writer, prefix);
+                try writer.writeAll("docs/learn/ja/start.html\">はじめての ziggurats（10 分）</a> と API リファレンスの公開モジュールから入ってください。</p>\n");
             }
-            try writer.print("<p class=\"api-path\"><a href=\"{s}{s}\">{s}</a> · 公開宣言 {d} 件</p>\n", .{
-                repo_blob_base, module.path, module.path, declCount(module),
-            });
+            try writer.writeAll("<p class=\"api-path\"><a href=\"");
+            try writeEscaped(writer, repo_blob_base);
+            try writeEscaped(writer, module.path);
+            try writer.writeAll("\">");
+            try writeEscaped(writer, module.path);
+            try writer.print("</a> · 公開宣言 {d} 件</p>\n", .{declCount(module)});
             if (module.access.len > 0) {
                 // zig doc shows the file path and stops there. The first thing a reader needs is
                 // the line to paste into their own file, so say it before the prose.
                 try writer.writeAll("<p class=\"api-import\"><span>読み込み</span><code>const ");
                 if (std.mem.lastIndexOfScalar(u8, module.access, '.')) |dot| {
-                    try writer.print(
-                        "{s} = @import(\"{s}\").{s};",
-                        .{ module.access[dot + 1 ..], pkg.spec.name, module.access[pkg.spec.name.len + 1 ..] },
-                    );
+                    if (dot + 1 <= module.access.len and
+                        std.mem.startsWith(u8, module.access, pkg.spec.name) and
+                        pkg.spec.name.len + 1 <= dot + 1 and
+                        pkg.spec.name.len < module.access.len and
+                        module.access[pkg.spec.name.len] == '.')
+                    {
+                        try writeEscaped(writer, module.access[dot + 1 ..]);
+                        try writer.writeAll(" = @import(&quot;");
+                        try writeEscaped(writer, pkg.spec.name);
+                        try writer.writeAll("&quot;).");
+                        try writeEscaped(writer, module.access[pkg.spec.name.len + 1 ..]);
+                        try writer.writeByte(';');
+                    } else {
+                        try writeEscaped(writer, module.access[dot + 1 ..]);
+                        try writer.writeAll(" = @import(&quot;");
+                        try writeEscaped(writer, pkg.spec.name);
+                        try writer.writeAll("&quot;);");
+                    }
                 } else {
-                    try writer.print("{s} = @import(\"{s}\");", .{ pkg.spec.name, pkg.spec.name });
+                    try writeEscaped(writer, pkg.spec.name);
+                    try writer.writeAll(" = @import(&quot;");
+                    try writeEscaped(writer, pkg.spec.name);
+                    try writer.writeAll("&quot;);");
                 }
                 try writer.writeAll("</code></p>\n");
             }
@@ -199,7 +244,11 @@ pub fn buildPages(arena: Allocator, packages_in: []const Package, index: *const 
             if (module.decls.len > 0) {
                 try writer.writeAll("<nav class=\"api-toc\"><strong>このファイルの宣言</strong><ul>");
                 for (module.decls) |decl| {
-                    try writer.print("<li><a href=\"#{s}\"><span class=\"api-kind\">{s}</span>{s}</a></li>", .{ decl.name, kindGlyph(decl.kind), decl.name });
+                    try writer.writeAll("<li><a href=\"#");
+                    try writeEscaped(writer, decl.name);
+                    try writer.print("\"><span class=\"api-kind\">{s}</span>", .{kindGlyph(decl.kind)});
+                    try writeEscaped(writer, decl.name);
+                    try writer.writeAll("</a></li>");
                 }
                 try writer.writeAll("</ul></nav>\n");
             }
@@ -238,9 +287,20 @@ pub fn buildPages(arena: Allocator, packages_in: []const Package, index: *const 
         var links: std.ArrayListUnmanaged(markdown.Link) = .empty;
 
         const coverage = coverageOf(pkg);
-        try writer.print("<p class=\"api-crumbs\"><a href=\"{s}index.html\">API</a> / <code>{s}</code></p>\n", .{ try relativePrefix(arena, pkg_href), pkg.spec.name });
-        try writer.print("<h1>{s}</h1>\n", .{pkg.spec.name});
-        try writer.print("<p class=\"api-path\">ルート <a href=\"{s}{s}\">{s}</a></p>\n", .{ repo_blob_base, pkg.spec.root, pkg.spec.root });
+        try writer.writeAll("<p class=\"api-crumbs\"><a href=\"");
+        try writeEscaped(writer, try relativePrefix(arena, pkg_href));
+        try writer.writeAll("index.html\">API</a> / <code>");
+        try writeEscaped(writer, pkg.spec.name);
+        try writer.writeAll("</code></p>\n");
+        try writer.writeAll("<h1>");
+        try writeEscaped(writer, pkg.spec.name);
+        try writer.writeAll("</h1>\n");
+        try writer.writeAll("<p class=\"api-path\">ルート <a href=\"");
+        try writeEscaped(writer, repo_blob_base);
+        try writeEscaped(writer, pkg.spec.root);
+        try writer.writeAll("\">");
+        try writeEscaped(writer, pkg.spec.root);
+        try writer.writeAll("</a></p>\n");
         try writer.writeAll("<p class=\"api-blurb\">");
         try writeInlineCode(writer, pkg.spec.blurb);
         try writer.writeAll("</p>\n");
@@ -291,9 +351,13 @@ pub fn buildPages(arena: Allocator, packages_in: []const Package, index: *const 
         for (pkg.modules) |module| {
             if (module.audience == .internal) continue;
             for (module.decls) |decl| {
-                try writer.print("<a class=\"api-chip\" href=\"{s}.html#{s}\"><span class=\"api-kind\">{s}</span>{s}</a>\n", .{
-                    module.slug, decl.name, kindGlyph(decl.kind), decl.name,
-                });
+                try writer.writeAll("<a class=\"api-chip\" href=\"");
+                try writeEscaped(writer, module.slug);
+                try writer.writeAll(".html#");
+                try writeEscaped(writer, decl.name);
+                try writer.print("\"><span class=\"api-kind\">{s}</span>", .{kindGlyph(decl.kind)});
+                try writeEscaped(writer, decl.name);
+                try writer.writeAll("</a>\n");
             }
         }
         try writer.writeAll("</div>\n");
@@ -344,7 +408,11 @@ pub fn buildPages(arena: Allocator, packages_in: []const Package, index: *const 
         try writer.writeAll("<table class=\"api-packages\"><thead><tr><th>パッケージ</th><th>説明</th><th>宣言</th><th>文書化</th></tr></thead><tbody>\n");
         for (packages_in) |pkg| {
             const coverage = coverageOf(pkg);
-            try writer.print("<tr><td><a href=\"{s}/index.html\"><code>{s}</code></a></td><td>", .{ pkg.spec.name, pkg.spec.name });
+            try writer.writeAll("<tr><td><a href=\"");
+            try writeEscaped(writer, pkg.spec.name);
+            try writer.writeAll("/index.html\"><code>");
+            try writeEscaped(writer, pkg.spec.name);
+            try writer.writeAll("</code></a></td><td>");
             try writeInlineCode(writer, pkg.spec.blurb);
             try writer.print("</td><td class=\"num\">{d}</td><td class=\"num\">{d}%</td></tr>\n", .{ coverage.total, percent(coverage.documented, coverage.total) });
         }
@@ -355,9 +423,17 @@ pub fn buildPages(arena: Allocator, packages_in: []const Package, index: *const 
             for (pkg.modules) |module| {
                 if (module.audience == .internal) continue;
                 for (module.decls) |decl| {
-                    try writer.print("<a class=\"api-chip\" href=\"{s}/{s}.html#{s}\"><span class=\"api-kind\">{s}</span>{s}<span class=\"api-where\">{s}</span></a>\n", .{
-                        pkg.spec.name, module.slug, decl.name, kindGlyph(decl.kind), decl.name, module.slug,
-                    });
+                    try writer.writeAll("<a class=\"api-chip\" href=\"");
+                    try writeEscaped(writer, pkg.spec.name);
+                    try writer.writeByte('/');
+                    try writeEscaped(writer, module.slug);
+                    try writer.writeAll(".html#");
+                    try writeEscaped(writer, decl.name);
+                    try writer.print("\"><span class=\"api-kind\">{s}</span>", .{kindGlyph(decl.kind)});
+                    try writeEscaped(writer, decl.name);
+                    try writer.writeAll("<span class=\"api-where\">");
+                    try writeEscaped(writer, module.slug);
+                    try writer.writeAll("</span></a>\n");
                 }
             }
         }

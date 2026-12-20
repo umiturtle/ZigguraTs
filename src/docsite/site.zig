@@ -56,12 +56,12 @@ pub fn renderTopnav(arena: Allocator, lang: i18n.Lang, prefix: []const u8, activ
     out.writer.writeAll("<nav class=\"topnav\" aria-label=\"Main\">") catch return error.OutOfMemory;
     for (items) |item| {
         const is_active = active_href.len > 0 and std.mem.startsWith(u8, active_href, item.match);
-        out.writer.print("<a{s} href=\"{s}{s}\">{s}</a>", .{
-            if (is_active) " class=\"active\"" else "",
-            prefix,
-            item.href,
-            item.label,
-        }) catch return error.OutOfMemory;
+        out.writer.writeAll(if (is_active) "<a class=\"active\" href=\"" else "<a href=\"") catch return error.OutOfMemory;
+        writeEscaped(&out.writer, prefix) catch return error.OutOfMemory;
+        writeEscaped(&out.writer, item.href) catch return error.OutOfMemory;
+        out.writer.writeAll("\">") catch return error.OutOfMemory;
+        writeEscaped(&out.writer, item.label) catch return error.OutOfMemory;
+        out.writer.writeAll("</a>") catch return error.OutOfMemory;
     }
     out.writer.writeAll("</nav>") catch return error.OutOfMemory;
     return out.toOwnedSlice();
@@ -366,12 +366,14 @@ pub fn renderPage(arena: Allocator, layout: Layout, href: []const u8) Error![]u8
                 "";
             // `aria-current` goes on the link, which is the element a screen reader announces as
             // the current item of a navigation landmark.
-            try step_rail.writer.print("<li{s}><a{s} href=\"{s}\">", .{
+            try step_rail.writer.print("<li{s}><a{s} href=\"", .{
                 state,
                 if (i == current) " aria-current=\"step\"" else "",
-                try relativeHref(arena, href, target),
             });
-            try step_rail.writer.print("<span class=\"path-num\" aria-hidden=\"true\">{d}</span><span class=\"path-title\">{s}</span>", .{ i + 1, step.title.get(lang) });
+            try writeEscaped(&step_rail.writer, try relativeHref(arena, href, target));
+            try step_rail.writer.print("\"><span class=\"path-num\" aria-hidden=\"true\">{d}</span><span class=\"path-title\">", .{i + 1});
+            try writeEscaped(&step_rail.writer, step.title.get(lang));
+            try step_rail.writer.writeAll("</span>");
             if (step.minutes > 0) {
                 try step_rail.writer.print("<span class=\"path-min\">{d} {s}</span>", .{ step.minutes, if (lang == .ja) "分" else "min" });
             }
@@ -428,9 +430,21 @@ pub fn renderPage(arena: Allocator, layout: Layout, href: []const u8) Error![]u8
         else
             try relativeHref(arena, href, if (lang == .ja) "docs/learn/ja/index.html" else "docs/learn/en/index.html");
         if (current) {
-            try langs.writer.print("<span class=\"active\" aria-current=\"true\" lang=\"{s}\">{s}</span>", .{ lang.code(), lang.nativeName() });
+            try langs.writer.writeAll("<span class=\"active\" aria-current=\"true\" lang=\"");
+            try writeEscaped(&langs.writer, lang.code());
+            try langs.writer.writeAll("\">");
+            try writeEscaped(&langs.writer, lang.nativeName());
+            try langs.writer.writeAll("</span>");
         } else {
-            try langs.writer.print("<a href=\"{s}\" hreflang=\"{s}\" lang=\"{s}\">{s}</a>", .{ target, lang.code(), lang.code(), lang.nativeName() });
+            try langs.writer.writeAll("<a href=\"");
+            try writeEscaped(&langs.writer, target);
+            try langs.writer.writeAll("\" hreflang=\"");
+            try writeEscaped(&langs.writer, lang.code());
+            try langs.writer.writeAll("\" lang=\"");
+            try writeEscaped(&langs.writer, lang.code());
+            try langs.writer.writeAll("\">");
+            try writeEscaped(&langs.writer, lang.nativeName());
+            try langs.writer.writeAll("</a>");
         }
     }
 
@@ -438,13 +452,16 @@ pub fn renderPage(arena: Allocator, layout: Layout, href: []const u8) Error![]u8
     // `hreflang` is only truthful when a translation exists: pages outside the translated tree
     // still get the visible switcher (pointing at the other language's hub), but not a machine
     // claim that this exact URL has an English twin.
-    const alt_link = if (layout.alt_href) |alt|
-        try std.fmt.allocPrint(arena, "<link rel=\"alternate\" hreflang=\"{s}\" href=\"{s}\" />", .{
-            alt_lang.code(),
-            try relativeHref(arena, href, alt),
-        })
-    else
-        "";
+    const alt_link = if (layout.alt_href) |alt| blk: {
+        var alt_buf: std.Io.Writer.Allocating = .init(arena);
+        defer alt_buf.deinit();
+        try alt_buf.writer.writeAll("<link rel=\"alternate\" hreflang=\"");
+        try writeEscaped(&alt_buf.writer, alt_lang.code());
+        try alt_buf.writer.writeAll("\" href=\"");
+        try writeEscaped(&alt_buf.writer, try relativeHref(arena, href, alt));
+        try alt_buf.writer.writeAll("\" />");
+        break :blk try alt_buf.toOwnedSlice();
+    } else "";
 
     var out: std.Io.Writer.Allocating = .init(arena);
     defer out.deinit();
@@ -457,10 +474,10 @@ pub fn renderPage(arena: Allocator, layout: Layout, href: []const u8) Error![]u8
         }
     };
     try writeTemplate(&out.writer, head_template, .{
-        .lang = layout.lang.code(),
+        .lang = try esc.e(arena, layout.lang.code()),
         .alt_link = alt_link,
         .title = try esc.e(arena, title),
-        .root = root,
+        .root = try esc.e(arena, root),
         .home_href = if (layout.lang == .en) "en/index.html" else "index.html",
         .brand_svg = brand_mark_svg,
         .topnav = try renderTopnav(arena, layout.lang, root, href),

@@ -13,6 +13,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
+const testing = std.testing;
 
 const is_wasm = builtin.cpu.arch.isWasm();
 
@@ -415,11 +416,19 @@ fn stubInheritParentFile(_: ?*anyopaque, _: Io.File.Handle, _: Io.File.Flags) Io
     return error.UnsupportedOperation;
 }
 
+/// Converts host millisecond clock readings to `i96` nanoseconds safely, clamping
+/// non-finite, non-positive, and overflow-inducing inputs instead of invoking `@intFromFloat` UB.
+pub fn msToNanoseconds(ms: f64) i96 {
+    if (!std.math.isFinite(ms) or ms <= 0.0) return 0;
+    const scaled = ms * 1_000_000.0;
+    const max_safe_ns: f64 = 0x1p94;
+    if (!std.math.isFinite(scaled) or scaled >= max_safe_ns) return @as(i96, 1) << 94;
+    return @intFromFloat(scaled);
+}
+
 fn implNow(_: ?*anyopaque, _: Io.Clock) Io.Timestamp {
     if (is_wasm) {
-        const ms = zts_host_now_ms();
-        const ns: i96 = @intFromFloat(ms * 1_000_000.0);
-        return .{ .nanoseconds = ns };
+        return .{ .nanoseconds = msToNanoseconds(zts_host_now_ms()) };
     }
     fallback_tick_ns += 1_000;
     return .{ .nanoseconds = fallback_tick_ns };
@@ -433,7 +442,13 @@ fn implSleep(_: ?*anyopaque, _: Io.Timeout) Io.Cancelable!void {}
 
 fn implRandom(_: ?*anyopaque, buffer: []u8) void {
     if (is_wasm) {
-        if (buffer.len > 0) zts_host_fill_random(buffer.ptr, buffer.len);
+        const max_chunk: usize = 65536;
+        var offset: usize = 0;
+        while (offset < buffer.len) {
+            const chunk = @min(max_chunk, buffer.len - offset);
+            zts_host_fill_random(buffer[offset..].ptr, chunk);
+            offset += chunk;
+        }
         return;
     }
     fillRandomFallback(buffer);
@@ -477,4 +492,22 @@ fn stubNetIfName(_: ?*anyopaque, _: Io.net.Interface) Io.net.Interface.NameError
 }
 fn stubNetLookup(_: ?*anyopaque, _: Io.net.HostName, _: *Io.Queue(Io.net.HostName.LookupResult), _: Io.net.HostName.LookupOptions) Io.net.HostName.LookupError!void {
     return error.NetworkDown;
+}
+
+test "msToNanoseconds clamps non-finite, non-positive, and overflow inputs safely" {
+    try testing.expectEqual(@as(i96, 0), msToNanoseconds(0.0));
+    try testing.expectEqual(@as(i96, 0), msToNanoseconds(-0.0));
+    try testing.expectEqual(@as(i96, 0), msToNanoseconds(-5.0));
+    try testing.expectEqual(@as(i96, 0), msToNanoseconds(std.math.nan(f64)));
+    try testing.expectEqual(@as(i96, 0), msToNanoseconds(std.math.inf(f64)));
+    try testing.expectEqual(@as(i96, 0), msToNanoseconds(-std.math.inf(f64)));
+
+    const max_clamped: i96 = @as(i96, 1) << 94;
+    try testing.expectEqual(max_clamped, msToNanoseconds(1e308));
+    try testing.expectEqual(max_clamped, msToNanoseconds(0x1p94));
+    try testing.expectEqual(max_clamped, msToNanoseconds(0x1p95));
+
+    try testing.expectEqual(@as(i96, 1_234_500_000), msToNanoseconds(1234.5));
+    try testing.expectEqual(@as(i96, 500), msToNanoseconds(0.0005));
+    try testing.expectEqual(@as(i96, 1_700_000_000_000_000_000), msToNanoseconds(1_700_000_000_000.0));
 }

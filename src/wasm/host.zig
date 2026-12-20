@@ -20,11 +20,24 @@ const is_wasm = builtin.cpu.arch.isWasm();
 
 extern "zts_host" fn zts_host_eval_js(ptr: [*]const u8, len: usize) void;
 
+fn writeUnicodeEscapeByte(buf: []u8, pos: *usize, limit: usize, byte: u8) bool {
+    if (pos.* + 6 > limit) return false;
+    const digits = "0123456789abcdef";
+    buf[pos.*] = '\\';
+    buf[pos.* + 1] = 'u';
+    buf[pos.* + 2] = '0';
+    buf[pos.* + 3] = '0';
+    buf[pos.* + 4] = digits[byte >> 4];
+    buf[pos.* + 5] = digits[byte & 0xf];
+    pos.* += 6;
+    return true;
+}
+
 /// Formats a panic message and optional return address into a browser-safe `console.error(...)`
 /// JavaScript call inside `buf` without using `std.fmt`.
 ///
 /// Reserves space for the closing `");"` (and optional `" at 0x<hex>"`) so truncated messages
-/// always terminate cleanly as valid JavaScript.
+/// always terminate cleanly as valid JavaScript and valid UTF-8.
 pub fn formatPanicScript(buf: []u8, msg: []const u8, first_trace_addr: ?usize) []const u8 {
     const prefix = "console.error(\"Z-TS WASM PANIC: ";
     const trace_prefix = " at 0x";
@@ -62,32 +75,68 @@ pub fn formatPanicScript(buf: []u8, msg: []const u8, first_trace_addr: ?usize) [
     pos += prefix.len;
 
     const msg_limit = buf.len - suffix_len;
-    for (msg) |c| {
-        switch (c) {
-            '"' => {
-                if (pos + 2 > msg_limit) break;
-                buf[pos] = '\\';
-                buf[pos + 1] = '"';
-                pos += 2;
-            },
-            '\\' => {
-                if (pos + 2 > msg_limit) break;
-                buf[pos] = '\\';
-                buf[pos + 1] = '\\';
-                pos += 2;
-            },
-            '\n' => {
-                if (pos + 2 > msg_limit) break;
-                buf[pos] = '\\';
-                buf[pos + 1] = 'n';
-                pos += 2;
-            },
-            '\r' => {},
-            else => {
-                if (pos + 1 > msg_limit) break;
-                buf[pos] = c;
-                pos += 1;
-            },
+    var idx: usize = 0;
+    while (idx < msg.len) {
+        const c = msg[idx];
+        if (c < 0x80) {
+            switch (c) {
+                '"' => {
+                    if (pos + 2 > msg_limit) break;
+                    buf[pos] = '\\';
+                    buf[pos + 1] = '"';
+                    pos += 2;
+                },
+                '\\' => {
+                    if (pos + 2 > msg_limit) break;
+                    buf[pos] = '\\';
+                    buf[pos + 1] = '\\';
+                    pos += 2;
+                },
+                '\n' => {
+                    if (pos + 2 > msg_limit) break;
+                    buf[pos] = '\\';
+                    buf[pos + 1] = 'n';
+                    pos += 2;
+                },
+                '\r' => {},
+                0x00...0x09, 0x0b...0x0c, 0x0e...0x1f, 0x7f => {
+                    if (!writeUnicodeEscapeByte(buf, &pos, msg_limit, c)) break;
+                },
+                else => {
+                    if (pos + 1 > msg_limit) break;
+                    buf[pos] = c;
+                    pos += 1;
+                },
+            }
+            idx += 1;
+        } else {
+            const seq_len = std.unicode.utf8ByteSequenceLength(c) catch {
+                if (!writeUnicodeEscapeByte(buf, &pos, msg_limit, c)) break;
+                idx += 1;
+                continue;
+            };
+            if (idx + seq_len > msg.len) {
+                if (!writeUnicodeEscapeByte(buf, &pos, msg_limit, c)) break;
+                idx += 1;
+                continue;
+            }
+            const seq = msg[idx .. idx + seq_len];
+            const cp = std.unicode.utf8Decode(seq) catch {
+                if (!writeUnicodeEscapeByte(buf, &pos, msg_limit, c)) break;
+                idx += 1;
+                continue;
+            };
+            if (cp == 0x2028 or cp == 0x2029) {
+                if (pos + 6 > msg_limit) break;
+                const esc = if (cp == 0x2028) "\\u2028" else "\\u2029";
+                @memcpy(buf[pos .. pos + 6], esc);
+                pos += 6;
+            } else {
+                if (pos + seq_len > msg_limit) break;
+                @memcpy(buf[pos .. pos + seq_len], seq);
+                pos += seq_len;
+            }
+            idx += seq_len;
         }
     }
 
@@ -462,4 +511,58 @@ test "formatPanicScript returns empty on tiny buffers instead of slicing prefix"
     var buf35: [35]u8 = undefined;
     const min_valid = formatPanicScript(&buf35, "boom", 0xdeadbeef);
     try testing.expectEqualStrings("console.error(\"Z-TS WASM PANIC: \");", min_valid);
+}
+
+test "formatPanicScript escapes control chars, U+2028/U+2029, invalid UTF-8, and preserves UTF-8 boundaries" {
+    var buf: [640]u8 = undefined;
+
+    const ctrl = formatPanicScript(&buf, "\x00\t\x1b\x7f", null);
+    try testing.expectEqualStrings(
+        "console.error(\"Z-TS WASM PANIC: \\u0000\\u0009\\u001b\\u007f\");",
+        ctrl,
+    );
+    const parsed_ctrl = try std.json.parseFromSlice([]const u8, testing.allocator, ctrl[14 .. ctrl.len - 2], .{});
+    defer parsed_ctrl.deinit();
+    try testing.expectEqualStrings("Z-TS WASM PANIC: \x00\t\x1b\x7f", parsed_ctrl.value);
+
+    const seps = formatPanicScript(&buf, "a\u{2028}b\u{2029}c", null);
+    try testing.expectEqualStrings(
+        "console.error(\"Z-TS WASM PANIC: a\\u2028b\\u2029c\");",
+        seps,
+    );
+    const parsed_seps = try std.json.parseFromSlice([]const u8, testing.allocator, seps[14 .. seps.len - 2], .{});
+    defer parsed_seps.deinit();
+    try testing.expectEqualStrings("Z-TS WASM PANIC: a\u{2028}b\u{2029}c", parsed_seps.value);
+
+    const invalid = formatPanicScript(&buf, "\xff\xfe\xe3\x81", null);
+    try testing.expectEqualStrings(
+        "console.error(\"Z-TS WASM PANIC: \\u00ff\\u00fe\\u00e3\\u0081\");",
+        invalid,
+    );
+    try testing.expect(std.unicode.utf8ValidateSlice(invalid));
+    const parsed_invalid = try std.json.parseFromSlice([]const u8, testing.allocator, invalid[14 .. invalid.len - 2], .{});
+    defer parsed_invalid.deinit();
+
+    // Multi-byte UTF-8 boundary: prefix(32) + "a"(1) + "あ"(3) + close(3) = 39 bytes.
+    // A 38-byte buffer leaves only 2 bytes before close, so "あ" is omitted intact.
+    var utf8_tight: [38]u8 = undefined;
+    const trunc_utf8 = formatPanicScript(&utf8_tight, "aあb", null);
+    try testing.expectEqualStrings("console.error(\"Z-TS WASM PANIC: a\");", trunc_utf8);
+    try testing.expect(std.unicode.utf8ValidateSlice(trunc_utf8));
+
+    var utf8_fit: [39]u8 = undefined;
+    const fit_utf8 = formatPanicScript(&utf8_fit, "aあb", null);
+    try testing.expectEqualStrings("console.error(\"Z-TS WASM PANIC: aあ\");", fit_utf8);
+    try testing.expect(std.unicode.utf8ValidateSlice(fit_utf8));
+    const parsed_fit = try std.json.parseFromSlice([]const u8, testing.allocator, fit_utf8[14 .. fit_utf8.len - 2], .{});
+    defer parsed_fit.deinit();
+    try testing.expectEqualStrings("Z-TS WASM PANIC: aあ", parsed_fit.value);
+
+    // Control-char escape needs 6 bytes: 32 + 1("a") + 5(<6) + 3 = 41 bytes stops before "\t".
+    var esc_tight: [41]u8 = undefined;
+    const trunc_esc = formatPanicScript(&esc_tight, "a\tb", null);
+    try testing.expectEqualStrings("console.error(\"Z-TS WASM PANIC: a\");", trunc_esc);
+    const parsed_trunc_esc = try std.json.parseFromSlice([]const u8, testing.allocator, trunc_esc[14 .. trunc_esc.len - 2], .{});
+    defer parsed_trunc_esc.deinit();
+    try testing.expectEqualStrings("Z-TS WASM PANIC: a", parsed_trunc_esc.value);
 }
