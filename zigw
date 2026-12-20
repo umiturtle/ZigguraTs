@@ -142,6 +142,9 @@ if [[ "${1:-}" == "zig-path" ]]; then
   exit 0
 fi
 
+SAFE_HELPERS=(--dep zts_safe_cast --dep zts_escape)
+SAFE_MODULES=(-Mzts_safe_cast=src/core/safe_cast.zig -Mzts_escape=src/core/escape.zig)
+
 if [[ "${1:-}" == "quick-test" ]]; then
   shift
   cd "$SCRIPT_DIR"
@@ -155,12 +158,16 @@ pub const enable_windows = false;
 pub const enable_headless_mock = true;
 pub const export_c_api = false;
 EOF
-  TAURI_DEPS=(
+  FOUNDATION_DEPS=(
+    "${SAFE_HELPERS[@]}" --dep agora_core -Mzts_foundation=src/core/foundation.zig
     -Magora_core="$AGORA_CORE"
-    --dep agora_core -Mzts_foundation=src/core/foundation.zig
+    "${SAFE_MODULES[@]}"
+  )
+  TAURI_DEPS=(
+    "${FOUNDATION_DEPS[@]}"
     --dep zts_foundation -Mzts_web=src/core/web.zig
     --dep zts_foundation --dep zts_web -Mzts_core=src/core/mod.zig
-    --dep zts_foundation -Mzts_rpc=src/rpc/mod.zig
+    "${SAFE_HELPERS[@]}" --dep zts_foundation -Mzts_rpc=src/rpc/mod.zig
   )
   WASM_DEPS=(
     "${TAURI_DEPS[@]}"
@@ -168,7 +175,7 @@ EOF
   )
   SSG_DEPS=(
     "${WASM_DEPS[@]}"
-    --dep zts_foundation --dep zts_web --dep zts_core --dep zts_rpc --dep zts_tauri -Mzts_wasm=src/wasm/mod.zig
+    "${SAFE_HELPERS[@]}" --dep zts_foundation --dep zts_web --dep zts_core --dep zts_rpc --dep zts_tauri -Mzts_wasm=src/wasm/mod.zig
   )
   FULL_DEPS=(
     "${SSG_DEPS[@]}"
@@ -177,22 +184,23 @@ EOF
     --dep zts_foundation --dep webview_options -Mzts_webview=src/webview/mod.zig
     -Mwebview_options=.zig-cache/quick_webview_options.zig
   )
+  "$ZIG_BIN" test src/core/safe_cast.zig "$@"
+  "$ZIG_BIN" test src/core/escape.zig "$@"
   # `zts_webview` (HeadlessMock + `coords.zig` CSS⇔Cocoa math) links no OS library when both
   # native backends are disabled, so it stays in the sub-second `quick-test` loop (`M3-01`).
   "$ZIG_BIN" test --dep zts_foundation --dep webview_options -Mroot=src/webview/mod.zig \
-    --dep agora_core -Mzts_foundation=src/core/foundation.zig \
-    -Magora_core="$AGORA_CORE" \
+    "${FOUNDATION_DEPS[@]}" \
     -Mwebview_options=.zig-cache/quick_webview_options.zig "$@"
   "$ZIG_BIN" test --dep zts_foundation --dep zts_web --dep zts_core --dep zts_rpc -Mroot=src/tauri/mod.zig "${TAURI_DEPS[@]}" "$@"
-  "$ZIG_BIN" test --dep zts_foundation --dep zts_web --dep zts_core --dep zts_rpc --dep zts_tauri -Mroot=src/wasm/mod.zig "${WASM_DEPS[@]}" "$@"
+  "$ZIG_BIN" test "${SAFE_HELPERS[@]}" --dep zts_foundation --dep zts_web --dep zts_core --dep zts_rpc --dep zts_tauri -Mroot=src/wasm/mod.zig "${WASM_DEPS[@]}" "$@"
   "$ZIG_BIN" test --dep zts_foundation --dep zts_web --dep zts_wasm -Mroot=src/ssg/mod.zig "${SSG_DEPS[@]}" "$@"
-  # `zts` CLI (`M5-02`): pure argument parsing + the `init` template, no library imports at all.
-  "$ZIG_BIN" test -Mroot=src/cli/mod.zig "$@"
+  # `zts` CLI (`M5-02`): pure argument parsing + the `init` template.
+  "$ZIG_BIN" test "${SAFE_HELPERS[@]}" -Mroot=src/cli/mod.zig "${SAFE_MODULES[@]}" "$@"
   # Documentation renderer (`M5-06`): Markdown → HTML, sidebar/search generators, link checker.
-  "$ZIG_BIN" test -Mroot=src/docsite/mod.zig "$@"
+  "$ZIG_BIN" test "${SAFE_HELPERS[@]}" -Mroot=src/docsite/mod.zig "${SAFE_MODULES[@]}" "$@"
   # Packager (`M5-03`): `.deb` writer, AppDir/`.app` plans, `.ico`/PE resource injection. Pure Zig,
   # so the whole bundler is in the fast loop instead of only being exercised by `zts package`.
-  "$ZIG_BIN" test -Mroot=src/bundler/mod.zig "$@"
+  "$ZIG_BIN" test "${SAFE_HELPERS[@]}" -Mroot=src/bundler/mod.zig "${SAFE_MODULES[@]}" "$@"
   # Build-time asset pipeline (`M5-01`): pure Zig, covered here as its own header states.
   "$ZIG_BIN" test -Mroot=src/build_tools/assets.zig "$@"
   exec "$ZIG_BIN" test --dep zts_foundation --dep zts_web --dep zts_core --dep zts_rpc --dep zts_bridge --dep zts_webview --dep zts_tauri --dep zts_wasm --dep zts_ssg -Mroot=src/root.zig "${FULL_DEPS[@]}" "$@"
@@ -205,7 +213,8 @@ fi
 #   * `zig build docs`         (renders the site; broken links/anchors fail the build)
 if [[ "${1:-}" == "docs-check" ]]; then
   shift
-  "$ZIG_BIN" test -Mroot=src/docsite/mod.zig "$@"
+  cd "$SCRIPT_DIR"
+  "$ZIG_BIN" test "${SAFE_HELPERS[@]}" -Mroot=src/docsite/mod.zig "${SAFE_MODULES[@]}" "$@"
   python3 scripts/check-docs.py
   python3 scripts/check-os-boundary.py
   ZTS_ZIG="$ZIG_BIN" python3 scripts/doc-tests.py

@@ -27,8 +27,16 @@ const core = @import("zts_core");
 const rpc = @import("zts_rpc");
 const isolation = @import("isolation.zig");
 const acl = @import("acl.zig");
+const ingress = @import("ingress.zig");
 const asset_scope = @import("asset_scope.zig");
 const protocol_asset = @import("protocol_asset.zig");
+
+/// Origin checked by the IPC ingress allowlist.
+pub const ValidatedOrigin = ingress.ValidatedOrigin;
+/// IPC invocation admitted by the complete ingress pipeline.
+pub const AuthorizedCall = ingress.AuthorizedCall;
+/// Authorization behavior when no capability policy is configured.
+pub const AclFallback = ingress.AclFallback;
 
 /// A request/response header. Values are borrowed slices, never NUL terminated. Identical to
 /// `rpc.HeaderView`, so incoming IPC headers flow into `rpc.Ctx.raw_headers` without copying.
@@ -112,8 +120,8 @@ pub const RoutedResponse = struct {
 
 /// Everything the protocol layer needs that is not per-request.
 pub const ProtocolConfig = struct {
-    /// Secret every `ipc://` and `postMessage` request must present, verified in constant time.
-    invoke_key: []const u8,
+    /// Secret every `ipc://` and `postMessage` request must present. Empty disables invocation.
+    invoke_key: []const u8 = "",
     /// Embedded frontend the `tauri://` route serves, if any.
     assets: ?*const web.Assets = null,
     /// Whether to inject the IPC bootstrap into served HTML.
@@ -140,31 +148,15 @@ pub const ProtocolConfig = struct {
     isolation_asset_prefix: []const u8 = "/isolation/",
     /// Optional fail-closed Tauri capability policy for incoming IPC commands.
     acl_policy: ?*const acl.Policy = null,
+    /// Access rule when `acl_policy` is absent. Denial is the default.
+    acl_fallback: AclFallback = .deny_all,
     /// Resolves a native window id to the registered Tauri window label.
-    acl_window_label: ?*const fn (?*anyopaque, Allocator, core.WindowId) Allocator.Error!?[]const u8 = null,
+    acl_window_label: ?ingress.WindowLabelResolver = null,
     /// Context passed to `acl_window_label`.
     acl_window_label_ctx: ?*anyopaque = null,
     /// Mutable runtime grants added after a file dialog, checked alongside `asset_allow_globs`.
     asset_scope: ?*asset_scope.AssetScope = null,
 };
-
-var default_isolation_replay: isolation.ReplayGuard = .{};
-
-/// Constant-time secret equality backed by `std.crypto.timing_safe.eql` (optimizer-opaque).
-fn constantTimeEql(a: []const u8, b: []const u8) bool {
-    if (a.len <= 128 and b.len <= 128) {
-        var buf_a: [128]u8 = @splat(0);
-        var buf_b: [128]u8 = @splat(0);
-        @memcpy(buf_a[0..a.len], a);
-        @memcpy(buf_b[0..b.len], b);
-        return std.crypto.timing_safe.eql([128]u8, buf_a, buf_b) and a.len == b.len;
-    }
-    var ha: [32]u8 = undefined;
-    var hb: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(a, &ha, .{});
-    std.crypto.hash.sha2.Sha256.hash(b, &hb, .{});
-    return std.crypto.timing_safe.eql([32]u8, ha, hb) and a.len == b.len;
-}
 
 fn hexNibble(c: u8) ?u4 {
     return switch (c) {
@@ -251,15 +243,6 @@ pub fn classifyUri(uri: []const u8) ParsedSchemeTarget {
     return .{ .kind = .unknown, .path = clean_path };
 }
 
-const IpcDispatchInput = struct {
-    window_id: core.WindowId,
-    invoke_key: []const u8,
-    origin: ?[]const u8,
-    cmd_name: []const u8,
-    body: []const u8,
-    headers: []const HeaderPair = &.{},
-};
-
 /// Routes WebView custom-protocol and `postMessage` requests. Holds no heap-owned state of its
 /// own so the same router value serves every window.
 pub const ProtocolRouter = struct {
@@ -287,16 +270,9 @@ pub const ProtocolRouter = struct {
         };
     }
 
-    /// Whether `Origin` may call IPC; missing (`null`), empty, `"null"`, `file://`, `about:`,
-    /// and unlisted remote origins are rejected (fail closed).
+    /// Whether `Origin` passes the ingress allowlist (not full command authorization).
     pub fn isAllowedOrigin(self: *const ProtocolRouter, origin_opt: ?[]const u8) bool {
-        const origin = origin_opt orelse return false;
-        if (origin.len == 0 or std.ascii.eqlIgnoreCase(origin, "null")) return false;
-        if (foundation.url.isBuiltInLocalWebViewOrigin(origin)) return true;
-        for (self.config.extra_allowed_origins) |extra| {
-            if (std.ascii.eqlIgnoreCase(origin, extra)) return true;
-        }
-        return false;
+        return ValidatedOrigin.validate(origin_opt, self.config.extra_allowed_origins) != null;
     }
 
     /// Creates a 32-byte invoke key as 64 lowercase hex characters using the host CSPRNG, failing
@@ -341,16 +317,13 @@ pub const ProtocolRouter = struct {
         req: IncomingSchemeRequest,
         raw_path: []const u8,
     ) RoutedResponse {
-        const provided_key = req.header("Tauri-Invoke-Key") orelse {
-            return ipcForbidden("{\"code\":\"ForbiddenMissingInvokeKey\"}");
-        };
-
         var scratch_arena = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch_arena.deinit();
         const scratch = scratch_arena.allocator();
 
         const encoded_cmd = std.mem.trimStart(u8, raw_path, "/");
         const cmd_name = percentDecodeRawAlloc(scratch, encoded_cmd) catch {
+            if (self.config.acl_policy == null and self.config.acl_fallback == .deny_all) return ipcForbidden("Forbidden");
             return .{
                 .status_code = 400,
                 .content_type = "application/json",
@@ -359,9 +332,9 @@ pub const ProtocolRouter = struct {
             };
         };
 
-        return self.dispatchAuthorizedIpc(host, .{
+        return self.authorizeAndDispatch(host, scratch, .{
             .window_id = req.window_id,
-            .invoke_key = provided_key,
+            .invoke_key = req.header("Tauri-Invoke-Key"),
             .origin = req.header("Origin"),
             .cmd_name = cmd_name,
             .body = req.body,
@@ -369,61 +342,36 @@ pub const ProtocolRouter = struct {
         });
     }
 
-    fn dispatchAuthorizedIpc(
+    fn authorizeAndDispatch(
         self: *const ProtocolRouter,
         host: core.Host,
-        input: IpcDispatchInput,
+        scratch: Allocator,
+        input: ingress.Input,
     ) RoutedResponse {
-        if (!constantTimeEql(input.invoke_key, self.config.invoke_key)) {
-            return ipcForbidden("{\"code\":\"ForbiddenInvalidInvokeKey\"}");
-        }
-        const origin = input.origin orelse return ipcForbidden("{\"code\":\"ForbiddenOrigin\"}");
-        if (!self.isAllowedOrigin(origin)) {
-            return ipcForbidden("{\"code\":\"ForbiddenOrigin\"}");
-        }
-
-        var scratch_arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer scratch_arena.deinit();
-        const scratch = scratch_arena.allocator();
-
         var call_ctx: core.CallContext = .{
             .host = host,
             .window_id = input.window_id,
         };
-        var rpc_ctx = rpc.Ctx.init(self.io, scratch)
-            .withEnv(&call_ctx)
-            .withRawRequest(input.body, input.headers);
-        rpc_ctx.origin = origin;
+        var rpc_ctx = rpc.Ctx.init(self.io, scratch).withEnv(&call_ctx);
+        const call = ingress.authorizeCall(.{
+            .invoke_key = self.config.invoke_key,
+            .extra_allowed_origins = self.config.extra_allowed_origins,
+            .acl_policy = self.config.acl_policy,
+            .acl_fallback = self.config.acl_fallback,
+            .acl_window_label = self.config.acl_window_label,
+            .acl_window_label_ctx = self.config.acl_window_label_ctx,
+            .default_window_label = self.config.default_window_label,
+            .isolation_key = self.config.isolation_key,
+            .isolation_replay = self.config.isolation_replay,
+        }, input, &rpc_ctx) catch |err| switch (err) {
+            inline else => |code| return ipcForbidden(@errorName(code)),
+        };
+        return self.dispatchAuthorized(call);
+    }
 
-        if (self.config.acl_policy) |policy| {
-            const resolver = self.config.acl_window_label orelse
-                return ipcForbidden("{\"code\":\"ForbiddenAclWindow\"}");
-            const label_opt = resolver(self.config.acl_window_label_ctx, scratch, input.window_id) catch
-                return ipcForbidden("{\"code\":\"ForbiddenAclWindow\"}");
-            const label = label_opt orelse
-                return ipcForbidden("{\"code\":\"ForbiddenAclWindow\"}");
-            if (!policy.authorizeCall(&rpc_ctx, input.cmd_name, label)) {
-                return ipcForbidden("{\"code\":\"Forbidden\"}");
-            }
-        }
-
-        const dispatch_body: []const u8 = if (self.config.isolation_key) |key| blk: {
-            const replay_guard = self.config.isolation_replay orelse &default_isolation_replay;
-            const plain = isolation.open(
-                scratch,
-                key,
-                input.cmd_name,
-                input.window_id.toU53(),
-                input.body,
-                replay_guard,
-            ) catch {
-                return ipcForbidden("{\"code\":\"ForbiddenIsolationEnvelope\"}");
-            };
-            rpc_ctx.raw_body = plain;
-            break :blk plain;
-        } else input.body;
-
-        var out = self.rpc_handler.dispatch(self.allocator, &rpc_ctx, input.cmd_name, dispatch_body);
+    fn dispatchAuthorized(self: *const ProtocolRouter, call: AuthorizedCall) RoutedResponse {
+        if (!call.verifySeal()) return ipcForbidden("Forbidden");
+        var out = self.rpc_handler.dispatch(self.allocator, call.ctx, call.cmd_name, call.payload);
         defer out.deinit();
 
         const out_slice = out.body.slice();
@@ -614,7 +562,7 @@ pub const ProtocolRouter = struct {
         const env = parsed.value;
         const payload_json = extractFieldRawJson(raw_message, "payload") orelse "{}";
 
-        var res = self.dispatchAuthorizedIpc(host, .{
+        var res = self.authorizeAndDispatch(host, scratch, .{
             .window_id = window_id,
             .invoke_key = env.__TAURI_INVOKE_KEY__,
             .origin = origin,
@@ -640,12 +588,12 @@ pub const ProtocolRouter = struct {
     }
 };
 
-fn ipcForbidden(body: []const u8) RoutedResponse {
+fn ipcForbidden(comptime code: []const u8) RoutedResponse {
     return .{
         .status_code = 403,
         .content_type = "application/json",
         .tauri_response = "error",
-        .body = core.OwnedBytes.static(body),
+        .body = core.OwnedBytes.static("{\"code\":\"" ++ code ++ "\"}"),
     };
 }
 
@@ -694,7 +642,31 @@ fn isUnderIsolationPrefix(prefix: []const u8, canon: []const u8) bool {
     return std.mem.startsWith(u8, canon, prefix) and canon[prefix.len] == '/';
 }
 
+test "default ProtocolConfig fails closed for scheme and postMessage IPC" {
+    const testing = std.testing;
+    var rec = core.RecordingHost.init(testing.allocator);
+    defer rec.deinit();
+    const win = try rec.host().createWindow(.{ .label = "main" });
+    var bound = rpc.Schema(.{}).bind(.{});
+    var router = ProtocolRouter.init(testing.allocator, testing.io, ProtocolConfig{}, bound.handler());
+    for ([_][]const u8{ "", "key" }) |key| {
+        router.config.invoke_key = key;
+        var res = router.handleRequest(rec.host(), .{
+            .window_id = win,
+            .method = "POST",
+            .uri = "ipc://localhost/ping",
+            .headers = &.{ .{ .name = "Origin", .value = "tauri://localhost" }, .{ .name = "Tauri-Invoke-Key", .value = key } },
+        });
+        defer res.body.deinit();
+        try testing.expectEqual(@as(u16, 403), res.status_code);
+        try testing.expectEqualStrings("{\"code\":\"Forbidden\"}", res.body.slice());
+    }
+    router.handlePostMessage(rec.host(), win, "tauri://localhost", "{\"cmd\":\"ping\",\"callback\":1,\"error\":2,\"__TAURI_INVOKE_KEY__\":\"key\"}");
+    try testing.expectEqualStrings("window.__TAURI_INTERNALS__.runCallback(2,{\"code\":\"Forbidden\"});", rec.eval_log.items[0]);
+}
+
 test {
+    _ = ingress;
     _ = @import("protocol_test.zig");
     _ = @import("protocol_asset_test.zig");
 }

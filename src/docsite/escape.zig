@@ -8,43 +8,13 @@
 //!   reference use it, because their output lands inside single-quoted contexts too.
 
 const std = @import("std");
+const escape = @import("zts_escape");
 
 /// Writes `text` with `<`, `>`, `&` and `"` replaced by their entities.
-pub fn writeText(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
-    var start: usize = 0;
-    for (text, 0..) |ch, i| {
-        const entity: []const u8 = switch (ch) {
-            '<' => "&lt;",
-            '>' => "&gt;",
-            '&' => "&amp;",
-            '"' => "&quot;",
-            else => continue,
-        };
-        if (i > start) try writer.writeAll(text[start..i]);
-        try writer.writeAll(entity);
-        start = i + 1;
-    }
-    if (start < text.len) try writer.writeAll(text[start..]);
-}
+pub const writeText = escape.writeHtmlText;
 
 /// Like [`writeText`], and also turns `'` into `&#39;`.
-pub fn writeStrict(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
-    var start: usize = 0;
-    for (text, 0..) |ch, i| {
-        const entity: []const u8 = switch (ch) {
-            '<' => "&lt;",
-            '>' => "&gt;",
-            '&' => "&amp;",
-            '"' => "&quot;",
-            '\'' => "&#39;",
-            else => continue,
-        };
-        if (i > start) try writer.writeAll(text[start..i]);
-        try writer.writeAll(entity);
-        start = i + 1;
-    }
-    if (start < text.len) try writer.writeAll(text[start..]);
-}
+pub const writeStrict = escape.writeHtmlStrict;
 
 test "writeText escapes the four markup characters and keeps apostrophes" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);

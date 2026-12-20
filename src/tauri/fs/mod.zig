@@ -24,34 +24,68 @@
 
 const std = @import("std");
 
+/// Scope implementation and path-resolution API.
 pub const scope = @import("scope.zig");
+/// Filesystem RPC command implementations and state.
 pub const commands = @import("commands.zig");
 
+/// Common base-directory options accepted by FS commands.
 pub const BaseOptions = commands.BaseOptions;
+/// `plugin:fs|*` RPC command namespace.
 pub const Commands = commands.Commands;
+/// Copy-source and copy-destination base-directory options.
 pub const CopyOptions = commands.CopyOptions;
+/// One directory-listing result.
 pub const DirEntry = commands.DirEntry;
+/// A file resource stored in the shared resource table.
 pub const FileHandle = commands.FileHandle;
+/// Filesystem metadata returned by `stat` and `lstat`.
 pub const FileInfo = commands.FileInfo;
+/// Errors exposed by the filesystem plugin.
 pub const FsError = commands.FsError;
+/// State required by the filesystem RPC commands.
 pub const FsState = commands.FsState;
+/// Directory-creation options.
 pub const MkdirOptions = commands.MkdirOptions;
+/// Sealed capability for a pinned directory descriptor.
+pub const PinnedDir = scope.PinnedDir;
+/// Compatibility alias for [`PinnedTarget`].
+pub const PinnedEntry = scope.PinnedEntry;
+/// Compatibility alias for [`PinnedTarget`].
+pub const PinnedParent = scope.PinnedParent;
+/// Sealed capability for an entry and its pinned parent descriptor.
+pub const PinnedTarget = scope.PinnedTarget;
+/// Directory-listing options.
 pub const ReadDirOptions = commands.ReadDirOptions;
+/// Remove options, including recursive deletion.
 pub const RemoveOptions = commands.RemoveOptions;
+/// Rename-source and rename-destination base-directory options.
 pub const RenameOptions = commands.RenameOptions;
+/// File-writing options.
 pub const WriteOptions = commands.WriteOptions;
+/// Path-scope resolution errors.
 pub const ResolveError = scope.ResolveError;
+/// Filesystem capability root set.
 pub const Scope = scope.Scope;
+/// One configured scope root.
 pub const ScopeRoot = scope.Root;
+/// Pure component-aware path containment check.
 pub const allowsPath = scope.allowsPath;
+/// Canonicalizes a path after resolving its symlinks.
 pub const canonicalizeAlloc = scope.canonicalizeAlloc;
+/// Maximum size of a single FS read or write payload.
 pub const default_max_io_bytes = commands.default_max_io_bytes;
+/// Maximum number of chained symlinks resolved during canonicalization.
 pub const max_symlink_hops = scope.max_symlink_hops;
+/// Path equality using the selected path style.
 pub const pathEql = scope.pathEql;
+/// Splits a normalized absolute path into root and remainder.
 pub const splitRoot = scope.splitRoot;
+/// Converts an OS file stat to the wire-compatible metadata structure.
 pub const toFileInfo = commands.toFileInfo;
 
 test {
+    _ = @import("pinned.zig");
     _ = scope;
     _ = commands;
 }

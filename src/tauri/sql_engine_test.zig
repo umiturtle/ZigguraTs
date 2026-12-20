@@ -603,3 +603,49 @@ test "FileSqlDriver: rollbackDb reload failure poisons Db without overwriting va
         try testing.expectEqualStrings("SENTINEL-UNTOUCHED", disk);
     }
 }
+
+test "FileSqlDriver: equivalent relative paths share one Db instance" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var drv = FileSqlDriver.init(testing.allocator, testing.io, tmp.dir);
+    defer drv.deinit();
+    const d = drv.driver();
+    const a = try d.vtable.open(d.ctx, "app.db");
+    const b = try d.vtable.open(d.ctx, "./app.db");
+    const c = try d.vtable.open(d.ctx, "sub//../app.db");
+    const other = try d.vtable.open(d.ctx, "other.db");
+    try testing.expect(a != b and b != c and a != other);
+
+    _ = try d.vtable.execute(d.ctx, a, "CREATE TABLE t (x INT)", &.{});
+    _ = try d.vtable.execute(d.ctx, b, "INSERT INTO t VALUES (7)", &.{});
+    // The write through `b` is visible through `c`: one shared table, not diverging copies.
+    var rs = try d.vtable.select(d.ctx, c, testing.allocator, "SELECT x FROM t", &.{});
+    defer rs.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), rs.rows.len);
+    try testing.expectEqual(@as(i53, 7), rs.rows[0][0].int);
+    // `other.db` is a different file and stays empty of that table.
+    try testing.expectError(error.QueryFailed, d.vtable.select(d.ctx, other, testing.allocator, "SELECT x FROM t", &.{}));
+    for ([_]u32{ a, b, c, other }) |id| d.vtable.close(d.ctx, id);
+}
+
+test "sql_parser: left subtree height counts toward max_expr_depth for OR/AND chains" {
+    var pa: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer pa.deinit();
+    const a = pa.allocator();
+    const Case = struct { left: []const u8, op: []const u8, ok_chain: usize };
+    // `left` has operator height 2, so at most 62 chained operators still fit in 64 levels.
+    const cases = [_]Case{
+        .{ .left = "a = 1 AND b = 2", .op = " OR c = 3", .ok_chain = 62 },
+        .{ .left = "(a = 1 OR b = 2)", .op = " AND c = 3", .ok_chain = 62 },
+    };
+    for (cases) |c| {
+        for ([_]usize{ c.ok_chain, c.ok_chain + 1, 64 }) |n| {
+            var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+            defer aw.deinit();
+            try aw.writer.print("SELECT a FROM t WHERE {s}", .{c.left});
+            for (0..n) |_| try aw.writer.writeAll(c.op);
+            const res = sql_parser.parse(a, aw.written());
+            if (n <= c.ok_chain) _ = try res else try testing.expectError(error.Syntax, res);
+        }
+    }
+}

@@ -5,6 +5,8 @@ const Allocator = std.mem.Allocator;
 const core = @import("zts_core");
 const rpc = @import("zts_rpc");
 const acl = @import("acl.zig");
+const acl_scope = @import("acl_scope.zig");
+const fs_scope = @import("fs/scope.zig");
 const path_mod = @import("path.zig");
 const plugins = @import("plugins.zig");
 const testing = std.testing;
@@ -58,15 +60,52 @@ pub fn hasControlChar(target: []const u8) bool {
 
 /// Returns `true` when `p` must be rejected by `plugin:opener|open_path` (both before and after
 /// normalization): empty, control chars, leading `-`, UNC/device prefixes, URI schemes,
-/// climbing `..` paths, or Windows leading `/` and drive-relative (`C:..`) paths.
+/// climbing `..` paths, or Windows root-relative and drive-relative (`C:..`) paths.
 pub fn isUnsafeOpenPath(style: path_mod.PathStyle, p: []const u8) bool {
     if (p.len == 0 or hasControlChar(p) or p[0] == '-' or isUncPath(p) or hasUriScheme(p)) return true;
     if (std.mem.eql(u8, p, "..") or std.mem.startsWith(u8, p, "../") or std.mem.startsWith(u8, p, "..\\")) return true;
     if (style == .windows) {
-        if (p[0] == '/') return true;
+        if (p[0] == '/' or p[0] == '\\') return true;
         if (p.len >= 2 and std.ascii.isAlphabetic(p[0]) and p[1] == ':' and (p.len < 3 or (p[2] != '\\' and p[2] != '/'))) return true;
     }
     return false;
+}
+
+/// Validates a URL before applying the opener's ACL scopes.
+pub fn isSafeOpenUrl(url: []const u8) bool {
+    if (std.ascii.startsWithIgnoreCase(url, "mailto:")) return acl_scope.isValidMailtoUrl(url);
+    const scheme_len: usize = if (std.ascii.startsWithIgnoreCase(url, "https://")) 8 else if (std.ascii.startsWithIgnoreCase(url, "http://")) 7 else return false;
+    return url.len > scheme_len and !hasControlChar(url) and std.mem.indexOfScalar(u8, url, '\\') == null;
+}
+
+/// Returns an owned absolute path for the ACL check and OS opener after resolving existing
+/// symlink/reparse components. Relative paths are anchored to the current working directory.
+/// This does not pin the target against subsequent filesystem changes by another process.
+pub fn resolveOpenPathAlloc(io: Io, scratch: Allocator, style: path_mod.PathStyle, raw_path: []const u8) (Allocator.Error || error{InvalidValue})![]u8 {
+    if (isUnsafeOpenPath(style, raw_path)) return error.InvalidValue;
+    const normalized = try path_mod.normalizeWithStyle(scratch, style, raw_path);
+    defer scratch.free(normalized);
+    if (isUnsafeOpenPath(style, normalized)) return error.InvalidValue;
+
+    const anchored = if (path_mod.isAbsoluteWithStyle(style, normalized)) null else blk: {
+        const cwd = std.process.currentPathAlloc(io, scratch) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidValue,
+        };
+        defer scratch.free(cwd);
+        break :blk try path_mod.joinWithStyle(scratch, style, &.{ cwd, normalized });
+    };
+    defer if (anchored) |owned| scratch.free(owned);
+    const abs = anchored orelse normalized;
+    if (isUnsafeOpenPath(style, abs)) return error.InvalidValue;
+
+    const canonical = fs_scope.canonicalizeNormalizedAlloc(io, scratch, style, abs) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidValue,
+    };
+    errdefer scratch.free(canonical);
+    if (isUnsafeOpenPath(style, canonical)) return error.InvalidValue;
+    return canonical;
 }
 
 /// Builds shell-handler argv without spawning a process; available on every host OS.
@@ -327,8 +366,8 @@ test "plugin:opener|open_url enforces ACL scopes, deny rules, and URL validation
             .json =
             \\{"identifier":"opener-url","permissions":[
             \\  {"identifier":"opener:allow-open-url",
-            \\   "allow":[{"url":"https://allowed.example/**"},{"url":"http://allowed.example/**"}],
-            \\   "deny":[{"url":"https://allowed.example/admin/**"}]}
+            \\   "allow":[{"url":"https://allowed.example/**"},{"url":"http://allowed.example/**"},{"url":"mailto:*@allowed.example"}],
+            \\   "deny":[{"url":"https://allowed.example/admin/**"},{"url":"mailto:admin@allowed.example"}]}
             \\]}
             ,
         }},
@@ -348,7 +387,12 @@ test "plugin:opener|open_url enforces ACL scopes, deny rules, and URL validation
 
     try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_url", .{ .url = "https://evil.example/x" }, 400, "OutOfScope");
     try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_url", .{ .url = "https://allowed.example/admin/panel" }, 400, "OutOfScope");
-    try testing.expectEqual(@as(usize, 2), spy.calls);
+    try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_url", .{ .url = "mailto:admin@allowed.example" }, 400, "OutOfScope");
+    try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_url", .{ .url = "mailto:user@allowed.example.evil.test" }, 400, "OutOfScope");
+    const allowed_mailto = "mailto:team@allowed.example?subject=Hi";
+    try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_url", .{ .url = allowed_mailto }, 200, null);
+    try testing.expectEqualStrings(allowed_mailto, spy.lastTarget());
+    try testing.expectEqual(@as(usize, 3), spy.calls);
 
     const invalid_urls = [_][]const u8{
         "javascript:alert(1)",
@@ -356,6 +400,9 @@ test "plugin:opener|open_url enforces ACL scopes, deny rules, and URL validation
         "https://",
         "http://",
         "mailto:",
+        "mailto:team@allowed.example\\",
+        "mailto:team@allowed.example\r\n",
+        "mailto:team@allowed.example?cc=extra@evil.test",
         "https://allowed.example\r\n",
         "https://allowed.example\x00",
         "https://allowed.example\x7f",
@@ -363,7 +410,7 @@ test "plugin:opener|open_url enforces ACL scopes, deny rules, and URL validation
     for (invalid_urls) |bad| {
         try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_url", .{ .url = bad }, 400, "InvalidValue");
     }
-    try testing.expectEqual(@as(usize, 2), spy.calls);
+    try testing.expectEqual(@as(usize, 3), spy.calls);
 
     // 2. Wildcard allow + deny blocks denied URLs without invoking provider.
     var wildcard_policy = try acl.Policy.init(testing.allocator, .{
@@ -383,9 +430,9 @@ test "plugin:opener|open_url enforces ACL scopes, deny rules, and URL validation
     var wild_bound = OpenerTestSchema.bind(.{ .opener = &state }).withAuthCtx(wildcard_policy.context(), acl.Policy.authorizeCtx);
     var wild_handler = wild_bound.handler();
     try dispatchOpenerJson(&wild_handler, scratch, "plugin:opener|open_url", .{ .url = "https://partner.example/ok" }, 200, null);
-    try testing.expectEqual(@as(usize, 3), spy.calls);
+    try testing.expectEqual(@as(usize, 4), spy.calls);
     try dispatchOpenerJson(&wild_handler, scratch, "plugin:opener|open_url", .{ .url = "https://blocked.example/secret" }, 400, "OutOfScope");
-    try testing.expectEqual(@as(usize, 3), spy.calls);
+    try testing.expectEqual(@as(usize, 4), spy.calls);
 
     // 3. Unscoped grant permits mailto: with a non-empty body and fails on missing permission.
     var unscoped_policy = try acl.Policy.init(testing.allocator, .{
@@ -398,7 +445,7 @@ test "plugin:opener|open_url enforces ACL scopes, deny rules, and URL validation
     var unscoped_bound = OpenerTestSchema.bind(.{ .opener = &state }).withAuthCtx(unscoped_policy.context(), acl.Policy.authorizeCtx);
     var unscoped_handler = unscoped_bound.handler();
     try dispatchOpenerJson(&unscoped_handler, scratch, "plugin:opener|open_url", .{ .url = "mailto:team@example.com" }, 200, null);
-    try testing.expectEqual(@as(usize, 4), spy.calls);
+    try testing.expectEqual(@as(usize, 5), spy.calls);
 
     var empty_policy = try acl.Policy.init(testing.allocator, .{
         .files = &.{.{
@@ -410,7 +457,7 @@ test "plugin:opener|open_url enforces ACL scopes, deny rules, and URL validation
     var denied_bound = OpenerTestSchema.bind(.{ .opener = &state }).withAuthCtx(empty_policy.context(), acl.Policy.authorizeCtx);
     var denied_handler = denied_bound.handler();
     try dispatchOpenerJson(&denied_handler, scratch, "plugin:opener|open_url", .{ .url = "https://allowed.example/docs" }, 403, "Forbidden");
-    try testing.expectEqual(@as(usize, 4), spy.calls);
+    try testing.expectEqual(@as(usize, 5), spy.calls);
 }
 
 test "plugin:opener|open_path enforces normalization, UNC/scheme rejection, and ACL scopes" {
@@ -456,10 +503,8 @@ test "plugin:opener|open_path enforces normalization, UNC/scheme rejection, and 
         try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_path", .{ .path = "/app/secret/key.txt" }, 400, "OutOfScope");
         try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_path", .{ .path = "/D:C:\\Windows" }, 400, "OutOfScope");
 
-        // Windows drive path is permitted when ACL allows it (never misclassified as a URI scheme).
-        try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_path", .{ .path = "C:\\Users\\app\\note.txt" }, 200, null);
-        try testing.expectEqual(@as(usize, 2), spy.calls);
-        try testing.expectEqualStrings("C:\\Users\\app\\note.txt", spy.lastTarget());
+        // On POSIX a drive-looking path is still relative and is scoped after anchoring to cwd.
+        try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_path", .{ .path = "C:\\Users\\app\\note.txt" }, 400, "OutOfScope");
     }
 
     const calls_before_invalid = spy.calls;
@@ -516,7 +561,8 @@ test "plugin:opener|open_path enforces normalization, UNC/scheme rejection, and 
 
     // Windows case-folded deny rule blocks case variants without invoking provider.
     policy.withPlatform(.windows);
-    try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_path", .{ .path = "C:\\Users\\app\\SECRET\\key.txt" }, 400, "OutOfScope");
+    const case_variant = if (path_mod.PathStyle.current() == .windows) "C:\\Users\\app\\SECRET\\key.txt" else "/app/SECRET/key.txt";
+    try dispatchOpenerJson(&handler, scratch, "plugin:opener|open_path", .{ .path = case_variant }, 400, "OutOfScope");
     try testing.expectEqual(calls_before_invalid, spy.calls);
 
     // Direct call with `testing.allocator` as `ctx.scratch` leaks 0 bytes.
@@ -528,4 +574,65 @@ test "plugin:opener|open_path enforces normalization, UNC/scheme rejection, and 
         try testing.expectEqualStrings("/app/docs/direct.txt", spy.lastTarget());
         try testing.expectError(error.OutOfScope, plugins.OpenerCommands.open_path(&direct_ctx, &state, .{ .path = "/app/docs/../../etc/passwd" }));
     }
+}
+
+test "opener resolves symlink components before applying ACL and refuses loops" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    const style = path_mod.PathStyle.current();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "allowed", .default_dir);
+    try tmp.dir.createDir(io, "outside", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/note.txt", .data = "outside" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "allowed/ok.txt", .data = "inside" });
+    tmp.dir.symLink(io, "../outside", "allowed/escape", .{ .is_directory = true }) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => if (style == .windows) return error.SkipZigTest else return err,
+        else => return err,
+    };
+    try tmp.dir.symLink(io, "loop", "allowed/loop", .{});
+    try tmp.dir.symLink(io, "ok.txt", "allowed/inside", .{});
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+    const escaped = try path_mod.joinWithStyle(alloc, style, &.{ root, "allowed/escape/note.txt" });
+    defer alloc.free(escaped);
+    const outside = try path_mod.joinWithStyle(alloc, style, &.{ root, "outside/note.txt" });
+    defer alloc.free(outside);
+    const canonical = try resolveOpenPathAlloc(io, alloc, style, escaped);
+    defer alloc.free(canonical);
+    try testing.expectEqualStrings(outside, canonical);
+
+    const pattern = try path_mod.joinWithStyle(alloc, style, &.{ root, "allowed/**" });
+    defer alloc.free(pattern);
+    const scope = try std.json.Stringify.valueAlloc(alloc, .{.{ .allow = .{.{ .path = pattern }} }}, .{});
+    defer alloc.free(scope);
+    var ctx = rpc.Ctx.init(io, alloc);
+    ctx.acl_scope_json = scope;
+    try testing.expect(acl.scopeAllowsPath(&ctx, escaped));
+    try testing.expect(!acl.scopeAllowsPath(&ctx, canonical));
+
+    var spy: SpyOpener = .{};
+    var state = try plugins.PluginState.init(alloc, io, .{ .opener = spy.provider() });
+    defer state.deinit();
+    try testing.expectError(error.OutOfScope, plugins.OpenerCommands.open_path(&ctx, &state, .{ .path = escaped }));
+    const loop = try path_mod.joinWithStyle(alloc, style, &.{ root, "allowed/loop" });
+    defer alloc.free(loop);
+    try testing.expectError(error.InvalidValue, plugins.OpenerCommands.open_path(&ctx, &state, .{ .path = loop }));
+    if (style == .posix) {
+        try tmp.dir.symLink(io, "bad\nname", "allowed/unsafe", .{});
+        const unsafe_target = try path_mod.joinWithStyle(alloc, style, &.{ root, "allowed/unsafe" });
+        defer alloc.free(unsafe_target);
+        try testing.expectError(error.InvalidValue, resolveOpenPathAlloc(io, alloc, style, unsafe_target));
+    }
+    try testing.expectEqual(@as(usize, 0), spy.calls);
+
+    const inside = try path_mod.joinWithStyle(alloc, style, &.{ root, "allowed/inside" });
+    defer alloc.free(inside);
+    const ok = try path_mod.joinWithStyle(alloc, style, &.{ root, "allowed/ok.txt" });
+    defer alloc.free(ok);
+    try plugins.OpenerCommands.open_path(&ctx, &state, .{ .path = inside });
+    try testing.expectEqual(@as(usize, 1), spy.calls);
+    try testing.expectEqualStrings(ok, spy.lastTarget());
 }

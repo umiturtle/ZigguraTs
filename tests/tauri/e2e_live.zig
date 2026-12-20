@@ -27,58 +27,92 @@ const tauri = zts.tauri;
 
 const bundled_suite_js = @embedFile("e2e_bundle");
 
+/// One tick from the test's streaming command.
 pub const FrameTick = struct {
+    /// Zero-based frame number.
     seq: u32,
+    /// Presentation time in milliseconds.
     pts_ms: f64,
+    /// Frame label visible to JavaScript.
     tag: []const u8,
 };
 
+/// Resource information returned by the archive test command.
 pub const ArchiveStats = struct {
+    /// Handle in the runtime resource table.
     rid: u53,
+    /// Echo of the test archive magic.
     magic: []const u8,
 };
 
+/// Final result reported by the JavaScript suite.
 pub const SuiteSummary = struct {
+    /// Whether all checks passed.
     ok: bool,
+    /// Transport mode exercised by the suite.
     mode: []const u8,
+    /// Number of assertions performed.
     checks_run: u32,
+    /// Number of received channel events.
     streamed_count: u32,
+    /// Number of one-shot listener invocations.
     once_hits: u32,
+    /// Number of persistent listener invocations.
     listen_hits: u32,
+    /// Whether the suite observed a drag request.
     drag_triggered: bool,
+    /// Failure detail, if any.
     error_message: []const u8,
 };
 
 const PackResourceEntry = struct {
     closed_counter: *std.atomic.Value(usize),
 
+    /// Records disposal of the resource table entry.
     pub fn deinit(self: *PackResourceEntry) void {
         _ = self.closed_counter.fetchAdd(1, .acq_rel);
     }
 };
 
+/// Runtime state bound to the test commands.
 pub const DemoAppState = struct {
+    /// Allocator for owned results and errors.
     allocator: Allocator,
+    /// Core plugins exercised by the suite.
     plugins: *tauri.CorePluginStates,
+    /// Count of test archives disposed by the runtime.
     closed_packs: std.atomic.Value(usize) = .init(0),
+    /// Set when the JavaScript suite reports a result.
     suite_done: std.atomic.Value(bool) = .init(false),
+    /// Whether the reported result passed.
     suite_ok: bool = false,
+    /// Number of reported assertions.
     checks_run: u32 = 0,
+    /// Number of reported channel events.
     streamed_count: u32 = 0,
+    /// Number of reported one-shot listener invocations.
     once_hits: u32 = 0,
+    /// Number of reported persistent listener invocations.
     listen_hits: u32 = 0,
+    /// Whether the client observed a drag request.
     drag_triggered: bool = false,
+    /// Owned detail for the first reported failure.
     error_detail: ?[]u8 = null,
+    /// Optional host to wake on suite completion.
     wakeup_host: ?core.Host = null,
 
+    /// Frees owned suite error detail.
     pub fn deinit(self: *DemoAppState) void {
         if (self.error_detail) |msg| self.allocator.free(msg);
     }
 };
 
+/// Application commands exercised by the JavaScript test suite.
 pub const DemoCommands = struct {
+    /// State injected into demo command handlers.
     pub const RpcState = DemoAppState;
 
+    /// Inserts a test archive resource and returns its handle.
     pub fn open_pack(state: *DemoAppState, args: struct { magic: []const u8 }) !ArchiveStats {
         const rid = try state.plugins.resources.insertOwned(PackResourceEntry, .{
             .closed_counter = &state.closed_packs,
@@ -86,6 +120,7 @@ pub const DemoCommands = struct {
         return .{ .rid = rid, .magic = args.magic };
     }
 
+    /// Streams synthetic frames to JavaScript, then closes the channel.
     pub fn stream_frames(
         ctx: *rpc.Ctx,
         args: struct {
@@ -108,6 +143,7 @@ pub const DemoCommands = struct {
         return args.count;
     }
 
+    /// Inverts a binary request payload for the binary IPC round trip.
     pub fn invert_bytes(state: *DemoAppState, args: rpc.Bytes) !core.OwnedBytes {
         const src = args.slice();
         const out = try state.allocator.alloc(u8, src.len);
@@ -115,6 +151,7 @@ pub const DemoCommands = struct {
         return core.OwnedBytes.fromOwnedSlice(state.allocator, out);
     }
 
+    /// Emits a test event from the native event bus.
     pub fn emit_from_backend(
         ctx: *rpc.Ctx,
         state: *DemoAppState,
@@ -124,10 +161,12 @@ pub const DemoCommands = struct {
         try state.plugins.events.emit(call_ctx.host, ctx.scratch, args.event_name, .{ .step = args.step });
     }
 
+    /// Returns the number of drag requests observed for the main window.
     pub fn drag_count(state: *DemoAppState) u53 {
         return @intCast(state.plugins.windows.dragCount("main"));
     }
 
+    /// Records and signals the final JavaScript suite result.
     pub fn report_suite_result(state: *DemoAppState, args: SuiteSummary) !bool {
         state.suite_ok = args.ok;
         state.checks_run = args.checks_run;
@@ -144,7 +183,9 @@ pub const DemoCommands = struct {
     }
 };
 
+/// Schema used to generate the checked-in demo client bindings.
 pub const DemoOnlySchema = rpc.Schema(.{ .app = DemoCommands });
+/// Schema used by the E2E runtime, including the core plugins.
 pub const FullE2eSchema = tauri.withCorePlugins(DemoOnlySchema);
 
 test "1. Generated TypeScript client snapshot matches DemoOnlySchema.ts_bindings byte-for-byte" {
@@ -328,6 +369,7 @@ test "3. Native WebKit2GTK 4.1 DesktopRuntime runs unmodified @tauri-apps/api v2
 
     const rt = zts.DesktopRuntime.create(testing.allocator, testing.io, .{
         .backend = .native,
+        .acl_fallback = .allow_all_insecure,
         .app = .{ .name = "Z-Ts Studio", .version = "2.7.0", .identifier = "jp.zts.studio" },
         .paths = .{
             .resource_dir = asset_root,

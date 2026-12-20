@@ -11,11 +11,9 @@ const paths = @import("paths.zig");
 const i18n = @import("i18n.zig");
 const learn_path = @import("learn_path.zig");
 const frameworks = @import("frameworks.zig");
-const escape = @import("escape.zig");
+const escape = @import("zts_escape");
 
-/// Renders one source file into `out` (no link rewrites).
-///
-/// Two directives exist, both expanded *before* the Markdown renderer sees the page:
+/// Expands standalone directives before Markdown rendering:
 /// * `<!-- learn-path -->` → the five-step list from `learn_path.zig`;
 /// * `<!-- framework-picker -->` → the bilingual library chooser from `frameworks.zig`;
 /// * `<!-- source: path -->` → a localised "source" caption for the example snippet below it.
@@ -77,10 +75,12 @@ fn expandDirectives(arena: Allocator, bytes: []const u8, lang: i18n.Lang) ![]con
     return out.toOwnedSlice();
 }
 
+/// Renders one source file into `out` without link rewrites.
 pub fn renderInto(arena: Allocator, cwd: Io.Dir, io: Io, out: anytype, index: *const xref_index.Index) !void {
     try renderIntoWithRewrites(arena, cwd, io, out, &.{}, index);
 }
 
+/// Renders one source file into `out` using the supplied link rewrites and cross-reference index.
 pub fn renderIntoWithRewrites(arena: Allocator, cwd: Io.Dir, io: Io, out: anytype, rewrites: []const markdown.Rewrite, index: *const xref_index.Index) !void {
     const bytes = cwd.readFileAlloc(io, out.source, arena, .limited(8 * 1024 * 1024)) catch |err| {
         std.debug.print("docsite: cannot read {s}: {t}\n", .{ out.source, err });
@@ -112,6 +112,7 @@ pub fn renderIntoWithRewrites(arena: Allocator, cwd: Io.Dir, io: Io, out: anytyp
     out.xrefs = try xrefs.toOwnedSlice(arena);
 }
 
+/// Renders the localized related API list, with links relative to the current page.
 pub fn renderRelatedApi(arena: Allocator, page_href: []const u8, lang: i18n.Lang, xrefs: []const markdown.Xref) ![]const u8 {
     if (xrefs.len == 0) return "";
     var out: std.Io.Writer.Allocating = .init(arena);
@@ -122,7 +123,7 @@ pub fn renderRelatedApi(arena: Allocator, page_href: []const u8, lang: i18n.Lang
         .en => "API mentioned on this page",
     };
     try w.writeAll("<aside class=\"related\"><h2>");
-    try escape.writeStrict(w, title);
+    try escape.writeHtmlStrict(w, title);
     try w.writeAll("</h2><ul>");
     var seen: usize = 0;
     outer: for (xrefs) |xref| {
@@ -131,9 +132,13 @@ pub fn renderRelatedApi(arena: Allocator, page_href: []const u8, lang: i18n.Lang
         }
         seen += 1;
         try w.writeAll("<li><a href=\"");
-        try escape.writeStrict(w, try paths.relativeHref(arena, page_href, xref.href));
+        const href = try paths.relativeHref(arena, page_href, xref.href);
+        escape.writeUrlAttr(w, href) catch |err| switch (err) {
+            error.UnsafeUrl => try w.writeByte('#'),
+            error.WriteFailed => return error.WriteFailed,
+        };
         try w.writeAll("\"><code>");
-        try escape.writeStrict(w, xref.name);
+        try escape.writeHtmlStrict(w, xref.name);
         try w.writeAll("</code></a></li>");
         if (seen >= 24) break;
     }
@@ -150,6 +155,7 @@ fn pageTitle(arena: Allocator, headings: []const markdown.Heading, source_path: 
     return arena.dupe(u8, base[0 .. base.len - 3]);
 }
 
+/// Estimates reading length from plain text, counting ASCII words and non-ASCII bytes.
 pub fn countWords(plain: []const u8) usize {
     var words: usize = 0;
     var in_word = false;
@@ -172,6 +178,7 @@ pub fn countWords(plain: []const u8) usize {
     return words;
 }
 
+/// Writes a site file, creating missing parent directories relative to `dir`.
 pub fn writeInDir(io: Io, arena: Allocator, dir: Io.Dir, sub_path: []const u8, data: []const u8) !void {
     if (std.mem.lastIndexOfScalar(u8, sub_path, '/')) |slash| {
         if (slash > 0) try dir.createDirPath(io, sub_path[0..slash]);
@@ -180,8 +187,20 @@ pub fn writeInDir(io: Io, arena: Allocator, dir: Io.Dir, sub_path: []const u8, d
     _ = arena;
 }
 
+/// Writes ordinary HTML text without escaping apostrophes.
 pub fn writeEscaped(w: *std.Io.Writer, text: []const u8) !void {
-    try @import("escape.zig").writeText(w, text);
+    try escape.writeHtmlText(w, text);
+}
+
+test "related API footer neutralizes unsafe final hrefs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const body = try renderRelatedApi(arena.allocator(), "index.html", .en, &.{
+        .{ .name = "Bad", .href = " JaVaScRiPt:x" },
+        .{ .name = "Good", .href = "api/index.html?x=1&y='2'" },
+    });
+    try std.testing.expect(std.mem.find(u8, body, "href=\"#\"><code>Bad") != null);
+    try std.testing.expect(std.mem.find(u8, body, "href=\"api/index.html?x=1&amp;y=&#39;2&#39;\"><code>Good") != null);
 }
 
 test "the learn-path directive expands only on its own line" {

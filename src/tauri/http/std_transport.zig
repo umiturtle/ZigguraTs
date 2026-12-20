@@ -63,17 +63,27 @@ pub const StdHttpTransport = struct {
 
     fn sendThunk(ctx: ?*anyopaque, req: *const plugin.Request) plugin.TransportError!plugin.Response {
         const self: *StdHttpTransport = @ptrCast(@alignCast(ctx.?));
-        return self.send(req);
+        // Requests not minted by `HttpState.sendChecked` carry no proof of authorization.
+        const target = req.target orelse return error.ProtocolError;
+        return self.sendAuthorized(target, req);
     }
 
     /// Performs exactly one HTTP exchange (following no redirect) and returns the response head
     /// with an open, streaming body.
     ///
-    /// Resolves DNS hostnames up front and pins validated public IPv4 peers before any socket
-    /// connection is opened, blocking private/loopback/link-local targets unless
-    /// `block_private_hosts` is `false`. Only the response status text and response headers are
+    /// `target` must be a sealed `AuthorizedHttpTarget` for exactly `req.url`; anything else fails
+    /// with `ProtocolError` before any socket work. Resolves DNS hostnames up front and pins
+    /// validated public IPv4 peers (trying up to `max_candidates` in order) before any socket
+    /// connection is opened, blocking private/loopback/link-local targets when either
+    /// `block_private_hosts` or the target demands it. Only the response status text and headers are
     /// retained in the `Body` arena; request URLs and headers are borrowed only through `receiveHead`.
-    pub fn send(self: *StdHttpTransport, req: *const plugin.Request) plugin.TransportError!plugin.Response {
+    pub fn sendAuthorized(
+        self: *StdHttpTransport,
+        target: plugin.AuthorizedHttpTarget,
+        req: *const plugin.Request,
+    ) plugin.TransportError!plugin.Response {
+        if (!target.verifySeal() or !std.mem.eql(u8, target.url.url, req.url)) return error.ProtocolError;
+        const block_private = self.block_private_hosts or target.block_private_hosts;
         const method = std.meta.stringToEnum(std_http.Method, req.method) orelse return error.ProtocolError;
         const uri = std.Uri.parse(req.url) catch return error.ProtocolError;
         const protocol: std_http.Client.Protocol = if (std.ascii.eqlIgnoreCase(uri.scheme, "http"))
@@ -116,7 +126,7 @@ pub const StdHttpTransport = struct {
             out.* = .{ .name = h.name, .value = h.value };
         }
 
-        if (self.block_private_hosts and scope.isPrivateHost(raw_host)) {
+        if (block_private and scope.isPrivateHost(raw_host)) {
             return error.PrivateAddressBlocked;
         }
 
@@ -127,12 +137,12 @@ pub const StdHttpTransport = struct {
         };
 
         if (Io.net.IpAddress.parse(host_slice, port)) |addr| {
-            if (self.block_private_hosts and scope.isPrivateIp(addr)) {
+            if (block_private and scope.isPrivateIp(addr)) {
                 return error.PrivateAddressBlocked;
             }
         } else |_| {
             if (is_bracketed) return error.ProtocolError;
-            conn_opt = try self.connectResolvedHost(host_slice, port, protocol);
+            conn_opt = try connectPinnedHost(&self.client, host_slice, port, protocol, block_private);
         }
 
         const state = self.openBody() catch return error.OutOfMemory;
@@ -156,87 +166,6 @@ pub const StdHttpTransport = struct {
         return state.adoptHead(&resp, req.timeout_ms);
     }
 
-    fn connectResolvedHost(
-        self: *StdHttpTransport,
-        host_slice: []const u8,
-        port: u16,
-        protocol: std_http.Client.Protocol,
-    ) plugin.TransportError!*std_http.Client.Connection {
-        const orig_host = Io.net.HostName.init(host_slice) catch return error.ProtocolError;
-        var lookup_buf: [32]Io.net.HostName.LookupResult = undefined;
-        var queue: Io.Queue(Io.net.HostName.LookupResult) = .init(&lookup_buf);
-        var lookup_future = self.io.async(Io.net.HostName.lookup, .{
-            orig_host,
-            self.io,
-            &queue,
-            .{ .port = port, .canonical_name_buffer = null },
-        });
-        defer {
-            lookup_future.cancel(self.io) catch {};
-            while (queue.getOneUncancelable(self.io)) |_| {} else |err| switch (err) {
-                error.Closed => {},
-            }
-        }
-
-        const resolved = consumeLookupQueue(self.io, &queue, self.block_private_hosts);
-        lookup_future.await(self.io) catch |err| return mapError(err);
-        if (resolved.saw_private) return error.PrivateAddressBlocked;
-        if (resolved.addr_count == 0) return error.ConnectionFailed;
-
-        if (protocol == .tls) {
-            try self.ensureTlsCaBundle();
-        }
-
-        if (resolved.pinned_ip4) |ip4| {
-            var ip4_buf: [16]u8 = undefined;
-            const ip4_str = std.fmt.bufPrint(&ip4_buf, "{d}.{d}.{d}.{d}", .{
-                ip4.bytes[0], ip4.bytes[1], ip4.bytes[2], ip4.bytes[3],
-            }) catch unreachable;
-            const ip_host = Io.net.HostName.init(ip4_str) catch return error.ProtocolError;
-            return self.client.connectTcpOptions(.{
-                .host = ip_host,
-                .port = port,
-                .protocol = protocol,
-                .proxied_host = orig_host,
-                .proxied_port = port,
-            }) catch |err| return mapError(err);
-        }
-
-        // IPv6-only DNS fallback: Zig 0.17.1 `Io.net.HostName.validate` rejects `:`, so an IPv6
-        // literal cannot be passed to `connectTcpOptions`. TCP/TLS handshake may reach the
-        // resolved peer before this check aborts transmission prior to writing any HTTP bytes
-        // (full IPv6 direct IP pinning is tracked in #108).
-        const conn = self.client.connect(orig_host, port, protocol) catch |err| return mapError(err);
-        if (self.block_private_hosts and scope.isPrivateIp(conn.stream_reader.stream.socket.address)) {
-            conn.closing = true;
-            self.client.connection_pool.release(conn, self.io);
-            return error.PrivateAddressBlocked;
-        }
-        return conn;
-    }
-
-    fn ensureTlsCaBundle(self: *StdHttpTransport) plugin.TransportError!void {
-        if (std_http.Client.disable_tls) return error.ConnectionFailed;
-        {
-            self.client.ca_bundle_lock.lockShared(self.io) catch |err| return mapError(err);
-            defer self.client.ca_bundle_lock.unlockShared(self.io);
-            if (self.client.now != null) return;
-        }
-        var bundle: std.crypto.Certificate.Bundle = .empty;
-        defer bundle.deinit(self.client.allocator);
-        const now = Io.Clock.real.now(self.io);
-        bundle.rescan(self.client.allocator, self.io, now) catch |err| switch (err) {
-            error.Canceled => return error.Cancelled,
-            else => return error.ConnectionFailed,
-        };
-        self.client.ca_bundle_lock.lock(self.io) catch |err| return mapError(err);
-        defer self.client.ca_bundle_lock.unlock(self.io);
-        if (self.client.now == null) {
-            self.client.now = now;
-            std.mem.swap(std.crypto.Certificate.Bundle, &self.client.ca_bundle, &bundle);
-        }
-    }
-
     /// Allocates the response state with its arena up front, so every later failure can simply
     /// call `OpenBody.release`.
     fn openBody(self: *StdHttpTransport) Allocator.Error!*OpenBody {
@@ -245,6 +174,108 @@ pub const StdHttpTransport = struct {
         return state;
     }
 };
+
+/// Resolves `host_slice` once, validates every answer (see `Candidates`) and opens a connection to
+/// a pinned public IPv4 peer (failing over across candidates without re-resolving DNS) with TLS
+/// SNI / certificate checks on the original name. Shared with `plugin:updater`.
+///
+/// Rejects the whole lookup with `PrivateAddressBlocked` if ANY answer is private while
+/// `block_private` is set. IPv6 peers fall back to a by-name connect with a post-connect peer check
+/// (see the stdlib limitation noted inline).
+pub fn connectPinnedHost(
+    client: *std_http.Client,
+    host_slice: []const u8,
+    port: u16,
+    protocol: std_http.Client.Protocol,
+    block_private: bool,
+) plugin.TransportError!*std_http.Client.Connection {
+    const orig_host = Io.net.HostName.init(host_slice) catch return error.ProtocolError;
+    var lookup_buf: [32]Io.net.HostName.LookupResult = undefined;
+    var queue: Io.Queue(Io.net.HostName.LookupResult) = .init(&lookup_buf);
+    var lookup_future = client.io.async(Io.net.HostName.lookup, .{
+        orig_host,
+        client.io,
+        &queue,
+        .{ .port = port, .canonical_name_buffer = null },
+    });
+    defer {
+        lookup_future.cancel(client.io) catch {};
+        while (queue.getOneUncancelable(client.io)) |_| {} else |err| switch (err) {
+            error.Closed => {},
+        }
+    }
+
+    const resolved = consumeLookupQueue(client.io, &queue, block_private);
+    lookup_future.await(client.io) catch |err| return mapError(err);
+    // One private record poisons the whole answer: a rebinding-style mix must not be tried.
+    if (resolved.saw_private) return error.PrivateAddressBlocked;
+    if (resolved.len == 0) return error.ConnectionFailed;
+
+    if (protocol == .tls) {
+        try ensureTlsCaBundle(client);
+    }
+
+    const PinCtx = struct {
+        client: *std_http.Client,
+        host: Io.net.HostName,
+        port: u16,
+        protocol: std_http.Client.Protocol,
+
+        fn tryIp4(c: @This(), ip4: Io.net.Ip4Address) plugin.TransportError!*std_http.Client.Connection {
+            var ip4_buf: [16]u8 = undefined;
+            const ip4_str = std.fmt.bufPrint(&ip4_buf, "{d}.{d}.{d}.{d}", .{
+                ip4.bytes[0], ip4.bytes[1], ip4.bytes[2], ip4.bytes[3],
+            }) catch unreachable;
+            const ip_host = Io.net.HostName.init(ip4_str) catch return error.ProtocolError;
+            // `proxied_host` keeps TLS SNI / certificate verification on the original name.
+            return c.client.connectTcpOptions(.{
+                .host = ip_host,
+                .port = c.port,
+                .protocol = c.protocol,
+                .proxied_host = c.host,
+                .proxied_port = c.port,
+            }) catch |err| return mapError(err);
+        }
+    };
+    const pin_ctx: PinCtx = .{ .client = client, .host = orig_host, .port = port, .protocol = protocol };
+    if (try connectWithFailover(*std_http.Client.Connection, pin_ctx, resolved.slice(), PinCtx.tryIp4)) |conn| return conn;
+
+    // No IPv4 peer is available (IPv6-only answer, or IPv6 candidates remain after IPv4 failed).
+    // Zig 0.17.1 limitation: `Io.net.HostName.validate` rejects `:` so an IPv6 literal cannot go
+    // through `connectTcpOptions`, and `Client.Connection.{Plain,Tls}.create` are file-private, so
+    // a pre-connected IPv6 `Io.net.Stream` cannot be wrapped without patching stdlib internals.
+    // Safe fallback: connect by name (a re-resolution) and verify the *actual peer* address; the
+    // TCP/TLS handshake may reach that peer, but no HTTP byte is written before the check.
+    const conn = client.connect(orig_host, port, protocol) catch |err| return mapError(err);
+    if (block_private and scope.isPrivateIp(conn.stream_reader.stream.socket.address)) {
+        conn.closing = true;
+        client.connection_pool.release(conn, client.io);
+        return error.PrivateAddressBlocked;
+    }
+    return conn;
+}
+
+fn ensureTlsCaBundle(client: *std_http.Client) plugin.TransportError!void {
+    if (std_http.Client.disable_tls) return error.ConnectionFailed;
+    {
+        client.ca_bundle_lock.lockShared(client.io) catch |err| return mapError(err);
+        defer client.ca_bundle_lock.unlockShared(client.io);
+        if (client.now != null) return;
+    }
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    defer bundle.deinit(client.allocator);
+    const now = Io.Clock.real.now(client.io);
+    bundle.rescan(client.allocator, client.io, now) catch |err| switch (err) {
+        error.Canceled => return error.Cancelled,
+        else => return error.ConnectionFailed,
+    };
+    client.ca_bundle_lock.lock(client.io) catch |err| return mapError(err);
+    defer client.ca_bundle_lock.unlock(client.io);
+    if (client.now == null) {
+        client.now = now;
+        std.mem.swap(std.crypto.Certificate.Bundle, &client.ca_bundle, &bundle);
+    }
+}
 
 /// Sends the request body (or a bare head) and flushes it to the socket.
 fn sendRequestBody(request: *std_http.Client.Request, body: []const u8) plugin.TransportError!void {
@@ -423,52 +454,103 @@ test "StdHttpTransport maps every error class and documents the redirect invaria
     try testing.expect(redirect_behavior != .not_allowed);
 }
 
-test "StdHttpTransport refuses unknown methods, schemes and hosts without leaking" {
+test "StdHttpTransport refuses unknown methods, unsealed targets and private hosts without leaking" {
     const testing = std.testing;
     var transport = StdHttpTransport.init(testing.allocator, testing.io);
     defer transport.deinit();
-    const lower: plugin.Request = .{ .method = "get", .url = "http://127.0.0.1:1/", .headers = &.{}, .body = "", .timeout_ms = 0 };
-    try testing.expectError(error.ProtocolError, transport.send(&lower));
-    const ftp: plugin.Request = .{ .method = "GET", .url = "ftp://example.com/x", .headers = &.{}, .body = "", .timeout_ms = 0 };
-    try testing.expectError(error.ProtocolError, transport.send(&ftp));
-    const no_host: plugin.Request = .{ .method = "GET", .url = "http:///x", .headers = &.{}, .body = "", .timeout_ms = 0 };
-    try testing.expectError(error.ProtocolError, transport.send(&no_host));
+    const open: scope.HttpScope = .{ .allow = &.{"http://**"}, .block_private_hosts = false };
+    const T = plugin.AuthorizedHttpTarget;
+    const url = "http://127.0.0.1:1/";
+    const tgt = try T.authorize(&open, null, url);
+    const lower: plugin.Request = .{ .method = "get", .url = url, .headers = &.{}, .body = "", .timeout_ms = 0 };
+    try testing.expectError(error.ProtocolError, transport.sendAuthorized(tgt, &lower));
+    // Non-http(s) schemes and missing hosts never reach the transport: authorization fails first.
+    try testing.expectError(error.InvalidUrl, T.authorize(&open, null, "ftp://example.com/x"));
+    try testing.expectError(error.InvalidUrl, T.authorize(&open, null, "http:///x"));
     const host_hdr = [_]plugin.Header{.{ .name = "Host", .value = "evil.example" }};
-    const bad_hdr: plugin.Request = .{ .method = "GET", .url = "http://127.0.0.1:1/", .headers = &host_hdr, .body = "", .timeout_ms = 0 };
-    try testing.expectError(error.ProtocolError, transport.send(&bad_hdr));
-    const private_v4: plugin.Request = .{ .method = "GET", .url = "http://127.0.0.1:1/", .headers = &.{}, .body = "", .timeout_ms = 0 };
-    try testing.expectError(error.PrivateAddressBlocked, transport.send(&private_v4));
-    const private_v6: plugin.Request = .{ .method = "GET", .url = "http://[::1]:1/", .headers = &.{}, .body = "", .timeout_ms = 0 };
-    try testing.expectError(error.PrivateAddressBlocked, transport.send(&private_v6));
-    const private_host: plugin.Request = .{ .method = "GET", .url = "http://localhost:1/", .headers = &.{}, .body = "", .timeout_ms = 0 };
-    try testing.expectError(error.PrivateAddressBlocked, transport.send(&private_host));
+    const bad_hdr: plugin.Request = .{ .method = "GET", .url = url, .headers = &host_hdr, .body = "", .timeout_ms = 0 };
+    try testing.expectError(error.ProtocolError, transport.sendAuthorized(tgt, &bad_hdr));
+    // Target for another URL, or no target through the vtable, is refused before any socket work.
+    const other: plugin.Request = .{ .method = "GET", .url = "http://127.0.0.1:2/", .headers = &.{}, .body = "", .timeout_ms = 0 };
+    try testing.expectError(error.ProtocolError, transport.sendAuthorized(tgt, &other));
+    const bare: plugin.Request = .{ .method = "GET", .url = url, .headers = &.{}, .body = "", .timeout_ms = 0 };
+    try testing.expectError(error.ProtocolError, transport.transport().vtable.send(transport.transport().ctx, &bare));
+    // The transport's own SSRF guard (default `true`) still applies when the scope is open.
+    const private_v4: plugin.Request = .{ .method = "GET", .url = url, .headers = &.{}, .body = "", .timeout_ms = 0 };
+    try testing.expectError(error.PrivateAddressBlocked, transport.sendAuthorized(tgt, &private_v4));
+    for ([_][]const u8{ "http://[::1]:1/", "http://localhost:1/" }) |u| {
+        const t2 = try T.authorize(&open, null, u);
+        const r: plugin.Request = .{ .method = "GET", .url = u, .headers = &.{}, .body = "", .timeout_ms = 0 };
+        try testing.expectError(error.PrivateAddressBlocked, transport.sendAuthorized(t2, &r));
+    }
 }
 
-const LookupSummary = struct {
-    addr_count: usize = 0,
+/// Most validated resolved addresses retained per lookup (extra answers are drained and ignored).
+pub const max_candidates = 16;
+
+/// Validated, ordered resolved peers of one DNS lookup.
+pub const Candidates = struct {
+    /// Retained candidate addresses (valid for `[0..len]`), in resolver order.
+    addrs: [max_candidates]Io.net.IpAddress = undefined,
+    /// Number of retained candidates.
+    len: usize = 0,
+    /// Whether any resolved address was private while the guard was on (poisons the lookup).
     saw_private: bool = false,
-    pinned_ip4: ?Io.net.Ip4Address = null,
+    /// Total addresses the resolver returned, retained or not.
+    addr_count: usize = 0,
+
+    /// Records `addr`; private addresses set `saw_private` when `block_private` is on.
+    pub fn add(self: *Candidates, addr: Io.net.IpAddress, block_private: bool) void {
+        self.addr_count += 1;
+        if (block_private and scope.isPrivateIp(addr)) {
+            self.saw_private = true;
+        } else if (self.len < max_candidates) {
+            self.addrs[self.len] = addr;
+            self.len += 1;
+        }
+    }
+
+    /// The retained candidates.
+    pub fn slice(self: *const Candidates) []const Io.net.IpAddress {
+        return self.addrs[0..self.len];
+    }
 };
+
+/// Tries each IPv4 candidate in order with `tryIp4(ctx, ip4)` without re-resolving DNS.
+///
+/// Only `ConnectionFailed` / `Timeout` fall through to the next candidate. Returns `null` when no
+/// IPv4 peer connected but IPv6 candidates exist (the caller must fall back to a by-name connect);
+/// otherwise the last failure, or `ConnectionFailed` for an empty list.
+pub fn connectWithFailover(
+    comptime T: type,
+    ctx: anytype,
+    candidates: []const Io.net.IpAddress,
+    comptime tryIp4: anytype,
+) plugin.TransportError!?T {
+    var last: plugin.TransportError = error.ConnectionFailed;
+    var saw_ip6 = false;
+    for (candidates) |cand| switch (cand) {
+        .ip4 => |ip4| {
+            if (tryIp4(ctx, ip4)) |conn| return conn else |err| switch (err) {
+                error.ConnectionFailed, error.Timeout => last = err,
+                else => return err,
+            }
+        },
+        .ip6 => saw_ip6 = true,
+    };
+    if (saw_ip6) return null;
+    return last;
+}
 
 fn consumeLookupQueue(
     io: Io,
     queue: *Io.Queue(Io.net.HostName.LookupResult),
     block_private_hosts: bool,
-) LookupSummary {
-    var summary: LookupSummary = .{};
+) Candidates {
+    var summary: Candidates = .{};
     while (queue.getOneUncancelable(io)) |item| {
         switch (item) {
-            .address => |addr| {
-                summary.addr_count += 1;
-                if (block_private_hosts and scope.isPrivateIp(addr)) {
-                    summary.saw_private = true;
-                } else if (summary.pinned_ip4 == null) {
-                    switch (addr) {
-                        .ip4 => |ip4| summary.pinned_ip4 = ip4,
-                        .ip6 => {},
-                    }
-                }
-            },
+            .address => |addr| summary.add(addr, block_private_hosts),
             .canonical_name => {},
         }
     } else |err| switch (err) {
@@ -504,7 +586,8 @@ test "M6-37: consumeLookupQueue drains >32 async DNS results without deadlock" {
         fut.await(testing.io);
         try testing.expect(!summary.saw_private);
         try testing.expectEqual(@as(usize, 40), summary.addr_count);
-        try testing.expectEqual([4]u8{ 93, 184, 216, 1 }, summary.pinned_ip4.?.bytes);
+        try testing.expectEqual(@as(usize, max_candidates), summary.len);
+        try testing.expectEqual([4]u8{ 93, 184, 216, 1 }, summary.addrs[0].ip4.bytes);
     }
 
     // Private record at index 1 or index 36 triggers saw_private while draining all 40 items without deadlock.

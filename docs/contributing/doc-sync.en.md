@@ -18,10 +18,10 @@ version was verified consistent with the implementation. The source of truth is
 ## Verified against
 
 - **Verified version**: `ziggurats 0.2.0` / Zig `0.17.1`
-- **Verified on**: `2026-12-14`
-- **Base commit**: `455bff4` (HEAD when verification began; the sha256 below identifies the implementation)
-- **Verified with**: `python3 scripts/check-docs.py` · `python3 scripts/gen-framework-tutorials.py --check` · `./zigw docs-check` · `./zigw quick-test` · `./zigw test -Mroot=src/cli/mod.zig` · `./zigw fmt --check src/ build.zig build.zig.zon`
-- **Implementation hash**: `ff202bf9f8dca10aefa74550fa7917b840b3e63e388f38ca755e9c4c0b28f14c`
+- **Verified on**: `2026-12-20`
+- **Base commit**: `ae1bae1` (HEAD when verification began; the sha256 below identifies the implementation)
+- **Verified with**: `python3 scripts/check-docs.py` · `python3 scripts/gen-framework-tutorials.py --check` · `./zigw docs-check` · `./zigw quick-test` · `./zigw test --dep zts_safe_cast --dep zts_escape -Mroot=src/cli/mod.zig -Mzts_safe_cast=src/core/safe_cast.zig -Mzts_escape=src/core/escape.zig` · `./zigw fmt --check src/ build.zig build.zig.zon`
+- **Implementation hash**: `0e5441a3bbc54badc442480dafd37e6b9ccb324874c47ff07eeca008e83e0dcd`
 
 Implementation files compared: `build.zig`, `build.zig.zon`, `src/cli/args.zig`, `src/cli/main.zig`, `src/cli/template.zig`, `src/docsite/main.zig`, `src/docsite/learn_path.zig`, `src/docsite/i18n.zig`, `src/docsite/site.zig`, `src/docsite/frameworks.zig`, `src/docsite/frameworks.json`, `src/docsite/assets/site.js`, `src/docsite/assets/site.css`, `scripts/check-docs.py`, `scripts/gen-framework-tutorials.py`
 

@@ -64,8 +64,19 @@ pub fn main(init: std.process.Init) !void {
 
     const backend: zts.webview.BackendKind = if (selftest) .headless_mock else .auto;
 
+    // Deny-by-default: grant exactly the counter commands plus the core defaults (event listen).
+    var policy = try tauri.acl.Policy.init(gpa, .{ .files = &.{.{
+        .file_name = "counter-capability.json",
+        .json =
+        \\[{"identifier":"counter-main","windows":["main"],"local":true,"permissions":[
+        \\  "core:default","allow-getState","allow-increment","allow-decrement","allow-reset","allow-setStep"]}]
+        ,
+    }} });
+    defer policy.deinit();
+
     const rt = try zts.DesktopRuntime.create(gpa, io, .{
         .backend = backend,
+        .acl_policy = &policy,
         .app = app.app_config,
         .paths = app.path_config,
         .assets = &frontend.assets,

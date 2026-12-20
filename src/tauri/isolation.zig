@@ -200,12 +200,13 @@ pub fn generateKey(io: Io) Io.RandomSecureError!Key {
     return out;
 }
 
-/// Resolves the runtime key from `app.security.pattern.options.keyHex`.
-/// When `hex` is empty or invalid, generates a fresh per-launch cryptographic key via
-/// `io.randomSecure` instead of deriving a predictable key from the app identifier.
-pub fn keyFor(io: Io, hex: []const u8) Io.RandomSecureError!Key {
-    if (parseKeyHex(hex)) |key| return key;
-    return generateKey(io);
+/// Entropy failure or a malformed explicitly configured key.
+pub const KeyForError = Io.RandomSecureError || error{InvalidKeyHex};
+
+/// Resolves `app.security.pattern.options.keyHex`. Only empty hex generates a fresh key.
+pub fn keyFor(io: Io, hex: []const u8) KeyForError!Key {
+    if (hex.len == 0) return generateKey(io);
+    return parseKeyHex(hex) orelse error.InvalidKeyHex;
 }
 
 /// Parses 64 hexadecimal characters into a key. Accepts upper/lowercase; rejects anything else.
@@ -572,13 +573,13 @@ test "runtime isolation keyFor uses explicit hex or generates fresh per-launch r
     const parsed = try keyFor(testing.io, &hex);
     try testing.expectEqualSlices(u8, &supplied, &parsed);
 
-    // Missing or invalid hex generates a fresh cryptographic key every launch (never deterministic!).
+    // Only omitted hex generates a fresh cryptographic key each launch.
     const k1 = try keyFor(testing.io, "");
     const k2 = try keyFor(testing.io, "");
     try testing.expect(!std.mem.eql(u8, &k1, &k2));
 
-    try testing.expect(parseKeyHex("deadbeef") == null);
+    try testing.expectError(error.InvalidKeyHex, keyFor(testing.io, "deadbeef"));
     var bad_hex: [64]u8 = undefined;
     @memset(&bad_hex, 'z');
-    try testing.expect(parseKeyHex(&bad_hex) == null);
+    try testing.expectError(error.InvalidKeyHex, keyFor(testing.io, &bad_hex));
 }

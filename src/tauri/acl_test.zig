@@ -276,3 +276,24 @@ test "P0-2 fix: capability globs use '/' but a Windows canonical path uses '\\'"
     try testing.expect(scopeAllowsUrl(&plain, "https://example.com/api/v1"));
     try testing.expect(!scopeAllowsUrl(&plain, "https://evil.example/api/v1"));
 }
+
+test "mailto scopes bind the recipient and combine with HTTPS allow and deny rules" {
+    var ctx = rpc.Ctx.init(testing.io, testing.allocator);
+    ctx.acl_scope_json =
+        \\[  {"allow":[{"url":"mailto:*@example.com"},{"url":"mailto:exact@partner.test"},{"url":"https://example.com/**"}],
+        \\    "deny":[{"url":"mailto:admin@example.com"},{"url":"https://example.com/admin/**"}]} ]
+    ;
+    for ([_][]const u8{ "mailto:user@EXAMPLE.com?subject=Hello%20there", "mailto:exact@partner.test", "https://example.com/ok" }) |allowed| {
+        try testing.expect(scopeAllowsUrl(&ctx, allowed));
+    }
+    for ([_][]const u8{
+        "mailto:admin@EXAMPLE.com",                "mailto:other@partner.test",                  "mailto:Exact@partner.test",
+        "mailto:user@example.com.evil.test",       "https://example.com/admin/secret",           "mailto:user@example.com\r\n",
+        "mailto:user@example.com\\",               "mailto:user@example.com,other@partner.test", "mailto:user@example.com?bcc=other@partner.test",
+        "mailto:user@example.com?subject=x%0d%0a", "mailto:user%40other.test@example.com",
+    }) |denied| try testing.expect(!scopeAllowsUrl(&ctx, denied));
+    try testing.expect(acl.urlPatternMatch("mailto:*", "mailto:hello@partner.test"));
+    try testing.expect(!acl.urlPatternMatch("mailto:*", "https://partner.test/"));
+    try testing.expect(!acl.urlPatternMatch("mailto:*\r\n", "mailto:hello@partner.test"));
+    try testing.expect(!acl.urlPatternMatch("mailto:*\\@partner.test", "mailto:hello@partner.test"));
+}

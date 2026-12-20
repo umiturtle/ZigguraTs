@@ -242,8 +242,10 @@ test "M6-37: default StdHttpTransport blocks 127.0.0.1 and localhost before serv
     const url_hex = try std.fmt.bufPrint(&url_hex_buf, "http://0x7f.0.0.1:{d}/echo", .{server.port});
 
     for ([_][]const u8{ url_v4, url_local, url_v6, url_dec, url_hex }) |target| {
+        const open: http.HttpScope = .{ .allow = &.{"http://**"}, .block_private_hosts = false };
+        const tgt = try http.AuthorizedHttpTarget.authorize(&open, null, target);
         const req: http.Request = .{ .method = "GET", .url = target, .headers = &.{}, .body = "", .timeout_ms = 0 };
-        try testing.expectError(error.PrivateAddressBlocked, transport.send(&req));
+        try testing.expectError(error.PrivateAddressBlocked, transport.sendAuthorized(tgt, &req));
     }
 
     // Even if HttpScope disables block_private_hosts, StdHttpTransport still blocks before accept().
@@ -310,4 +312,93 @@ test "M6-37: StdHttpTransport OpenBody.cancel unblocks live stalled socket readB
         else => return err,
     }
     try testing.expectEqual(@as(u32, 0), state.openHandles());
+}
+
+const std_transport = http.std_transport;
+
+fn ip4(a: u8, b: u8, c: u8, d: u8) Io.net.IpAddress {
+    return .{ .ip4 = .{ .bytes = .{ a, b, c, d }, .port = 443 } };
+}
+
+fn ip6(text: []const u8) Io.net.IpAddress {
+    return .{ .ip6 = Io.net.Ip6Address.parse(text, 443) catch unreachable };
+}
+
+test "Candidates keeps order, caps at max_candidates and drops nothing silently when public" {
+    var c: std_transport.Candidates = .{};
+    c.add(ip4(93, 184, 216, 34), true);
+    c.add(ip6("2606:2800:220:1::1"), true);
+    try testing.expectEqual(@as(usize, 2), c.len);
+    try testing.expect(c.slice()[0] == .ip4 and c.slice()[1] == .ip6);
+    try testing.expect(!c.saw_private);
+    for (0..40) |i| c.add(ip4(93, 184, 216, @intCast(i)), true);
+    try testing.expectEqual(@as(usize, std_transport.max_candidates), c.len);
+    try testing.expectEqual(@as(usize, 42), c.addr_count);
+}
+
+test "Candidates IPv6 private/public classification honours block_private" {
+    const private = [_][]const u8{ "::1", "fe80::1", "fc00::1", "fd12::1", "ff02::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "2002::1", "64:ff9b::7f00:1" };
+    for (private) |p| {
+        var blocked: std_transport.Candidates = .{};
+        blocked.add(ip6(p), true);
+        try testing.expect(blocked.saw_private and blocked.len == 0);
+        var allowed: std_transport.Candidates = .{};
+        allowed.add(ip6(p), false);
+        try testing.expect(!allowed.saw_private and allowed.len == 1);
+    }
+    const public = [_][]const u8{ "2606:2800:220:1::1", "2001:4860:4860::8888", "::ffff:8.8.8.8" };
+    for (public) |p| {
+        var c: std_transport.Candidates = .{};
+        c.add(ip6(p), true);
+        try testing.expect(!c.saw_private and c.len == 1);
+    }
+    // One private record among public ones poisons the whole lookup.
+    var mixed: std_transport.Candidates = .{};
+    mixed.add(ip4(93, 184, 216, 34), true);
+    mixed.add(ip6("::1"), true);
+    try testing.expect(mixed.saw_private and mixed.len == 1);
+}
+
+const FailoverCtx = struct {
+    fail_first: u8,
+    err: http.TransportError = error.ConnectionFailed,
+    calls: u8 = 0,
+    last: [4]u8 = undefined,
+
+    fn tryIp4(self: *FailoverCtx, a: Io.net.Ip4Address) http.TransportError!u8 {
+        self.calls += 1;
+        self.last = a.bytes;
+        if (self.calls <= self.fail_first) return self.err;
+        return a.bytes[3];
+    }
+};
+
+test "connectWithFailover tries candidates in order and stops at the first success" {
+    const cands = [_]Io.net.IpAddress{ ip4(1, 1, 1, 1), ip4(2, 2, 2, 2), ip4(3, 3, 3, 3) };
+    var ctx: FailoverCtx = .{ .fail_first = 2 };
+    const got = try std_transport.connectWithFailover(u8, &ctx, &cands, FailoverCtx.tryIp4);
+    try testing.expectEqual(@as(?u8, 3), got);
+    try testing.expectEqual(@as(u8, 3), ctx.calls);
+
+    var all_fail: FailoverCtx = .{ .fail_first = 9, .err = error.Timeout };
+    try testing.expectError(error.Timeout, std_transport.connectWithFailover(u8, &all_fail, &cands, FailoverCtx.tryIp4));
+    try testing.expectEqual(@as(u8, 3), all_fail.calls);
+
+    var fatal: FailoverCtx = .{ .fail_first = 9, .err = error.Cancelled };
+    try testing.expectError(error.Cancelled, std_transport.connectWithFailover(u8, &fatal, &cands, FailoverCtx.tryIp4));
+    try testing.expectEqual(@as(u8, 1), fatal.calls);
+
+    var none: FailoverCtx = .{ .fail_first = 0 };
+    try testing.expectError(error.ConnectionFailed, std_transport.connectWithFailover(u8, &none, &.{}, FailoverCtx.tryIp4));
+}
+
+test "connectWithFailover defers IPv6 to the by-name fallback after IPv4 candidates fail" {
+    const mixed = [_]Io.net.IpAddress{ ip6("2606:2800:220:1::1"), ip4(1, 1, 1, 1) };
+    var ctx: FailoverCtx = .{ .fail_first = 1 };
+    try testing.expectEqual(@as(?u8, null), try std_transport.connectWithFailover(u8, &ctx, &mixed, FailoverCtx.tryIp4));
+    try testing.expectEqual(@as(u8, 1), ctx.calls);
+    const v6_only = [_]Io.net.IpAddress{ip6("2001:4860:4860::8888")};
+    var untouched: FailoverCtx = .{ .fail_first = 0 };
+    try testing.expectEqual(@as(?u8, null), try std_transport.connectWithFailover(u8, &untouched, &v6_only, FailoverCtx.tryIp4));
+    try testing.expectEqual(@as(u8, 0), untouched.calls);
 }

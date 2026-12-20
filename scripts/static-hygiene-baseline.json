@@ -69,6 +69,11 @@
   "page-allocator|src/wasm/runtime.zig": 1,
   "recording-host-prod|src/wasm/host.zig": 2,
   "rodata-html-gz-source|src/build_tools/assets.zig": 1,
+  "tauri-raw-cwd-fs|src/tauri/asset_scope.zig": 1,
+  "tauri-raw-cwd-fs|src/tauri/config_import.zig": 1,
+  "tauri-raw-cwd-fs|src/tauri/deep_link_os.zig": 3,
+  "tauri-raw-cwd-fs|src/tauri/plugins.zig": 1,
+  "tauri-raw-cwd-fs|src/tauri/updater/fs_installer.zig": 1,
   "wasm-dep-optimize|build.zig": 1,
   "wasm-dep-optimize|examples/counter/build.zig": 1
 }

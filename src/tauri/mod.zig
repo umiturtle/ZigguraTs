@@ -15,12 +15,19 @@ const Allocator = std.mem.Allocator;
 const core = @import("zts_core");
 const rpc = @import("zts_rpc");
 
+/// Capability policy and per-command scope checks.
 pub const acl = @import("acl.zig");
+/// Runtime grants for the asset protocol.
 pub const asset_scope = @import("asset_scope.zig");
+/// Application metadata and lifecycle commands.
 pub const app = @import("app.zig");
+/// Clipboard plugin and provider interface.
 pub const clipboard = @import("clipboard/mod.zig");
+/// Streaming IPC channels and payload fetch queue.
 pub const channel = @import("channel.zig");
+/// Import of upstream Tauri configuration files.
 pub const config_import = @import("config_import.zig");
+/// Deep-link commands and runtime state.
 pub const deep_link = @import("deep_link.zig");
 /// Desktop OS custom-scheme registration builders and writers.
 pub const deep_link_os = deep_link.os;
@@ -30,47 +37,94 @@ pub const opener_os = @import("opener_os.zig");
 pub const os_info = @import("os_info.zig");
 /// Real shell-handler opener type.
 pub const OsOpener = opener_os.OsOpener;
+/// File dialogs and their provider interface.
 pub const dialog = @import("dialog/mod.zig");
+/// Event delivery and listener registration.
 pub const event = @import("event.zig");
+/// Scoped filesystem plugin.
 pub const fs = @import("fs/mod.zig");
+/// Scoped HTTP client plugin.
 pub const http = @import("http/mod.zig");
+/// IPC origin validation and command authorization.
+pub const ingress = @import("ingress.zig");
+/// Isolation envelope processing and key configuration.
 pub const isolation = @import("isolation.zig");
+/// Image handles and decoding.
 pub const image = @import("image.zig");
+/// JavaScript bootstrap generation for the WebView.
 pub const js_bootstrap = @import("js_bootstrap.zig");
+/// Menu plugin and backend interface.
 pub const menu = @import("menu/mod.zig");
+/// Platform path operations and Tauri base directories.
 pub const path = @import("path.zig");
+/// Additional core plugin command namespaces.
 pub const plugins = @import("plugins.zig");
+/// WebView custom-protocol router and IPC wire types.
 pub const protocol = @import("protocol.zig");
+/// Resource handle table and commands.
 pub const resources = @import("resources.zig");
 /// Opt-in `plugin:sql` (not in `CorePluginsSchema`); merge `sql.Commands` explicitly.
 pub const sql = @import("sql.zig");
+/// Tray icon plugin and backend interface.
 pub const tray = @import("tray/mod.zig");
+/// App updater plugin and transport interface.
 pub const updater = @import("updater/mod.zig");
+/// Monitor enumeration and geometry.
 pub const monitor = @import("monitor.zig");
+/// Webview registry and commands.
 pub const webview = @import("webview.zig");
+/// Window registry and commands.
 pub const window = @import("window.zig");
 
+/// Authorization behavior when no capability policy is configured.
+pub const AclFallback = ingress.AclFallback;
+/// IPC invocation admitted by the complete ingress pipeline.
+pub const AuthorizedCall = ingress.AuthorizedCall;
+/// Origin checked by the IPC ingress allowlist.
+pub const ValidatedOrigin = ingress.ValidatedOrigin;
+/// Static app identity metadata.
 pub const AppConfig = app.AppConfig;
+/// Runtime state for app commands.
 pub const AppState = app.AppState;
+/// Tauri base directory discriminant.
 pub const BaseDirectory = path.BaseDirectory;
+/// Options for generating the WebView initialization script.
 pub const BootstrapOptions = js_bootstrap.BootstrapOptions;
+/// Typed stream of IPC values sent to a JavaScript client.
 pub const Channel = channel.Channel;
+/// Errors from channel operations.
 pub const ChannelError = channel.ChannelError;
+/// Pending channel payloads available to fetch.
 pub const ChannelFetchQueue = channel.ChannelFetchQueue;
+/// Registry and delivery mechanism for listeners.
 pub const EventBus = event.EventBus;
+/// Runtime state for filesystem commands.
 pub const FsState = fs.FsState;
+/// Runtime state for menu commands.
 pub const MenuState = menu.MenuState;
+/// Runtime state for tray commands.
 pub const TrayState = tray.TrayState;
+/// Filesystem path scope.
 pub const FsScope = fs.Scope;
+/// Destination selector for a Tauri event.
 pub const EventTarget = event.EventTarget;
+/// Borrowed IPC request or response header.
 pub const HeaderPair = protocol.HeaderPair;
+/// Incoming WebView custom-protocol request.
 pub const IncomingSchemeRequest = protocol.IncomingSchemeRequest;
+/// Key for isolation envelopes.
 pub const IsolationKey = isolation.Key;
+/// Runtime grants for asset protocol requests.
 pub const AssetScope = asset_scope.AssetScope;
+/// OS target for JavaScript bootstrap generation.
 pub const OsTarget = js_bootstrap.OsTarget;
+/// Base directory state for path commands.
 pub const PathState = path.PathState;
+/// Configuration for the custom-protocol router.
 pub const ProtocolConfig = protocol.ProtocolConfig;
+/// WebView custom-protocol and postMessage router.
 pub const ProtocolRouter = protocol.ProtocolRouter;
+/// Table of resource handles visible to JavaScript.
 pub const ResourceTable = resources.ResourceTable;
 /// Opt-in `plugin:sql` command namespace, for `rpc.merge` / `tauri.mergeSchema`.
 pub const SqlCommands = sql.Commands;
@@ -82,11 +136,17 @@ pub const SqlDriver = sql.SqlDriver;
 pub const FileSqlDriver = sql.FileSqlDriver;
 /// Connection-URL allowlist for `plugin:sql`.
 pub const SqlScope = sql.SqlScope;
+/// Response to a WebView custom-protocol request.
 pub const RoutedResponse = protocol.RoutedResponse;
+/// Live windows and their labels.
 pub const WindowRegistry = window.WindowRegistry;
+/// Live webviews and their host windows.
 pub const WebviewRegistry = webview.WebviewRegistry;
+/// Lookup and enumeration of display monitors.
 pub const MonitorRegistry = monitor.MonitorRegistry;
+/// Wire representation of a window position.
 pub const WirePosition = window.WirePosition;
+/// Wire representation of a window size.
 pub const WireSize = window.WireSize;
 
 // Opt-in plugins: exported for `mergeSchema`, never part of `CorePluginsSchema` / `CorePluginStates`,

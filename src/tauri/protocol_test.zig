@@ -142,13 +142,13 @@ test "ProtocolRouter enforces Invoke-Key & Origin, percent-decodes plugin comman
     const win = try rec.host().createWindow(.{ .label = "main" });
 
     const AppCmds = struct {
+        /// Echoes the invoked name to prove dispatch reached the handler.
         pub fn greet(args: struct { who: []const u8 }) []const u8 {
             return args.who;
         }
     };
     const S = rpc.Schema(.{ .root = AppCmds });
     var bound = S.bind(.{});
-
     const assets: web.Assets = .{
         .entries = &.{
             .{ .path = "/index.html", .bytes = "<html><head></head><body>Hi</body></html>" },
@@ -158,6 +158,7 @@ test "ProtocolRouter enforces Invoke-Key & Origin, percent-decodes plugin comman
 
     const router = ProtocolRouter.init(testing.allocator, testing.io, .{
         .invoke_key = "super-secret-invoke-key",
+        .acl_fallback = .allow_all_insecure,
         .assets = &assets,
         .inject_bootstrap_into_html = true,
         .asset_allow_globs = &.{"allowed/**"},
@@ -234,8 +235,8 @@ test "isolation mode decrypts bound-AAD envelopes, rejects plaintext and replays
     var rec = core.RecordingHost.init(testing.allocator);
     defer rec.deinit();
     const win = try rec.host().createWindow(.{ .label = "main" });
-
     const AppCmds = struct {
+        /// Echoes the decrypted name.
         pub fn greet(args: struct { who: []const u8 }) []const u8 {
             return args.who;
         }
@@ -246,7 +247,6 @@ test "isolation mode decrypts bound-AAD envelopes, rejects plaintext and replays
     const other_key = try isolation.generateKey(testing.io);
     const nonce: isolation.Nonce = .{ 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 42, 43 };
     var replay: isolation.ReplayGuard = .{};
-
     const assets: web.Assets = .{
         .entries = &.{
             .{ .path = "/index.html", .bytes = "<html><head></head><body>app</body></html>" },
@@ -255,6 +255,7 @@ test "isolation mode decrypts bound-AAD envelopes, rejects plaintext and replays
     };
     const router = ProtocolRouter.init(testing.allocator, testing.io, .{
         .invoke_key = "iso-key",
+        .acl_fallback = .allow_all_insecure,
         .assets = &assets,
         .inject_bootstrap_into_html = true,
         .isolation_key = key,
@@ -373,6 +374,7 @@ test "handlePostMessage enforces ACL, Isolation decryption, and Origin checks id
     const win = try rec.host().createWindow(.{ .label = "main" });
 
     const AppCmds = struct {
+        /// Echoes the authorized postMessage payload.
         pub fn greet(args: struct { who: []const u8 }) []const u8 {
             return args.who;
         }
@@ -548,6 +550,7 @@ test "ACL policy gates IPC commands by window label and fails closed without a r
     const win = try rec.host().createWindow(.{ .label = "main" });
 
     const AppCmds = struct {
+        /// Echoes the name for a window authorized by the policy.
         pub fn greet(args: struct { who: []const u8 }) []const u8 {
             return args.who;
         }
@@ -582,6 +585,7 @@ test "ACL policy gates IPC commands by window label and fails closed without a r
     const router = ProtocolRouter.init(testing.allocator, testing.io, .{
         .invoke_key = "k",
         .acl_policy = &policy,
+        .acl_fallback = .allow_all_insecure, // A configured policy still takes precedence.
         .acl_window_label = Resolver.resolve,
         .acl_window_label_ctx = @ptrCast(&label),
     }, bound.handler());
@@ -733,6 +737,7 @@ test "ipc:// exposes raw body and case-insensitive request headers on rpc.Ctx" {
     const win = try rec.host().createWindow(.{ .label = "main" });
 
     const RawCmds = struct {
+        /// Reports the received headers and binary body for assertion.
         pub fn upload(ctx: *rpc.Ctx) error{MissingHeader}![]const u8 {
             const trace = ctx.header("x-trace-id") orelse return error.MissingHeader;
             const ctype = ctx.header("CONTENT-TYPE") orelse return error.MissingHeader;
@@ -749,6 +754,7 @@ test "ipc:// exposes raw body and case-insensitive request headers on rpc.Ctx" {
     const assets: web.Assets = .{ .entries = &.{} };
     const router = ProtocolRouter.init(testing.allocator, testing.io, .{
         .invoke_key = "k",
+        .acl_fallback = .allow_all_insecure,
         .assets = &assets,
     }, bound.handler());
 

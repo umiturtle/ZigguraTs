@@ -555,7 +555,7 @@ SYNC_CHECKS = [
     "python3 scripts/gen-framework-tutorials.py --check",
     "./zigw docs-check",
     "./zigw quick-test",
-    "./zigw test -Mroot=src/cli/mod.zig",
+    "./zigw test --dep zts_safe_cast --dep zts_escape -Mroot=src/cli/mod.zig -Mzts_safe_cast=src/core/safe_cast.zig -Mzts_escape=src/core/escape.zig",
     "./zigw fmt --check src/ build.zig build.zig.zon",
 ]
 

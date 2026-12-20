@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "verified": {
-    "date": "2026-12-14",
-    "commit": "455bff4",
+    "date": "2026-12-20",
+    "commit": "ae1bae1",
     "zts_version": "0.2.0",
     "zig_version": "0.17.1",
     "checks": [
@@ -10,7 +10,7 @@
       "python3 scripts/gen-framework-tutorials.py --check",
       "./zigw docs-check",
       "./zigw quick-test",
-      "./zigw test -Mroot=src/cli/mod.zig",
+      "./zigw test --dep zts_safe_cast --dep zts_escape -Mroot=src/cli/mod.zig -Mzts_safe_cast=src/core/safe_cast.zig -Mzts_escape=src/core/escape.zig",
       "./zigw fmt --check src/ build.zig build.zig.zon"
     ],
     "implementation": [
@@ -30,7 +30,7 @@
       "scripts/check-docs.py",
       "scripts/gen-framework-tutorials.py"
     ],
-    "implementation_sha256": "ff202bf9f8dca10aefa74550fa7917b840b3e63e388f38ca755e9c4c0b28f14c"
+    "implementation_sha256": "0e5441a3bbc54badc442480dafd37e6b9ccb324874c47ff07eeca008e83e0dcd"
   },
   "pages": [
     {
@@ -58,8 +58,8 @@
       "ja": "docs/contributing/doc-sync.md",
       "en": "docs/contributing/doc-sync.en.md",
       "last_rewritten": "2026-10-21",
-      "ja_sha256": "24c597257a4eca3a72599b521ec71fafd3fd726440c6736966b971b1b62f7ff9",
-      "en_sha256": "c0255f075c82787e3efed1412d55201965ab7ff6568e98c242aa03b85c18af80"
+      "ja_sha256": "c460546c496f27c7d2121322fc021369e08e26d91ddfc01ea129ab64fa50acca",
+      "en_sha256": "e10c76c0b09c5cf988f8e56d989e4d20a829460f270d03492c82c2e1ef5ad9d5"
     },
     {
       "ja": "docs/contributing/gitflow.md",

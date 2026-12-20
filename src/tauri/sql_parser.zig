@@ -375,7 +375,7 @@ const Parser = struct {
             try p.expect(.lparen);
             var row: std.ArrayList(*const Expr) = .empty;
             while (true) {
-                try row.append(p.arena, try p.expr());
+                try row.append(p.arena, try p.topExpr());
                 if (!p.accept(.comma)) break;
             }
             try p.expect(.rparen);
@@ -414,14 +414,39 @@ const Parser = struct {
             const col = try p.name();
             const eq = p.advance();
             if (eq.tag != .op or !std.mem.eql(u8, eq.text, "=")) return error.Syntax;
-            try sets.append(p.arena, .{ .column = col, .expr = try p.expr() });
+            try sets.append(p.arena, .{ .column = col, .expr = try p.topExpr() });
             if (!p.accept(.comma)) break;
         }
         return .{ .update = .{ .name = table, .sets = sets.items, .where = try p.optWhere() } };
     }
 
     fn optWhere(p: *Parser) ParseError!?*const Expr {
-        return if (p.acceptKw("WHERE")) try p.expr() else null;
+        return if (p.acceptKw("WHERE")) try p.topExpr() else null;
+    }
+
+    /// Parses a complete expression and enforces `max_expr_depth` on the *finished* tree, counting
+    /// left subtrees of left-associative `OR` / `AND` chains, exactly as `sql_eval.bindExpr` does.
+    /// The incremental `p.depth` checks only bound recursion; they ignore the height of the left operand.
+    fn topExpr(p: *Parser) ParseError!*const Expr {
+        const e = try p.expr();
+        if (exceedsDepth(e, 0)) return error.Syntax;
+        return e;
+    }
+
+    /// Whether some path from `e` holds more than `max_expr_depth` operator nodes below `above`
+    /// ancestors. Recursion is capped at `max_expr_depth + 1` frames.
+    fn exceedsDepth(e: *const Expr, above: usize) bool {
+        const children: [2]?*const Expr = switch (e.*) {
+            .literal, .param, .column => return false,
+            .not => |i| .{ i, null },
+            .and_, .or_ => |c| .{ c[0], c[1] },
+            .cmp => |c| .{ c.l, c.r },
+            .is_null => |n| .{ n.e, null },
+            .like => |l| .{ l.e, l.pattern },
+        };
+        if (above >= max_expr_depth) return true;
+        for (children) |maybe| if (maybe) |c| if (exceedsDepth(c, above + 1)) return true;
+        return false;
     }
 
     fn expr(p: *Parser) ParseError!*const Expr {
