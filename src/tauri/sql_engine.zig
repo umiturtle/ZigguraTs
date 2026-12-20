@@ -128,6 +128,11 @@ pub const FileSqlDriver = struct {
         return @intCast(self.conns.items.len - 1);
     }
 
+    /// Path identity for connection sharing: ASCII case-insensitive on Windows, exact elsewhere.
+    pub fn sqlPathsEqual(style: path_mod.PathStyle, a: []const u8, b: []const u8) bool {
+        return if (style == .windows) std.ascii.eqlIgnoreCase(a, b) else std.mem.eql(u8, a, b);
+    }
+
     fn openImpl(ctx: ?*anyopaque, path: []const u8) SqlError!u32 {
         const self = cast(ctx);
         if (path.len == 0) return error.InvalidUrl;
@@ -144,7 +149,7 @@ pub const FileSqlDriver = struct {
         defer if (!memory) self.allocator.free(norm);
         if (!memory) for (self.conns.items) |slot| {
             const db = slot orelse continue;
-            if (db.path != null and std.mem.eql(u8, db.path.?, norm)) {
+            if (db.path != null and sqlPathsEqual(.current(), db.path.?, norm)) {
                 if (db.poisoned) return error.PersistFailed;
                 if (db.refs == std.math.maxInt(u32)) return error.QueryFailed;
                 db.refs += 1;

@@ -320,6 +320,8 @@ pub fn urlPatternMatchResult(pattern: []const u8, url: []const u8) MatchResult {
     if (parsed.host.len == 0 or std.mem.indexOfScalar(u8, parsed.host, '@') != null) return .eval_error;
 
     // Normalize path up front so malformed or >2048B URLs always surface `.eval_error`.
+    // 2048 bounds only the decoded URL path component (not the whole URL, which `http/scope.zig`
+    // caps at `max_url_len = 8192` for long signed query strings); overflow fails closed (`.eval_error`).
     var norm_buf: [2048]u8 = undefined;
     const canon_path = url_mod.decodeAndNormalizeUrlPath(&norm_buf, parsed.path) catch return .eval_error;
 

@@ -47,8 +47,11 @@ fn releaseHandle(state: *const HandleState, io: Io) void {
 }
 
 /// An open directory descriptor paired with its authorized scope and borrowed canonical path.
+///
+/// Move-only (single-owner): it owns a heap `HandleState` and an OS directory descriptor released by
+/// `close`. Never copy it by value, since a copied handle would be closed twice.
 pub const PinnedDir = struct {
-    /// Opaque private handle state; callers may copy a capability but cannot rewrite its path or descriptor.
+    /// Opaque private handle state. `PinnedDir` is a move-only, single-owner handle owning this heap `HandleState` and an OS directory descriptor; never copy it by value or close it twice.
     _state: ?*const HandleOpaque,
     /// Private authenticity marker checked before every privileged operation.
     _seal: *const Seal,
@@ -149,8 +152,11 @@ test "deleteLinkOrFile removes files, links and empty dirs but never traverses o
 }
 
 /// A pinned parent directory plus its single leaf, authorizing operations on that entry.
+///
+/// Move-only (single-owner): it owns a heap `HandleState` and an OS directory descriptor released by
+/// `close`. Never copy it by value, since a copied handle would be closed twice.
 pub const PinnedTarget = struct {
-    /// Opaque private handle state; callers may copy a capability but cannot rewrite its path or descriptor.
+    /// Opaque private handle state. `PinnedTarget` is a move-only, single-owner handle owning this heap `HandleState` and an OS directory descriptor; never copy it by value or close it twice.
     _state: ?*const HandleOpaque,
     /// Private authenticity marker checked before every privileged operation.
     _seal: *const Seal,
@@ -182,11 +188,24 @@ pub const PinnedTarget = struct {
         const state = self.handleState();
         var effective = opts;
         effective.follow_symlinks = false;
+        if (builtin.os.tag == .windows) {
+            if (state.dir.statFile(io, state.leaf.?, .{ .follow_symlinks = false })) |st| {
+                if (st.kind == .sym_link) return error.SymLinkLoop;
+            } else |err| switch (err) {
+                error.FileNotFound => {},
+                error.Streaming => return error.AccessDenied,
+                else => |e| return e,
+            }
+        }
         const file = try state.dir.openFile(io, state.leaf.?, effective);
         if (builtin.os.tag == .windows) {
             errdefer file.close(io);
-            const st = file.stat(io) catch return error.AccessDenied;
-            if (st.kind == .sym_link) return error.SymLinkLoop;
+            // Zig 0.17.1 opens `.write_only` without FILE_READ_ATTRIBUTES, so `stat` would fail;
+            // the final-path query below needs no access rights and works for every mode.
+            if (effective.mode != .write_only) {
+                const st = file.stat(io) catch return error.AccessDenied;
+                if (st.kind == .sym_link) return error.SymLinkLoop;
+            }
             try verifyWinFileFinalPath(state.scope, io, file, state.canonical);
         }
         return file;
@@ -552,4 +571,24 @@ fn verifyWinOpenedDir(scope: *const scope_mod.Scope, io: Io, dir: Io.Dir) Pinned
     var rp_buf: [std.fs.max_path_bytes]u8 = undefined;
     const actual = normalizeWinExtendedPath(&rp_buf, try dir.realPath(io, &rp_buf));
     if (!scope.allowsCanonical(actual)) return error.OutOfScope;
+}
+
+test "PinnedTarget.openFileNoFollow opens an existing file write_only and truncates it" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "wo.txt", .data = "data" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    const style = path.PathStyle.current();
+    const canonical = try std.fmt.allocPrint(std.testing.allocator, "{s}{c}wo.txt", .{ root, style.sep() });
+    defer std.testing.allocator.free(canonical);
+    var scope = try scope_mod.Scope.initCanonical(std.testing.allocator, io, style, &.{.{ .path = root }});
+    defer scope.deinit();
+    var target = try openPinnedParent(&scope, io, canonical);
+    defer target.close(io);
+    const file = try target.openFileNoFollow(io, .{ .mode = .write_only, .allow_directory = false });
+    defer file.close(io);
+    try file.setLength(io, 0);
+    try std.testing.expectEqual(@as(u64, 0), (try tmp.dir.statFile(io, "wo.txt", .{})).size);
 }

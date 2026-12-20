@@ -30,6 +30,8 @@ pub const ParseOptions = struct {
 };
 
 /// An absolute `http(s)` URL whose scheme, host and port were validated. Borrows the URL bytes.
+///
+/// `_seal` proves the token was minted by this module (it blocks unminted struct literals and `undefined`); it does NOT make the token immutable after minting, so callers must treat minted tokens as immutable.
 pub const ValidatedUrl = struct {
     /// The full URL text this value was parsed from (borrowed, not copied).
     url: []const u8,
@@ -41,7 +43,7 @@ pub const ValidatedUrl = struct {
     tls: bool,
     /// Whether the private-host guard was applied when this value was minted.
     private_hosts_blocked: bool,
-    /// Opaque seal proving this value came from `parse`; see `verifySeal`.
+    /// Opaque seal proving this value came from `parse`; see `verifySeal`. It proves minting, not immutability.
     _seal: *const Seal,
 
     /// Validates `url` (scheme, userinfo-free host, port, control bytes) and, when
@@ -68,18 +70,21 @@ pub const ValidatedUrl = struct {
     }
 
     /// Whether this value was produced by `parse` (and not forged or left `undefined`).
+    /// It does not detect post-mint field mutation; callers must treat the value as immutable.
     pub fn verifySeal(self: ValidatedUrl) bool {
         return self._seal == sealPtr();
     }
 };
 
 /// A request target that passed the URL scope, the optional ACL URL scope and `ValidatedUrl.parse`.
+///
+/// `_seal` proves the token was minted by this module (it blocks unminted struct literals and `undefined`); it does NOT make the token immutable after minting, so callers must treat minted tokens as immutable.
 pub const AuthorizedHttpTarget = struct {
     /// The validated URL (borrowed; must outlive the request it authorizes).
     url: ValidatedUrl,
     /// Whether the transport must reject private resolved addresses for this target.
     block_private_hosts: bool,
-    /// Opaque seal proving this value came from `authorize`; see `verifySeal`.
+    /// Opaque seal proving this value came from `authorize`; see `verifySeal`. It proves minting, not immutability.
     _seal: *const Seal,
 
     /// Authorizes `url` against `http_scope` (allow/deny globs, SSRF guard) and, when `acl_ctx` is
@@ -102,6 +107,7 @@ pub const AuthorizedHttpTarget = struct {
     }
 
     /// Whether this value (and its inner `ValidatedUrl`) was minted by `authorize`.
+    /// It does not detect post-mint field mutation; callers must treat the value as immutable.
     pub fn verifySeal(self: AuthorizedHttpTarget) bool {
         return self._seal == sealPtr() and self.url.verifySeal();
     }

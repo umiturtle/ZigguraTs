@@ -46,8 +46,8 @@ pub const StdUpdaterTransport = struct {
     /// Hard deadline for one whole `get` / `getStream` (connect, TLS, headers, redirects, body). The
     /// exchange runs as a concurrent task raced against a timer; on expiry the task is cancelled
     /// (interrupting a blocked connect / read), its socket is closed and `error.Timeout` is returned.
-    /// `0` disables it. If the `Io` cannot run tasks concurrently the deadline is only checked
-    /// between hops and body reads.
+    /// `0` disables it. If the `Io` cannot spawn a concurrent task to enforce a non-zero
+    /// `timeout_ms`, the call fails closed with `error.Timeout` instead of running unbounded.
     timeout_ms: u32 = 30_000,
 
     /// Creates a transport with a fresh connection pool and certificate bundle.

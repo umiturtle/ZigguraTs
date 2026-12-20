@@ -33,9 +33,10 @@
 
 - **完了したこと**:
   - 4 並列ワーカーによる実装（`sakana fugu-max` ×3 + `claude-sonnet-5-5` ×1）、Phase 2 統合・静的ゲート・`AGENTS.md` 規約追記（`claude-sonnet-5-5`）、独立レビュー（`gpt-6.3-astra`）による 2 ラウンドの指摘修正（B1–B4, `check-docs.py`, 8 KiB URL 上限, `raced()` fail-closed join, 独立 `/stall-body` サーバー, RFC 3986 §5.2 絶対/スキーム相対 URL ドット正規化）を完了し、最終 `VERDICT: PASS` を取得。
-  - `AGORA_ROOT=/home/antigravity/umiturtle/Agora bash scripts/gate.sh` (`ALL GATES PASSED`, perf 12/15, `known_debt=3`), `check-os-boundary.py --strict` (0 findings), `check-file-sizes.py` (pass), および `x86_64-windows-gnu` / `aarch64-macos` `--test-no-exec` 通過確認済み。
+  - PR #140 Windows CI & レビュー全 8 項目（Blocking #1 Windows `.write_only` `openFileNoFollow` / `Commands.open` append 修正、Important #2 `PinnedDir`/`PinnedTarget` move-only doc、#3 `dirSize` `iterate()` 失敗時 FD リーク修正、#4 シール可変性境界 doc、Minor #5 `timeout_ms` doc、#6 `FileSqlDriver.sqlPathsEqual` Windows 大文字小文字非区別、#7 `desktopEntry` `comment.len == 0` ガード復元、#8 `max_url_len = 8192` vs `norm_buf = 2048` 注釈）を `claude-sonnet-5-5` で修正し、独立レビュアーサブエージェント（`Author != Reviewer`, `88d0c094`）で **`VERDICT: PASS`** を取得。
+  - `AGORA_ROOT=/home/antigravity/umiturtle/Agora bash scripts/gate.sh` (`ALL GATES PASSED`, perf 12/15, `known_debt=3`), `check-os-boundary.py --strict` (0 findings), `check-file-sizes.py` (`commands.zig` 1147 <= 1148), および `x86_64-windows-gnu` / `aarch64-macos` `--test-no-exec` 通過確認済み。
 - **作業中・直前の状態**:
-  - コミット・Push・PR 作成（`--base develop`, `Closes #108`）を実行中。
+  - PR #140 への Push・返信コメント投稿・3 OS GitHub Actions CI（Windows 含む）のグリーン確認を実行中。
 
 ---
 

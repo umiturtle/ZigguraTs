@@ -8,7 +8,9 @@ const core = @import("zts_core");
 const glob = core.glob;
 const net = std.Io.net;
 
-/// Longest request URL accepted, in bytes.
+/// Longest request URL accepted, in bytes. This bounds the *total* URL length (leaving room for long
+/// signed query strings); the ACL URL matcher separately bounds only the decoded path component
+/// (`norm_buf: [2048]u8` in `acl_scope.zig`) and fails closed there.
 pub const max_url_len = 8192;
 
 /// Errors raised while checking a URL, method or header.

@@ -23,10 +23,12 @@ pub const AclFallback = enum {
 };
 
 /// A borrowed origin that passed the IPC origin allowlist.
+///
+/// `_seal` proves the token was minted by this module (it blocks unminted struct literals and `undefined`); it does NOT make the token immutable after minting, so callers must treat minted tokens as immutable.
 pub const ValidatedOrigin = struct {
     /// The checked origin, borrowed for the lifetime of the incoming request.
     value: []const u8,
-    /// Ingress seal; only `validate` issues it.
+    /// Ingress seal; only `validate` issues it. It proves minting, not immutability: callers must not mutate a minted token.
     _seal: *const Seal,
 
     /// Rejects missing, opaque, control-containing and unlisted origins.
@@ -42,7 +44,8 @@ pub const ValidatedOrigin = struct {
         return null;
     }
 
-    /// Returns whether this token bears the ingress seal.
+    /// Returns whether this token bears the ingress seal, i.e. was minted by `validate` and not forged.
+    /// The seal is not an immutability guarantee against later field mutation.
     pub fn isValid(self: ValidatedOrigin) bool {
         return self._seal == makeSeal();
     }
@@ -50,6 +53,8 @@ pub const ValidatedOrigin = struct {
 
 /// An IPC command admitted by ingress. Borrows the request and its scratch context;
 /// dispatch synchronously without modifying or retaining the token or its borrowed data.
+///
+/// `_seal` proves the token was minted by this module (it blocks unminted struct literals and `undefined`); it does NOT make the token immutable after minting, so callers must treat minted tokens as immutable.
 pub const AuthorizedCall = struct {
     /// Origin admitted by the IPC allowlist.
     origin: ValidatedOrigin,
@@ -61,10 +66,11 @@ pub const AuthorizedCall = struct {
     payload: []const u8,
     /// Per-request context with origin, headers and ACL scope attached.
     ctx: *rpc.Ctx,
-    /// Ingress seal; only `authorizeCall` issues it.
+    /// Ingress seal; only `authorizeCall` issues it. It proves minting, not immutability: callers must not mutate a minted token.
     _seal: *const Seal,
 
-    /// Verifies both the call and its origin bear the ingress seal.
+    /// Verifies both the call and its origin bear the ingress seal (minted by this module, not forged).
+    /// This does not detect post-mint field mutation; callers must treat the token as immutable.
     pub fn verifySeal(self: AuthorizedCall) bool {
         return self._seal == makeSeal() and self.origin.isValid();
     }

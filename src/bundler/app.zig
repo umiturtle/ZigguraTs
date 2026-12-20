@@ -160,6 +160,7 @@ pub const App = struct {
     pub fn desktopEntry(self: App, allocator: Allocator) RenderError![]u8 {
         try self.validate();
         const comment = firstLine(self.description);
+        if (comment.len == 0) return error.InvalidMetadata;
         var out: std.Io.Writer.Allocating = .init(allocator);
         defer out.deinit();
         const w = &out.writer;
@@ -608,6 +609,14 @@ test "desktopEntry follows the freedesktop spelling" {
     try testing.expect(std.mem.find(u8, entry, "Icon=demo_app\n") != null);
     try testing.expect(std.mem.find(u8, entry, "Categories=Utility;\n") != null);
     try testing.expect(std.mem.endsWith(u8, entry, "StartupWMClass=Demo App\n"));
+}
+
+test "desktopEntry rejects a description whose first line is empty" {
+    var app = sample();
+    app.description = "\nsecond line";
+    // `validate` (run first) already rejects it as `EmptyDescription`; the `comment.len == 0` guard
+    // in `desktopEntry` is defense in depth and can never emit an empty `Comment=` line.
+    try testing.expectError(error.EmptyDescription, app.desktopEntry(testing.allocator));
 }
 
 test "bundle metadata writers release partial output on allocation failure" {

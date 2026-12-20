@@ -649,3 +649,11 @@ test "sql_parser: left subtree height counts toward max_expr_depth for OR/AND ch
         }
     }
 }
+
+test "FileSqlDriver.sqlPathsEqual: Windows is ASCII case-insensitive, POSIX is case-sensitive" {
+    try testing.expect(FileSqlDriver.sqlPathsEqual(.windows, "app.db", "App.DB"));
+    try testing.expect(FileSqlDriver.sqlPathsEqual(.windows, "app.db", "app.db"));
+    try testing.expect(!FileSqlDriver.sqlPathsEqual(.windows, "app.db", "app2.db"));
+    try testing.expect(!FileSqlDriver.sqlPathsEqual(.posix, "app.db", "App.DB"));
+    try testing.expect(FileSqlDriver.sqlPathsEqual(.posix, "app.db", "app.db"));
+}
