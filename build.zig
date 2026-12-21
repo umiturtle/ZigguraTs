@@ -754,60 +754,22 @@ pub fn build(b: *std.Build) void {
     });
     const run_docsite = b.addRunArtifact(docsite_exe);
     run_docsite.has_side_effects = true;
-    // Written **in place**, not into a cache directory + `addInstallDirectory`.
-    // `InstallDir` never deletes anything, so a page that stopped being generated survived every
-    // later build (`zts_tauri/commands.html` outlived the module-slug fix and kept serving stale
-    // signatures). `zts_docsite` clears its output tree first, which only helps if it is pointed at
-    // the tree the reader actually opens. std.Build 0.17 has no RemoveDir step to do it for us.
     run_docsite.setCwd(b.path("."));
     run_docsite.addArg("--out");
     run_docsite.addArg("zig-out/docs");
-    const docs_step = b.step("docs", "Render the documentation site into zig-out/docs");
-    docs_step.dependOn(&run_docsite.step);
+    b.step("docs", "Render the documentation site into zig-out/docs").dependOn(&run_docsite.step);
 
-    // `zts` CLI (`M5-02`): argument parsing, the `init` template, the URL mapping and the reload
-    // snippet are std-only pure functions, so the whole CLI is unit-tested without spawning it.
-    //
-    // The one thing `zts` cannot know at runtime is where its own checkout lives, and every
-    // generated `build.zig.zon` needs that path. `build.zig` is the only place that knows it, so it
-    // is baked into a tiny options module instead of being guessed from the executable location
-    // (which breaks the moment someone puts `zts` on PATH).
     const zts_root = b.pathResolve(&.{ b.root.root_dir.path orelse ".", b.root.sub_path });
     const cli_options = b.addOptions();
-    // A **release** build (`-Dzts-pkg-url` + `-Dzts-pkg-hash`) knows the published archive of this
-    // very version. `zts init` then writes `.url`/`.hash` into the user's `build.zig.zon`, so the
-    // project builds on a machine that never saw a checkout, and `zts doctor` stops reporting a
-    // checkout that is not there.
     const pkg_url = b.option([]const u8, "zts-pkg-url", "Published ziggurats archive URL baked into `zts init`") orelse "";
     const pkg_hash = b.option([]const u8, "zts-pkg-hash", "`zig fetch` hash of --zts-pkg-url") orelse "";
-    if ((pkg_url.len == 0) != (pkg_hash.len == 0)) {
-        std.debug.panic("-Dzts-pkg-url and -Dzts-pkg-hash must be passed together", .{});
-    }
+    if ((pkg_url.len == 0) != (pkg_hash.len == 0)) std.debug.panic("-Dzts-pkg-url and -Dzts-pkg-hash must be passed together", .{});
     cli_options.addOption([]const u8, "zts_root", if (pkg_url.len > 0) "" else zts_root);
     cli_options.addOption([]const u8, "zts_pkg_url", pkg_url);
     cli_options.addOption([]const u8, "zts_pkg_hash", pkg_hash);
 
-    // `M5-03`: the packager. A separate module so `src/cli` and `src/bundler` stay in disjoint
-    // directories (every `.zig` file belongs to exactly one module) and the CLI's tests can import it.
-    const bundler_mod = b.addModule("zts_bundler", .{
-        .root_source_file = b.path("src/bundler/mod.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-        .unwind_tables = unwind_tables,
-        .link_libc = false,
-        .imports = &.{ cast_import, escape_import },
-    });
-
-    const cli_mod = b.createModule(.{
-        .root_source_file = b.path("src/cli/mod.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-        .unwind_tables = unwind_tables,
-        .link_libc = false,
-        .imports = &.{ cast_import, escape_import },
-    });
+    const bundler_mod = b.addModule("zts_bundler", .{ .root_source_file = b.path("src/bundler/mod.zig"), .target = target, .optimize = optimize, .strip = strip, .unwind_tables = unwind_tables, .link_libc = false, .imports = &.{ cast_import, escape_import } });
+    const cli_mod = b.createModule(.{ .root_source_file = b.path("src/cli/mod.zig"), .target = target, .optimize = optimize, .strip = strip, .unwind_tables = unwind_tables, .link_libc = false, .imports = &.{ cast_import, escape_import } });
     const cli_tests = b.addTest(.{ .root_module = cli_mod });
     const bundler_tests = b.addTest(.{ .root_module = bundler_mod });
 
@@ -820,65 +782,64 @@ pub fn build(b: *std.Build) void {
             .strip = strip,
             .unwind_tables = unwind_tables,
             .link_libc = false,
-            .imports = &.{
-                cast_import,
-                escape_import,
-                .{ .name = "zts_cli_options", .module = cli_options.createModule() },
-                .{ .name = "zts_bundler", .module = bundler_mod },
-            },
+            .imports = &.{ cast_import, escape_import, .{ .name = "zts_cli_options", .module = cli_options.createModule() }, .{ .name = "zts_bundler", .module = bundler_mod } },
         }),
     });
     b.installArtifact(zts_exe);
 
     const test_step = b.step("test", "Run isolated standalone package tests + C99 ABI check + full ziggurats & Tauri v2 E2E suite");
     for ([_]*std.Build.Module{ safe_cast_mod, escape_mod }) |mod| test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
-    test_step.dependOn(&b.addRunArtifact(foundation_tests).step);
-    test_step.dependOn(&b.addRunArtifact(web_tests).step);
-    test_step.dependOn(&b.addRunArtifact(rpc_tests).step);
-    test_step.dependOn(&b.addRunArtifact(bridge_tests).step);
-    test_step.dependOn(&b.addRunArtifact(webview_tests).step);
-    test_step.dependOn(&b.addRunArtifact(core_tests).step);
-    test_step.dependOn(&b.addRunArtifact(tauri_tests).step);
-    // The CI gates (`.github/workflows/ci.yml`, M4-05 / M4-06) grep this binary's stdout for
-    // `OK menu-win32 checks=`, `OK tray-cocoa checks=` and friends: they prove the *native* backend
-    // really ran instead of the fail-closed stub. A cached run step replays no stdout in Zig 0.17,
-    // so a warm `.zig-cache` turned those gates red on a passing build (seen on Windows,
-    // 2026-11-06). Marking only this run as side-effecting keeps the markers in the log; the other
-    // suites stay cacheable because nothing greps their output.
-    const run_tauri_native_tests = b.addRunArtifact(tauri_native_tests);
-    run_tauri_native_tests.has_side_effects = true;
-    test_step.dependOn(&run_tauri_native_tests.step);
-    const run_runtime_native_tests = b.addRunArtifact(runtime_native_tests);
-    run_runtime_native_tests.has_side_effects = true;
-    test_step.dependOn(&run_runtime_native_tests.step);
-    const run_native_integration_tests = b.addRunArtifact(native_integration_tests);
-    run_native_integration_tests.has_side_effects = true;
-    test_step.dependOn(&run_native_integration_tests.step);
-    test_step.dependOn(&b.addRunArtifact(wasm_tests).step);
-    test_step.dependOn(&b.addRunArtifact(ssg_tests).step);
-    test_step.dependOn(&b.addRunArtifact(build_tools_tests).step);
-    test_step.dependOn(&b.addRunArtifact(embed_main_tests).step);
-    test_step.dependOn(&b.addRunArtifact(cli_tests).step);
-    test_step.dependOn(&b.addRunArtifact(bundler_tests).step);
-    test_step.dependOn(&b.addRunArtifact(docsite_tests).step);
-    test_step.dependOn(&b.addRunArtifact(standalone_tests).step);
-    test_step.dependOn(&b.addRunArtifact(c_abi_exe).step);
-    test_step.dependOn(&b.addRunArtifact(umbrella_tests).step);
-    test_step.dependOn(&b.addRunArtifact(tauri_e2e_tests).step);
-    test_step.dependOn(&b.addRunArtifact(wasm_app_native_tests).step);
-    // Generated typings must match the schema (a stale `bindings.gen.ts` fails the build).
+    for ([_]*std.Build.Step.Compile{ foundation_tests, web_tests, rpc_tests, bridge_tests, webview_tests, core_tests, tauri_tests }) |t| test_step.dependOn(&b.addRunArtifact(t).step);
+    // Keep side-effecting so CI can grep stdout markers (`OK menu-win32`, `OK tray-cocoa`, etc.).
+    for ([_]*std.Build.Step.Compile{ tauri_native_tests, runtime_native_tests, native_integration_tests }) |t| {
+        const run = b.addRunArtifact(t);
+        run.has_side_effects = true;
+        test_step.dependOn(&run.step);
+    }
+    for ([_]*std.Build.Step.Compile{ wasm_tests, ssg_tests, build_tools_tests, embed_main_tests, cli_tests, bundler_tests, docsite_tests, standalone_tests, c_abi_exe, umbrella_tests, tauri_e2e_tests, wasm_app_native_tests, embedded_consumer_tests }) |t| test_step.dependOn(&b.addRunArtifact(t).step);
     test_step.dependOn(check_bindings.step);
-    test_step.dependOn(&b.addRunArtifact(embedded_consumer_tests).step);
     test_step.dependOn(&run_wasm_e2e.step);
-    // Native Windows E2E (`M3-02`): real HWND + WebView2 round trip, `OK windows-wv2 …` marker.
     if (windows_e2e_run) |run_e2e| test_step.dependOn(&run_e2e.step);
-
-    // Targeted local/CI command for the cross-package OS boundary tests. The default `test`
-    // step runs them too; this step keeps the feedback loop short while iterating on natives.
-    const native_integration_step = b.step(
-        "test-native-integration",
-        "Run the OS boundary integration tests (needs a display for the native cases)",
-    );
-    native_integration_step.dependOn(&b.addRunArtifact(native_integration_tests).step);
     if (c_embed_run) |run_embed| test_step.dependOn(&run_embed.step);
+    b.step("test-native-integration", "Run the OS boundary integration tests").dependOn(&b.addRunArtifact(native_integration_tests).step);
+
+    // M6-32 adversarial security, concurrency/teardown stress & durability suites (#89).
+    const guardrails_strict = b.option(bool, "guardrails-strict", "Fail on known-debt probes tracked in open issues (#96)") orelse false;
+    const probe_exe = b.addExecutable(.{
+        .name = "zts_adversarial_probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/adversarial/panic_probe.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = false,
+            .imports = &.{ .{ .name = "zts_core", .module = core_mod }, .{ .name = "zts_tauri", .module = tauri_mod } },
+        }),
+    });
+    const guardrails_opts = b.addOptions();
+    guardrails_opts.addOption(bool, "strict", guardrails_strict);
+    guardrails_opts.addOptionPath("probe_bin", probe_exe.getEmittedBin());
+    const stress_opts = b.addOptions();
+    stress_opts.addOption(bool, "strict", guardrails_strict);
+    stress_opts.addOption([]const u8, "probe_bin", "");
+    const adv_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tests/adversarial/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+        .imports = &.{ .{ .name = "z_ts", .module = test_root_mod }, .{ .name = "zts_core", .module = core_mod }, .{ .name = "zts_rpc", .module = rpc_mod }, .{ .name = "zts_bridge", .module = bridge_mod }, .{ .name = "zts_webview", .module = test_webview_mod }, .{ .name = "zts_tauri", .module = tauri_mod }, .{ .name = "guardrails_options", .module = guardrails_opts.createModule() } },
+    }) });
+    const run_adv = b.addRunArtifact(adv_tests);
+    run_adv.has_side_effects = true;
+    b.step("adversarial-test", "Run M6-32 adversarial security & parser DoS suite").dependOn(&run_adv.step);
+
+    const stress_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tests/stress/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+        .imports = &.{ .{ .name = "z_ts", .module = test_root_mod }, .{ .name = "zts_core", .module = core_mod }, .{ .name = "zts_rpc", .module = rpc_mod }, .{ .name = "zts_bridge", .module = bridge_mod }, .{ .name = "zts_webview", .module = test_webview_mod }, .{ .name = "zts_tauri", .module = tauri_mod }, .{ .name = "guardrails_options", .module = stress_opts.createModule() } },
+    }) });
+    const run_stress = b.addRunArtifact(stress_tests);
+    run_stress.has_side_effects = true;
+    b.step("stress-test", "Run M6-32 concurrency, teardown & durability stress suite").dependOn(&run_stress.step);
 }

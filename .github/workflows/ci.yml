@@ -80,6 +80,83 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
+  # 0b. M6-32 Guardrails: Adversarial security/DoS & Concurrency/durability stress
+  # ---------------------------------------------------------------------------
+  ci-adversarial:
+    name: Adversarial security & parser DoS (M6-32)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Cache Zig toolchain artifacts
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cache/zig
+            .zig-cache
+          key: linux-adv-zig-0.17.1-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**/*.zig', 'tests/adversarial/**/*.zig') }}
+          restore-keys: |
+            linux-adv-zig-0.17.1-
+            linux-zig-0.17.1-
+
+      - name: Run adversarial-test (Debug & ReleaseSafe)
+        run: |
+          set -o pipefail
+          chmod +x ./zigw
+          {
+            ./zigw build adversarial-test --summary all
+            ./zigw build adversarial-test -Doptimize=ReleaseSafe --summary all
+          } 2>&1 | tee adversarial-output.log
+
+      - name: Mirror adversarial output into Step Summary
+        if: always()
+        run: |
+          {
+            echo '### Adversarial security & parser DoS (M6-32)'
+            echo '```text'
+            cat adversarial-output.log 2>/dev/null || echo '(no log)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  ci-stress:
+    name: Concurrency, teardown & durability stress (M6-32)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Cache Zig toolchain artifacts
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cache/zig
+            .zig-cache
+          key: linux-stress-zig-0.17.1-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**/*.zig', 'tests/stress/**/*.zig') }}
+          restore-keys: |
+            linux-stress-zig-0.17.1-
+            linux-zig-0.17.1-
+
+      - name: Run stress-test (Debug & ReleaseSafe)
+        run: |
+          set -o pipefail
+          chmod +x ./zigw
+          {
+            ./zigw build stress-test --summary all
+            ./zigw build stress-test -Doptimize=ReleaseSafe --summary all
+          } 2>&1 | tee stress-output.log
+
+      - name: Mirror stress output into Step Summary
+        if: always()
+        run: |
+          {
+            echo '### Concurrency, teardown & durability stress (M6-32)'
+            echo '```text'
+            cat stress-output.log 2>/dev/null || echo '(no log)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
   # 1. Linux CI (Xvfb GTK3 / WebKit2GTK 4.1 native matrix + screenshot gates)
   # ---------------------------------------------------------------------------
   ci-linux:
