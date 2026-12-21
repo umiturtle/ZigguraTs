@@ -263,7 +263,7 @@ test "M6-32 adversarial: handlePostMessage enforces isolation AES-GCM decryption
     try testing.expectEqual(@as(usize, 1), state.calls);
     try testing.expect(std.mem.indexOf(u8, lastEval(&rec), "runCallback(111,") != null);
 
-    // 5. Tampered AES-GCM tag (flip character inside base64 "ct" value) MUST be rejected.
+    // 5. Tampered AES-GCM tag (flip trailing tag character inside base64 "ct" value) MUST be rejected.
     const nonce2: isolation.Nonce = .{ 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 };
     const env_tamper_tag = try isolation.seal(
         testing.allocator,
@@ -273,10 +273,14 @@ test "M6-32 adversarial: handlePostMessage enforces isolation AES-GCM decryption
         "{\"msg\":\"tamper-tag\"}",
     );
     defer testing.allocator.free(env_tamper_tag);
-    if (std.mem.indexOf(u8, env_tamper_tag, "\"ct\":\"")) |idx| {
-        const flip_at = idx + 6 + 4;
-        env_tamper_tag[flip_at] = if (env_tamper_tag[flip_at] == 'A') 'B' else 'A';
-    }
+    const ct_key = std.mem.indexOf(u8, env_tamper_tag, "\"ct\":\"") orelse return error.TestUnexpectedResult;
+    const ct_val_start = ct_key + 6;
+    const ct_val_end = std.mem.indexOfScalarPos(u8, env_tamper_tag, ct_val_start, '"') orelse return error.TestUnexpectedResult;
+    var tag_pos = ct_val_end;
+    while (tag_pos > ct_val_start and env_tamper_tag[tag_pos - 1] == '=') : (tag_pos -= 1) {}
+    try testing.expect(tag_pos - ct_val_start >= 4);
+    const flip_tag = tag_pos - 2; // Inside the trailing 16-byte AES-GCM authentication tag
+    env_tamper_tag[flip_tag] = if (env_tamper_tag[flip_tag] == 'A') 'B' else 'A';
     const msg_bad_tag = try wrapMsg(testing.allocator, 120, 121, invoke_key, env_tamper_tag);
     defer testing.allocator.free(msg_bad_tag);
     router.handlePostMessage(host, main_win, "tauri://localhost", msg_bad_tag);
@@ -293,10 +297,9 @@ test "M6-32 adversarial: handlePostMessage enforces isolation AES-GCM decryption
         "{\"msg\":\"tamper-nonce\"}",
     );
     defer testing.allocator.free(env_tamper_nonce);
-    if (std.mem.indexOf(u8, env_tamper_nonce, "\"nonce\":\"")) |idx| {
-        const flip_at = idx + 9 + 2;
-        env_tamper_nonce[flip_at] = if (env_tamper_nonce[flip_at] == 'A') 'B' else 'A';
-    }
+    const nonce_idx = std.mem.indexOf(u8, env_tamper_nonce, "\"nonce\":\"") orelse return error.TestUnexpectedResult;
+    const flip_nonce = nonce_idx + 9 + 2;
+    env_tamper_nonce[flip_nonce] = if (env_tamper_nonce[flip_nonce] == 'A') 'B' else 'A';
     const msg_bad_nonce = try wrapMsg(testing.allocator, 130, 131, invoke_key, env_tamper_nonce);
     defer testing.allocator.free(msg_bad_nonce);
     router.handlePostMessage(host, main_win, "tauri://localhost", msg_bad_nonce);

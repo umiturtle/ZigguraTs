@@ -62,13 +62,6 @@ const StubBody = struct {
 
 const stub_url = "https://stress.example.com/data";
 
-fn expectBodyErr(r: http.HttpError!usize) !void {
-    if (r) |_| {} else |err| switch (err) {
-        error.BadResourceId, error.Cancelled => {},
-        else => return err,
-    }
-}
-
 const BodyWorker = struct {
     state: *HttpState,
     rids: []const u53,
@@ -124,12 +117,19 @@ test "stress: concurrent HttpState.readBody vs closeBody leaves no handles and c
     var failed: Atomic = .init(0);
     var workers: [8]BodyWorker = undefined;
     var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    errdefer {
+        start.store(1, .release);
+        for (threads[0..spawned]) |t| t.join();
+    }
     for (&workers, &threads, 0..) |*w, *t, i| {
         w.* = .{ .state = &state, .rids = &rids, .reader = i % 2 == 0, .start = &start, .failed = &failed };
         t.* = try std.Thread.spawn(.{}, BodyWorker.run, .{w});
+        spawned += 1;
     }
     start.store(1, .release);
     for (&threads) |*t| t.join();
+    spawned = 0;
 
     try testing.expectEqual(@as(u32, 0), failed.load(.acquire));
     try testing.expectEqual(@as(u32, 0), state.openHandles());
@@ -261,12 +261,18 @@ test "stress: closeBody unblocks a reader stalled inside a live socket read (det
     };
     var rctx: Reader = .{ .state = &state, .rid = body_rid };
     const t = try std.Thread.spawn(.{}, Reader.run, .{&rctx});
+    var joined = false;
+    errdefer if (!joined) {
+        _ = state.closeBody(body_rid) catch {};
+        t.join();
+    };
     // `entered` is set after readBody marked the body in-flight, so closeBody always takes the
     // cancel path regardless of whether the reader reached the syscall yet.
     spinUntil(&sig.body.entered, 1);
 
     try state.closeBody(body_rid);
     t.join();
+    joined = true;
 
     if (rctx.result) |_| return error.TestUnexpectedResult else |err| switch (err) {
         error.Cancelled, error.BadResourceId => {},
@@ -353,10 +359,12 @@ fn readAll(io: Io, path: []const u8) ![]u8 {
 test "stress: 8 concurrent downloadAndInstall -> exactly one install, backup keeps OLD_V1_BINARY" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var tbuf: [128]u8 = undefined;
-    var bbuf: [128]u8 = undefined;
-    const target = try std.fmt.bufPrint(&tbuf, ".zig-cache/tmp/{s}/app.bin", .{tmp.sub_path});
-    const backup = try std.fmt.bufPrint(&bbuf, ".zig-cache/tmp/{s}/app.bin.bak", .{tmp.sub_path});
+    const tmp_abs = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(tmp_abs);
+    const target = try std.fs.path.join(testing.allocator, &.{ tmp_abs, "app.bin" });
+    defer testing.allocator.free(target);
+    const backup = try std.fs.path.join(testing.allocator, &.{ tmp_abs, "app.bin.bak" });
+    defer testing.allocator.free(backup);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "app.bin", .data = old_bin });
 
     var fx: UpdFx = undefined;
@@ -386,13 +394,21 @@ test "stress: 8 concurrent downloadAndInstall -> exactly one install, backup kee
     var ready: Atomic = .init(0);
     var workers: [n]UpdWorker = undefined;
     var threads: [n]std.Thread = undefined;
+    var spawned: usize = 0;
+    errdefer {
+        tr.finished.store(n, .release);
+        start.store(1, .release);
+        for (threads[0..spawned]) |t| t.join();
+    }
     for (&workers, &threads) |*w, *t| {
         w.* = .{ .state = &state, .tr = &tr, .start = &start, .ready = &ready };
         t.* = try std.Thread.spawn(.{}, UpdWorker.run, .{w});
+        spawned += 1;
     }
     spinUntil(&ready, n);
     start.store(1, .release);
     for (&threads) |*t| t.join();
+    spawned = 0;
 
     var ok: u32 = 0;
     for (&workers) |*w| {
@@ -482,12 +498,19 @@ test "stress: concurrent UpdaterState.check vs downloadAndInstall stays consiste
     var oks: Atomic = .init(0);
     var workers: [6]MixWorker = undefined;
     var threads: [6]std.Thread = undefined;
+    var spawned: usize = 0;
+    errdefer {
+        start.store(1, .release);
+        for (threads[0..spawned]) |t| t.join();
+    }
     for (&workers, &threads, 0..) |*w, *t, i| {
         w.* = .{ .state = &state, .checker = i % 2 == 0, .start = &start, .bad = &bad, .ok_installs = &oks };
         t.* = try std.Thread.spawn(.{}, MixWorker.run, .{w});
+        spawned += 1;
     }
     start.store(1, .release);
     for (&threads) |*t| t.join();
+    spawned = 0;
 
     try testing.expectEqual(@as(u32, 0), bad.load(.acquire));
     try testing.expect(oks.load(.acquire) >= 1);
@@ -543,11 +566,15 @@ test "stress: concurrent FileSqlDriver INSERT/UPDATE/SELECT/DELETE on one on-dis
         var failed: Atomic = .init(0);
         var workers: [4]SqlWorker = undefined;
         var threads: [4]std.Thread = undefined;
+        var spawned: usize = 0;
+        errdefer for (threads[0..spawned]) |t| t.join();
         for (&workers, &threads, 0..) |*w, *t, i| {
             w.* = .{ .drv = d, .t = @intCast(i), .failed = &failed };
             t.* = try std.Thread.spawn(.{}, SqlWorker.run, .{w});
+            spawned += 1;
         }
         for (&threads) |*t| t.join();
+        spawned = 0;
         try testing.expectEqual(@as(u32, 0), failed.load(.acquire));
 
         const rs = try d.vtable.select(d.ctx, main_conn, testing.allocator, "SELECT id FROM items ORDER BY id", &.{});
@@ -627,12 +654,19 @@ test "stress: concurrent ResourceTable insert/getCopy/getPtr/closeRid closes eac
     var start: Atomic = .init(0);
     var workers: [4]ResWorker = undefined;
     var threads: [4]std.Thread = undefined;
+    var spawned: usize = 0;
+    errdefer {
+        start.store(1, .release);
+        for (threads[0..spawned]) |t| t.join();
+    }
     for (&workers, &threads, 0..) |*w, *t, i| {
         w.* = .{ .table = &table, .shared = &shared, .closed_ok = &closed, .failed = &failed, .start = &start, .seed = i * 1_000_000 };
         t.* = try std.Thread.spawn(.{}, ResWorker.run, .{w});
+        spawned += 1;
     }
     start.store(1, .release);
     for (&threads) |*t| t.join();
+    spawned = 0;
 
     try testing.expectEqual(@as(u32, 0), failed.load(.acquire));
     try testing.expectEqual(@as(u32, 64), closed.load(.acquire));
@@ -680,11 +714,15 @@ test "stress: concurrent BridgeHost window mutations and emitEvent leave an empt
     var failed: Atomic = .init(0);
     var workers: [4]HostWorker = undefined;
     var threads: [4]std.Thread = undefined;
+    var spawned: usize = 0;
+    errdefer for (threads[0..spawned]) |t| t.join();
     for (&workers, &threads, 0..) |*w, *t, i| {
         w.* = .{ .bh = &bh, .t = i, .failed = &failed };
         t.* = try std.Thread.spawn(.{}, HostWorker.run, .{w});
+        spawned += 1;
     }
     for (&threads) |*t| t.join();
+    spawned = 0;
 
     try testing.expectEqual(@as(u32, 0), failed.load(.acquire));
     try testing.expectEqual(@as(u32, 0), bh.backing.windows.count());

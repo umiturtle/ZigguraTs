@@ -19,8 +19,10 @@ const concurrency = @import("concurrency.zig");
 const updater = tauri.updater;
 const sql = tauri.sql;
 
-fn tmpPath(buf: []u8, sub_path: []const u8, name: []const u8) ![]const u8 {
-    return std.fmt.bufPrint(buf, ".zig-cache/tmp/{s}/{s}", .{ sub_path, name });
+fn tmpPathAlloc(dir: Io.Dir, name: []const u8) ![]u8 {
+    const base = try dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(base);
+    return std.fs.path.join(testing.allocator, &.{ base, name });
 }
 
 fn readFile(dir: Io.Dir, name: []const u8) ![]u8 {
@@ -132,11 +134,9 @@ fn expectPoisoned(d: sql.SqlDriver, conn: u32) !void {
     try expectPoisonedWith(d, conn, text_scn);
 }
 
-fn setMode(sub_path: []const u8, mode: u32) !void {
+fn setPathMode(abs_path: []const u8, mode: u32) !void {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var buf: [128]u8 = undefined;
-    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}", .{sub_path});
-    try Io.Dir.cwd().setFilePermissions(testing.io, path, .fromMode(@intCast(mode)), .{});
+    try Io.Dir.cwd().setFilePermissions(testing.io, abs_path, .fromMode(@intCast(mode)), .{});
 }
 
 /// `false` for root (or any identity that ignores permission bits).
@@ -158,8 +158,10 @@ test "durability: persist failure rolls the in-memory rows back to the committed
     const before = try readFile(tmp.dir, db_name);
     defer testing.allocator.free(before);
 
-    try setMode(&tmp.sub_path, 0o500);
-    defer setMode(&tmp.sub_path, 0o700) catch {};
+    const dir_abs = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(dir_abs);
+    try setPathMode(dir_abs, 0o500);
+    defer setPathMode(dir_abs, 0o700) catch {};
     if (!dirIsReadOnly(tmp.dir)) {
         std.debug.print("[SKIP] running with privileges that ignore directory permissions\n", .{});
         return error.SkipZigTest;
@@ -173,7 +175,7 @@ test "durability: persist failure rolls the in-memory rows back to the committed
     try expectFileEquals(tmp.dir, db_name, before);
 
     // Not poisoned: once the directory is writable again, writes succeed and persist.
-    try setMode(&tmp.sub_path, 0o700);
+    try setPathMode(dir_abs, 0o700);
     _ = try d.vtable.execute(d.ctx, conn, "INSERT INTO t (id, name) VALUES (2, 'ok')", &.{});
     const rs = try d.vtable.select(d.ctx, conn, testing.allocator, "SELECT id FROM t", &.{});
     defer rs.deinit(testing.allocator);
@@ -212,13 +214,17 @@ test "durability (PR #135, case A): persist AND rollback load fail -> poisoned, 
         const c2 = try setup(d2);
         const before2 = try readFile(tmp2.dir, db_name);
         defer testing.allocator.free(before2);
-        try setMode(&tmp2.sub_path, 0o500);
-        defer setMode(&tmp2.sub_path, 0o700) catch {};
+        const dir2_abs = try tmp2.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+        defer testing.allocator.free(dir2_abs);
+        // Registration order guarantees LIFO restores dir (0o700) first, then db_name (0o600),
+        // even if chmod on dir2_abs fails.
         try tmp2.dir.setFilePermissions(testing.io, db_name, .fromMode(0o000), .{});
         defer tmp2.dir.setFilePermissions(testing.io, db_name, .fromMode(0o600), .{}) catch {};
+        try setPathMode(dir2_abs, 0o500);
+        defer setPathMode(dir2_abs, 0o700) catch {};
         if (!dirIsReadOnly(tmp2.dir)) break :chmod; // root: dir-swap variant above already ran
         try testing.expectError(error.PersistFailed, d2.vtable.execute(d2.ctx, c2, "INSERT INTO t (id, name) VALUES (2, 'lost')", &.{}));
-        try setMode(&tmp2.sub_path, 0o700);
+        try setPathMode(dir2_abs, 0o700);
         try tmp2.dir.setFilePermissions(testing.io, db_name, .fromMode(0o600), .{});
         try expectPoisoned(d2, c2);
         try expectFileEquals(tmp2.dir, db_name, before2);
@@ -244,8 +250,10 @@ fn oomSweep(scn: Scenario) !void {
         const before = try readFile(tmp.dir, db_name);
         defer testing.allocator.free(before);
 
-        try setMode(&tmp.sub_path, 0o500);
-        defer setMode(&tmp.sub_path, 0o700) catch {};
+        const dir_abs = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+        defer testing.allocator.free(dir_abs);
+        try setPathMode(dir_abs, 0o500);
+        defer setPathMode(dir_abs, 0o700) catch {};
         if (!dirIsReadOnly(tmp.dir)) {
             skipped = true;
             break;
@@ -254,7 +262,7 @@ fn oomSweep(scn: Scenario) !void {
         fa.armed = true;
         const res = d.vtable.execute(d.ctx, conn, scn.bad_insert, &.{});
         fa.armed = false;
-        try setMode(&tmp.sub_path, 0o700);
+        try setPathMode(dir_abs, 0o700);
 
         if (res) |_| return error.TestUnexpectedResult else |e| switch (e) {
             error.OutOfMemory => {
@@ -311,8 +319,8 @@ test "durability: corrupt AssetScope JSON -> CorruptPersistFile and the file is 
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
         try tmp.dir.writeFile(testing.io, .{ .sub_path = "scope.json", .data = content });
-        var pbuf: [128]u8 = undefined;
-        const path = try tmpPath(&pbuf, &tmp.sub_path, "scope.json");
+        const path = try tmpPathAlloc(tmp.dir, "scope.json");
+        defer testing.allocator.free(path);
         try testing.expectError(error.CorruptPersistFile, tauri.AssetScope.init(testing.allocator, testing.io, &.{}, path));
         try expectFileEquals(tmp.dir, "scope.json", content);
     }
@@ -324,8 +332,8 @@ test "durability: corrupt PluginState store -> restore() PersistFailed, file unt
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
         try tmp.dir.writeFile(testing.io, .{ .sub_path = "store.json", .data = content });
-        var pbuf: [128]u8 = undefined;
-        const path = try tmpPath(&pbuf, &tmp.sub_path, "store.json");
+        const path = try tmpPathAlloc(tmp.dir, "store.json");
+        defer testing.allocator.free(path);
 
         if (opts.strict) {
             try testing.expectError(error.PersistFailed, tauri.plugins.PluginState.init(testing.allocator, testing.io, .{ .store_path = path }));
@@ -364,10 +372,10 @@ test "durability: leftover .tmp / .bak / .zts-update.tmp files do not block Atom
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try seedLeftovers(tmp.dir);
-    var tbuf: [128]u8 = undefined;
-    var bbuf: [128]u8 = undefined;
-    const target = try tmpPath(&tbuf, &tmp.sub_path, "app.bin");
-    const backup = try tmpPath(&bbuf, &tmp.sub_path, "app.bin.bak");
+    const target = try tmpPathAlloc(tmp.dir, "app.bin");
+    defer testing.allocator.free(target);
+    const backup = try tmpPathAlloc(tmp.dir, "app.bin.bak");
+    defer testing.allocator.free(backup);
 
     var inst: updater.AtomicFileInstaller = .{
         .io = testing.io,
@@ -401,10 +409,10 @@ test "durability: leftover temp files do not block UpdaterState.downloadAndInsta
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try seedLeftovers(tmp.dir);
-    var tbuf: [128]u8 = undefined;
-    var bbuf: [128]u8 = undefined;
-    const target = try tmpPath(&tbuf, &tmp.sub_path, "app.bin");
-    const backup = try tmpPath(&bbuf, &tmp.sub_path, "app.bin.bak");
+    const target = try tmpPathAlloc(tmp.dir, "app.bin");
+    defer testing.allocator.free(target);
+    const backup = try tmpPathAlloc(tmp.dir, "app.bin.bak");
+    defer testing.allocator.free(backup);
 
     var fx: concurrency.UpdFx = undefined;
     try fx.init();

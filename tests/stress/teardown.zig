@@ -83,14 +83,17 @@ const Client = struct {
     failed: *Atomic,
 
     fn run(c: *Client) void {
-        c.body() catch {
+        var marked = false;
+        c.body(&marked) catch {
             _ = c.failed.fetchAdd(1, .acq_rel);
+            if (!marked) _ = c.ready.fetchAdd(1, .acq_rel);
             return;
         };
+        if (!marked) _ = c.ready.fetchAdd(1, .acq_rel);
         _ = c.unblocked.fetchAdd(1, .acq_rel);
     }
 
-    fn body(c: *Client) !void {
+    fn body(c: *Client, marked: *bool) !void {
         const addr: Io.net.IpAddress = .{ .ip4 = .loopback(c.port) };
         var stream = try addr.connect(c.io, .{ .mode = .stream, .protocol = .tcp });
         defer stream.close(c.io);
@@ -117,8 +120,19 @@ const Client = struct {
         if (c.kind == .sse) {
             // Wait for the complete response head so the stream is demonstrably live.
             var tail: u32 = 0;
-            while (tail != 0x0d0a0d0a) tail = (tail << 8) | try reader.interface.takeByte();
+            var status_buf: [12]u8 = undefined;
+            var n_read: usize = 0;
+            while (tail != 0x0d0a0d0a) {
+                const b = try reader.interface.takeByte();
+                if (n_read < status_buf.len) {
+                    status_buf[n_read] = b;
+                    n_read += 1;
+                }
+                tail = (tail << 8) | b;
+            }
+            if (n_read < 12 or !std.mem.eql(u8, &status_buf, "HTTP/1.1 200")) return error.UnexpectedSseStatus;
         }
+        marked.* = true;
         _ = c.ready.fetchAdd(1, .acq_rel);
 
         // A stalled POST must not be answered (403/400) before shutdown: the first read only

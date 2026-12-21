@@ -130,10 +130,18 @@ test "M6-32 adversarial: plugin:fs rejects symlink escapes and case-folded deny 
 
     // ACL policy with deny rules `**/.env` and `**/secret/**` evaluated with case-folding platforms
     // (macOS / Windows) MUST block `.ENV` and `Secret/token.txt` through `fs.Commands.read_text_file`.
+    const allowed_norm = try testing.allocator.dupe(u8, layout.allowed_abs);
+    defer testing.allocator.free(allowed_norm);
+    std.mem.replaceScalar(u8, allowed_norm, '\\', '/');
+    const allow_glob = try std.fmt.allocPrint(testing.allocator, "{s}/**", .{allowed_norm});
+    defer testing.allocator.free(allow_glob);
+    const allow_glob_json = try std.json.Stringify.valueAlloc(testing.allocator, allow_glob, .{});
+    defer testing.allocator.free(allow_glob_json);
+
     const cap_json = try std.fmt.allocPrint(
         testing.allocator,
-        "{{\"identifier\":\"fs-adv\",\"windows\":[\"main\"],\"permissions\":[{{\"identifier\":\"fs:allow-read-text-file\",\"allow\":[{{\"path\":\"{s}/**\"}}],\"deny\":[{{\"path\":\"**/.env\"}},{{\"path\":\"**/secret/**\"}}]}}]}}",
-        .{layout.allowed_abs},
+        "{{\"identifier\":\"fs-adv\",\"windows\":[\"main\"],\"permissions\":[{{\"identifier\":\"fs:allow-read-text-file\",\"allow\":[{{\"path\":{s}}}],\"deny\":[{{\"path\":\"**/.env\"}},{{\"path\":\"**/secret/**\"}}]}}]}}",
+        .{allow_glob_json},
     );
     defer testing.allocator.free(cap_json);
 

@@ -12,6 +12,7 @@ const sql = zts_tauri.sql;
 
 fn makeSqlState(tmp: *testing.TmpDir, driver_storage: *sql.FileSqlDriver) !sql.SqlState {
     driver_storage.* = sql.FileSqlDriver.init(testing.allocator, testing.io, tmp.dir);
+    errdefer driver_storage.deinit();
     var st = sql.SqlState.init(testing.allocator, testing.io, driver_storage.driver(), .{});
     errdefer st.deinit();
     try st.load("sqlite::memory:");
