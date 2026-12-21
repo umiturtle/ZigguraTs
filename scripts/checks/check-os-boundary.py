@@ -29,9 +29,9 @@ debt is visible without blocking every unrelated PR. Delete a baseline line when
 debt is fixed; adding one requires a matching entry in the audit document.
 
 Usage:
-    python3 scripts/check-os-boundary.py
-    python3 scripts/check-os-boundary.py --self-test
-    python3 scripts/check-os-boundary.py --strict   # stale baseline lines fail too
+    python3 scripts/checks/check-os-boundary.py
+    python3 scripts/checks/check-os-boundary.py --self-test
+    python3 scripts/checks/check-os-boundary.py --strict   # stale baseline lines fail too
 """
 
 from __future__ import annotations

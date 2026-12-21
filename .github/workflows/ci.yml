@@ -95,7 +95,7 @@ jobs:
           path: |
             ~/.cache/zig
             .zig-cache
-          key: linux-adv-zig-0.17.1-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**/*.zig', 'tests/security/adversarial/**/*.zig') }}
+          key: linux-adv-zig-0.17.1-${{ hashFiles('build.zig', 'build.zig.zon', 'build/**/*.zig', 'src/**/*.zig', 'tests/security/adversarial/**/*.zig') }}
           restore-keys: |
             linux-adv-zig-0.17.1-
             linux-zig-0.17.1-
@@ -132,7 +132,7 @@ jobs:
           path: |
             ~/.cache/zig
             .zig-cache
-          key: linux-stress-zig-0.17.1-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**/*.zig', 'tests/integration/stress/**/*.zig') }}
+          key: linux-stress-zig-0.17.1-${{ hashFiles('build.zig', 'build.zig.zon', 'build/**/*.zig', 'src/**/*.zig', 'tests/integration/stress/**/*.zig') }}
           restore-keys: |
             linux-stress-zig-0.17.1-
             linux-zig-0.17.1-
@@ -178,7 +178,7 @@ jobs:
             ~/.cache/zig
             .zig-cache
             tests/e2e/tauri/node_modules
-          key: linux-zig-0.17.1-m107-${{ hashFiles('build.zig', 'build.zig.zon', 'tests/e2e/tauri/package-lock.json', 'src/**/*.zig', 'examples/**/*.zig', 'examples/**/*.ts', 'examples/**/*.mjs') }}
+          key: linux-zig-0.17.1-m107-${{ hashFiles('build.zig', 'build.zig.zon', 'build/**/*.zig', 'tests/e2e/tauri/package-lock.json', 'src/**/*.zig', 'examples/**/*.zig', 'examples/**/*.ts', 'examples/**/*.mjs') }}
           restore-keys: |
             linux-zig-0.17.1-m107-
             linux-zig-0.17.1-ts7-
@@ -438,7 +438,7 @@ jobs:
           script: |
             // `context.repo` is frozen at run start; resolve the current name inside the helper.
             const helper = require(require('path').join(
-              process.env.GITHUB_WORKSPACE, 'scripts', 'publish-check-run-summary.js'));
+              process.env.GITHUB_WORKSPACE, 'scripts', 'ci', 'publish-check-run-summary.js'));
             await helper.publishCheckRunSummary({
               github, context, core,
               title: 'Linux CI Output',
@@ -468,7 +468,7 @@ jobs:
             ~/.cache/zig
             .zig-cache
             tests/e2e/tauri/node_modules
-          key: macos-zig-0.17.1-m107-${{ hashFiles('build.zig', 'build.zig.zon', 'tests/e2e/tauri/package-lock.json', 'src/**/*.zig', 'examples/**/*.zig', 'examples/**/*.ts', 'examples/**/*.mjs') }}
+          key: macos-zig-0.17.1-m107-${{ hashFiles('build.zig', 'build.zig.zon', 'build/**/*.zig', 'tests/e2e/tauri/package-lock.json', 'src/**/*.zig', 'examples/**/*.zig', 'examples/**/*.ts', 'examples/**/*.mjs') }}
           restore-keys: |
             macos-zig-0.17.1-m107-
             macos-zig-0.17.1-ts7-
@@ -587,7 +587,7 @@ jobs:
           script: |
             // `context.repo` is frozen at run start; resolve the current name inside the helper.
             const helper = require(require('path').join(
-              process.env.GITHUB_WORKSPACE, 'scripts', 'publish-check-run-summary.js'));
+              process.env.GITHUB_WORKSPACE, 'scripts', 'ci', 'publish-check-run-summary.js'));
             await helper.publishCheckRunSummary({
               github, context, core,
               title: 'macOS CI Output',
@@ -617,7 +617,7 @@ jobs:
             ${{ env.LOCALAPPDATA }}\zig
             .zig-cache
             tests/e2e/tauri/node_modules
-          key: windows-zig-0.17.1-m107-${{ hashFiles('build.zig', 'build.zig.zon', 'tests/e2e/tauri/package-lock.json', 'src/**/*.zig', 'examples/**/*.zig', 'examples/**/*.ts', 'examples/**/*.mjs') }}
+          key: windows-zig-0.17.1-m107-${{ hashFiles('build.zig', 'build.zig.zon', 'build/**/*.zig', 'tests/e2e/tauri/package-lock.json', 'src/**/*.zig', 'examples/**/*.zig', 'examples/**/*.ts', 'examples/**/*.mjs') }}
           restore-keys: |
             windows-zig-0.17.1-m107-
             windows-zig-0.17.1-ts7-
@@ -817,7 +817,7 @@ jobs:
           script: |
             // `context.repo` is frozen at run start; resolve the current name inside the helper.
             const helper = require(require('path').join(
-              process.env.GITHUB_WORKSPACE, 'scripts', 'publish-check-run-summary.js'));
+              process.env.GITHUB_WORKSPACE, 'scripts', 'ci', 'publish-check-run-summary.js'));
             await helper.publishCheckRunSummary({
               github, context, core,
               title: 'Windows CI Output',
@@ -884,7 +884,7 @@ jobs:
       - name: Install the shared Tauri JS deps used by the Live Preview benchmark
         if: matrix.os == 'ubuntu-24.04'
         shell: bash
-        run: npm ci --prefix tests/tauri
+        run: npm ci --prefix tests/e2e/tauri
 
       - name: Benchmark ziggurats (M5-03 slice C)
         if: matrix.os == 'ubuntu-24.04'
@@ -997,7 +997,7 @@ jobs:
           script: |
             // `context.repo` is frozen at run start; resolve the current name inside the helper.
             const helper = require(require('path').join(
-              process.env.GITHUB_WORKSPACE, 'scripts', 'publish-check-run-summary.js'));
+              process.env.GITHUB_WORKSPACE, 'scripts', 'ci', 'publish-check-run-summary.js'));
             await helper.publishCheckRunSummary({
               github, context, core,
               title: 'CLI smoke',
@@ -1077,7 +1077,7 @@ jobs:
           script: |
             // `context.repo` is frozen at run start; resolve the current name inside the helper.
             const helper = require(require('path').join(
-              process.env.GITHUB_WORKSPACE, 'scripts', 'publish-check-run-summary.js'));
+              process.env.GITHUB_WORKSPACE, 'scripts', 'ci', 'publish-check-run-summary.js'));
             await helper.publishCheckRunSummary({
               github, context, core,
               title: 'Cross-OS parity',

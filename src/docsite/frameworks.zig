@@ -5,8 +5,8 @@
 //! and forgotten in the others:
 //!
 //!  * this module — expands `<!-- framework-picker -->` into the bilingual chooser table;
-//!  * `scripts/gen-framework-tutorials.py` — writes the nine per-library tutorial variants;
-//!  * `scripts/check-docs.py` (rule 15) — verifies catalog ↔ example directory ↔ tutorial ↔
+//!  * `scripts/gen/gen-framework-tutorials.py` — writes the nine per-library tutorial variants;
+//!  * `scripts/checks/check-docs.py` (rule 15) — verifies catalog ↔ example directory ↔ tutorial ↔
 //!    embedded source snippet stay byte-for-byte consistent.
 //!
 //! The picker is emitted as **Markdown**, not raw HTML: the renderer escapes `<`, and a plain

@@ -498,6 +498,8 @@ def check_rule_18(errors):
     if ci is not None:
         if ci.count(os.path.basename(R18_HELPER)) != 5:
             errors.append(f"{CI_WORKFLOW}: every Check Run publisher must use the helper (rule 18)")
+        if ci.count("'scripts', 'ci', 'publish-check-run-summary.js'") != 5:
+            errors.append(f"{CI_WORKFLOW}: every Check Run publisher must reference scripts/ci/publish-check-run-summary.js (rule 18)")
         if ci.count("continue-on-error: true") != 5:
             errors.append(f"{CI_WORKFLOW}: every Check Run publisher must be continue-on-error (rule 18)")
         if "github.rest.checks.update" in ci:

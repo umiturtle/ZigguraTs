@@ -2,7 +2,7 @@
   "schema": 1,
   "verified": {
     "date": "2026-12-21",
-    "commit": "057f266",
+    "commit": "a1060e2",
     "zts_version": "0.2.0",
     "zig_version": "0.17.1",
     "checks": [
@@ -33,7 +33,7 @@
       "scripts/gen/gen-framework-tutorials.py",
       "scripts/gen/gen-framework-demos.mjs"
     ],
-    "implementation_sha256": "8107422f13044b01592f30c1def04638f215e2d055b63f6c71abc7d7afaa25ef"
+    "implementation_sha256": "b4fc4580cc3daed231ba6b68dbf4619e5d9d643206765369f41e2d002f19af63"
   },
   "pages": [
     {
@@ -61,8 +61,8 @@
       "ja": "docs/contributing/doc-sync.md",
       "en": "docs/contributing/doc-sync.en.md",
       "last_rewritten": "2026-12-21",
-      "ja_sha256": "1e44e490338a967dc116ee45957345272bdf5e95a23013674c7b0cb3867264c4",
-      "en_sha256": "6427c32dc23ab827691d95c46a850ad85fd24c8e7edc89766dd962688644eb82"
+      "ja_sha256": "0b2cbed791b27fc4693317828258d741b9e085b7c13fa074be30b2e882d76f7b",
+      "en_sha256": "92c25678e47a189e8cf69d8789d227992d98e0bcede15b88bc0f91d2122bc390"
     },
     {
       "ja": "docs/contributing/gitflow.md",
@@ -368,23 +368,23 @@
     {
       "ja": "examples/counter/README.md",
       "en": "examples/counter/README.en.md",
-      "last_rewritten": "2026-12-03",
-      "ja_sha256": "a1f9e5f79e2dacb628bde8e06beed2f0a978193bc58dfc00a7309a2e64401ee8",
+      "last_rewritten": "2026-12-21",
+      "ja_sha256": "53834bc957eeb620841925e87ff78c4db0f9c1267bb7ed2c3ca9432ca28f8514",
       "en_sha256": "ead1b21c6fdcb32fcc637118cea021135be7bd5c6834a9b8e5fe734d6b967f9a"
     },
     {
       "ja": "examples/frameworks/README.md",
       "en": "examples/frameworks/README.en.md",
-      "last_rewritten": "2026-12-04",
-      "ja_sha256": "527244e80a73caa9b60d6c2c329080c6f25be4b9a86cb7dba51a0093c5d49daa",
-      "en_sha256": "dc64ee6c6752ddc7df52a79ec9db827e7571cb01e150af29df61a62bb5669f3c"
+      "last_rewritten": "2026-12-21",
+      "ja_sha256": "628c9b185171e7f67a92034661fe0ded582b113abf0871679c8901e7c4828984",
+      "en_sha256": "cf34c5d051b9476ac283363ccce29e993d0fe73e09998b01ce41f384f7bccd22"
     },
     {
       "ja": "examples/gallery/README.md",
       "en": "examples/gallery/README.en.md",
-      "last_rewritten": "2026-12-04",
-      "ja_sha256": "e686cabb0e78b6bc8f7839fe50691cc72aeee15f7b73a1395902033ec2911752",
-      "en_sha256": "559bb37099f7366b24efb3a42603b01d9e60c6c4ebd8515972a2dfa56142d80e"
+      "last_rewritten": "2026-12-21",
+      "ja_sha256": "521a1fb39e483ebc7cb629062f43af650615822b8411ad62cdc6247348c0c54e",
+      "en_sha256": "9ba59db58f65d28f6f802ff92d5f23aef666f42fbd50d8be15bfb80c605e737a"
     }
   ]
 }

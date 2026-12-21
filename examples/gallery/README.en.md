@@ -7,8 +7,8 @@ Every pattern is captured as a PNG and listed in `manifest.json` with its layout
 
 ```bash
 zig build gallery                 # build and capture (Linux: use Xvfb)
-node scripts/verify-screenshots.mjs --require-native --require-counts 17 --require-zig
-node scripts/compare-screenshots.mjs   # 3-OS pixel comparison
+node scripts/ci/verify-screenshots.mjs --require-native --require-counts 17 --require-zig
+node scripts/ci/compare-screenshots.mjs   # 3-OS pixel comparison
 ```
 
 The CI "Cross-OS parity" job runs the same checks on Linux, macOS and Windows and fails on a single

@@ -119,8 +119,7 @@ def test_body_regions(text: str) -> list[tuple[int, int]]:
                 j += 1
             if text[i:j] == "test" and depth == 0 and (i == 0 or text[i - 1] != "."):
                 expect_test = True
-            elif expect_test and depth == 0:
-                expect_test = False
+            # Other identifiers keep an open `test` header alive: `test Foo {` / `test foo.bar {`.
             i = j
             continue
         if c == "{":
@@ -137,7 +136,7 @@ def test_body_regions(text: str) -> list[tuple[int, int]]:
                 body_start = None
             i += 1
             continue
-        if expect_test and depth == 0:
+        if expect_test and depth == 0 and c != ".":
             expect_test = False
         i += 1
     return regions
@@ -316,6 +315,10 @@ def self_test() -> int:
     expect(count_zig_impl_lines("a\nb\nc") == 3, "impl-lines: no trailing newline")
     expect(count_zig_impl_lines('test { inline(); }\nfn f() void {}\n') == 2, "impl-lines: one-line test")
     expect(count_zig_impl_lines("") == 0, "impl-lines: empty")
+    ident = "const T = struct {};\ntest Foo {\n    const a = 1;\n    const b = 2;\n}\ntest foo.bar {\n    const c = 3;\n}\nfn tail() void {}\n"
+    expect(count_zig_impl_lines(ident) == 6, f"impl-lines: identifier-named tests: {count_zig_impl_lines(ident)}")
+    field = "const v = x.test;\nfn f() void {\n    const a = 1;\n}\n"
+    expect(count_zig_impl_lines(field) == 4, "impl-lines: `.test` field access is not a test block")
     # 2. Test-only files are recognised by directory, suffix and the two known names.
     expect(is_test_only_zig("tests/suite.zig"), "test-only: tests/")
     expect(is_test_only_zig("src/core/foo_test.zig"), "test-only: _test.zig")

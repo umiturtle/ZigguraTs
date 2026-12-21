@@ -1,7 +1,7 @@
 //! WebView2 COM interfaces — **GENERATED, DO NOT EDIT**.
 //!
 //! Source: Microsoft's `WebView2.h` (MIDL output). Regenerate with:
-//!   `python3 scripts/gen-webview2-com.py /path/to/WebView2.h`
+//!   `python3 scripts/gen/gen-webview2-com.py /path/to/WebView2.h`
 //!
 //! Only the vtable **field order** is taken from the header — methods `zts_webview` never calls are
 //! erased to `?*const anyopaque` slots, so every struct below is byte-identical to the real COM

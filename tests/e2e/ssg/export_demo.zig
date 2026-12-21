@@ -1,6 +1,6 @@
-//! `zts_ssg` Static Export E2E Driver (`tests/ssg/export_demo.zig`).
+//! `zts_ssg` Static Export E2E Driver (`tests/e2e/ssg/export_demo.zig`).
 //!
-//! Invoked by `build.zig` after compiling `tests/ssg/wasm_app.zig` to `wasm32-freestanding`.
+//! Invoked by `build.zig` after compiling `tests/e2e/ssg/wasm_app.zig` to `wasm32-freestanding`.
 //! Produces a **real** serverless `dist/` directory:
 //!   - pre-rendered `index.html` + `/gallery/index.html`
 //!   - `_zts/app.wasm` (the actual compiled WebAssembly module)

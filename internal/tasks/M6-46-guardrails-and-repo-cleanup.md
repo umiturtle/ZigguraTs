@@ -66,3 +66,18 @@
   2. `[MED]` `scripts/lib/guardrail-hygiene.py`: `ZTS_DEV_` が `sanitize()` で文字列リテラルごと消えていた問題と、case-insensitive ヘッダ検出・素朴な `//` コメント判定を `_strip_comments_keep_strings` で修正（これにより `develop` 既存の `duplicate-security-header|src/tauri/protocol.zig` 1 件と `src/cli/main.zig` の `ZTS_DEV_BUILD` 2 件を正しく検出しベースライン化）。`sanitize` 長不変アサーションもセルフテストに追加。
   3. `[LOW]` `scripts/lib/guardrail-hygiene.py`: `_is_defer_unlock` を `\b(?:err)?defer\b` に拡張。
   4. `[MED]` `scripts/checks/check-file-sizes.py`: `*_tests.zig` 認識、`\\` 複数行文字列スキップ、`.test` フィールドアクセス誤認防止を追加。
+
+### PR #142 オーナーレビュー・CI 修正記録
+- **必須修正 3 点**:
+  1. `build.zig.zon`: `.paths` に `"build"` を追加（外部 `zig fetch` / リリースアーカイブビルド対応）。
+  2. `.github/workflows/ci.yml:887`: `npm ci --prefix tests/tauri` -> `tests/e2e/tauri`（`CLI smoke (ubuntu-24.04)` 修正）。
+  3. `.github/workflows/ci.yml`（5 箇所）: `'scripts', 'publish-check-run-summary.js'` -> `'scripts', 'ci', 'publish-check-run-summary.js'`、`scripts/checks/check-docs-gates.py` Rule 18 で 5 箇所すべてを検査。
+- **Linux CI (`ReleaseFast`) SIGSEGV 修正**:
+  - `build/steps.zig` の `GuardrailArgs` に `strip` / `unwind_tables` を追加し、`oom_tests` / `probe_exe` / `adv_tests` / `stress_tests` へ伝播（`oom-test -Doptimize=ReleaseFast` `8/8 passed` 確認）。
+  - 備考: `adversarial-test` の `http-range-68b` プローブは意図的なバッファ境界パニック検証（Issue #96）のため `ci.yml` と同様 `Debug` / `ReleaseSafe` で実行。
+- **任意改善 4 点**:
+  1. `scripts/lib/guardrail-hygiene.py`: `_test_block_spans` を追加し、`ZTS_DEV_` をトップレベル宣言まで検出（`test` ブロックのみ除外、`static-hygiene` `136/92` 不変）。
+  2. `scripts/checks/check-file-sizes.py`: `test Foo { ... }` / `test foo.bar { ... }` の識別子付きテストを許容（`.test` フィールドアクセス誤認防止は維持）。
+  3. `build/steps.zig:1`: モジュールコメントを `Guardrail test steps` に更新。
+  4. スクリプト・README・コメントの移動前旧パス 33 ファイルを更新、`ci.yml` の Zig キャッシュキー 5 箇所に `'build/**/*.zig'` を追加。
+- **フォローアップクロスレビュー（Sakana Code `fugu-max` -> Claude 編集差分、`8,100 in / 1,360 out`）**: 必須 3 点・`strip` 伝播にバグなし。軽微指摘（`struct` 内ネスト `test`、`@"..."` 識別子、Rule 18 のコメント内一致）は今後の改善候補として記録。

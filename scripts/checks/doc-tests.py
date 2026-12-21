@@ -23,7 +23,7 @@ A plain ```zig fence is illustration, not gospel: it may contain `…` on purpos
 never compiled, which is why the convention is opt-in. `zig ignore` documents the decision to
 skip an otherwise-compilable block.
 
-Run: `python3 scripts/doc-tests.py` (or `./zigw docs-check`).
+Run: `python3 scripts/checks/doc-tests.py` (or `./zigw docs-check`).
 """
 
 import glob

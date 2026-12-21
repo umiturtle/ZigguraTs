@@ -2,10 +2,10 @@
 """Generate the branched tutorials from the committed framework examples.
 
 One catalog (`src/docsite/frameworks.json`) drives all three consumers: the docsite picker, this
-generator, and `scripts/check-docs.py` rule 15. Run after changing a framework example:
+generator, and `scripts/checks/check-docs.py` rule 15. Run after changing a framework example:
 
-    python3 scripts/gen-framework-tutorials.py           # rewrite the 20 generated pages
-    python3 scripts/gen-framework-tutorials.py --check  # fail if any generated page is stale
+    python3 scripts/gen/gen-framework-tutorials.py           # rewrite the 20 generated pages
+    python3 scripts/gen/gen-framework-tutorials.py --check  # fail if any generated page is stale
 
 The generator reads each example's real source file and embeds a contiguous slice around the
 counter markup, so a tutorial can never show code that no longer exists. It is deterministic and
@@ -629,7 +629,7 @@ def main() -> int:
             print("stale generated tutorial pages:", file=sys.stderr)
             for name in stale:
                 print(f"  {name}", file=sys.stderr)
-            print("run: python3 scripts/gen-framework-tutorials.py", file=sys.stderr)
+            print("run: python3 scripts/gen/gen-framework-tutorials.py", file=sys.stderr)
             return 1
         print(f"framework tutorials: {len(expected)} pages up to date")
     else:

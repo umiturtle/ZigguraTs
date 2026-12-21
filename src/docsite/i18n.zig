@@ -3,7 +3,7 @@
 //! The reader-facing corpus lives at `docs/learn/<lang>/…` with **identical file names in every
 //! language**. That rule is what makes the language switcher a pure string substitution
 //! ([`alternateHref`]) instead of a hand-maintained table, and it is enforced mechanically by
-//! `scripts/check-docs.py` (rule 8): a page with no counterpart fails CI.
+//! `scripts/checks/check-docs.py` (rule 8): a page with no counterpart fails CI.
 //!
 //! Everything the *shell* says (navigation labels, buttons, footers, the 404 page) comes from
 //! [`Strings`], never from a literal in `site.zig` or `main.zig`. Adding a third language is one

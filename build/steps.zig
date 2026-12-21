@@ -1,4 +1,4 @@
-//! Docs, CLI, and guardrail test steps extracted from `build.zig` (`M6-46`, Issue #106).
+//! Guardrail test steps (`oom-test`, `adversarial-test`, `stress-test`) extracted from `build.zig` (`M6-46`, Issue #106).
 
 const std = @import("std");
 
@@ -13,6 +13,8 @@ pub const GuardrailArgs = struct {
     tauri_mod: *std.Build.Module,
     bundler_mod: *std.Build.Module,
     test_step: *std.Build.Step,
+    strip: ?bool,
+    unwind_tables: ?std.builtin.UnwindTables,
 };
 
 pub fn addGuardrailSteps(b: *std.Build, args: GuardrailArgs) void {
@@ -21,6 +23,8 @@ pub fn addGuardrailSteps(b: *std.Build, args: GuardrailArgs) void {
         .target = args.target,
         .optimize = args.optimize,
         .link_libc = false,
+        .strip = args.strip,
+        .unwind_tables = args.unwind_tables,
         .imports = &.{
             .{ .name = "zts_core", .module = args.core_mod },
             .{ .name = "zts_rpc", .module = args.rpc_mod },
@@ -40,6 +44,8 @@ pub fn addGuardrailSteps(b: *std.Build, args: GuardrailArgs) void {
             .target = args.target,
             .optimize = args.optimize,
             .link_libc = false,
+            .strip = args.strip,
+            .unwind_tables = args.unwind_tables,
             .imports = &.{ .{ .name = "zts_core", .module = args.core_mod }, .{ .name = "zts_tauri", .module = args.tauri_mod } },
         }),
     });
@@ -55,6 +61,8 @@ pub fn addGuardrailSteps(b: *std.Build, args: GuardrailArgs) void {
         .target = args.target,
         .optimize = args.optimize,
         .link_libc = false,
+        .strip = args.strip,
+        .unwind_tables = args.unwind_tables,
         .imports = &.{
             .{ .name = "z_ts", .module = args.test_root_mod },
             .{ .name = "zts_core", .module = args.core_mod },
@@ -74,6 +82,8 @@ pub fn addGuardrailSteps(b: *std.Build, args: GuardrailArgs) void {
         .target = args.target,
         .optimize = args.optimize,
         .link_libc = false,
+        .strip = args.strip,
+        .unwind_tables = args.unwind_tables,
         .imports = &.{
             .{ .name = "z_ts", .module = args.test_root_mod },
             .{ .name = "zts_core", .module = args.core_mod },

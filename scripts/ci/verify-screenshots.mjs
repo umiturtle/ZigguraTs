@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// scripts/verify-screenshots.mjs — CI gate for `examples/gallery` PNGs (`M5-04`).
+// scripts/ci/verify-screenshots.mjs — CI gate for `examples/gallery` PNGs (`M5-04`).
 //
 // The gallery only proves "a file was written"; this script proves the file is a real,
 // non-blank render of the page:
@@ -17,13 +17,13 @@
 //   5. `font_ok` — the page's own `document.fonts.check()` for the bundled ZTS fonts. Every OS
 //      must render with the *same* woff2 files, otherwise the cross-OS comparison is meaningless.
 //   6. a layout fingerprint (`{"app":"layout", boxes:[…]}`) must be present: it is what
-//      `scripts/compare-screenshots.mjs` diffs between Linux / macOS / Windows.
+//      `scripts/ci/compare-screenshots.mjs` diffs between Linux / macOS / Windows.
 //   7. `--require-zig` (M5-21): all nine framework demos must have reached a real Zig command
 //      over `ipc://`. A gallery that rendered nothing but static HTML must not pass as a
 //      "framework demo", because that was the exact bug this task fixes.
 //
 // Usage:
-//   node scripts/verify-screenshots.mjs <dir> [--require-native] [--require-counts 17] [--require-zig]
+//   node scripts/ci/verify-screenshots.mjs <dir> [--require-native] [--require-counts 17] [--require-zig]
 
 import { readFileSync, writeFileSync, readdirSync, existsSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';

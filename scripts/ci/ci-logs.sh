@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# scripts/ci-logs.sh — Firewall-safe GitHub Actions status & full log reader for Arena
+# scripts/ci/ci-logs.sh — Firewall-safe GitHub Actions status & full log reader for Arena
 #
 # NOTE: In Arena sandboxes, `gh run view --log` fails with EOF because raw log zip URLs
 # redirect to `results-receiver.actions.githubusercontent.com` (outside the outbound allowlist).

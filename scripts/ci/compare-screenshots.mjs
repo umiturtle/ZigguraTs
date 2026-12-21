@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// scripts/compare-screenshots.mjs — OS 間パリティ検証（`M5-05`）。
+// scripts/ci/compare-screenshots.mjs — OS 間パリティ検証（`M5-05`）。
 //
 // 3 OS（Linux GTK / macOS WKWebView / Windows WebView2）のギャラリー出力を突き合わせ、
 // **「同じ解像度なら同じ表示」** を 2 段で機械検証する:
@@ -13,7 +13,7 @@
 //      `--max-diff`（既定 0.06 = 6% の画素が 3/255 を超えて違う）と `--max-mad`（既定 6.0）。
 //
 // 使い方:
-//   node scripts/compare-screenshots.mjs <dirA> <dirB> [<dirC> …]
+//   node scripts/ci/compare-screenshots.mjs <dirA> <dirB> [<dirC> …]
 //        [--max-diff 0.06] [--max-mad 6] [--layout-tolerance 1] [--bg-tolerance 4] [--json out.json]
 //   フラグはディレクトリの前後どちらでもよい（`--flag value` の組はディレクトリとして数えない）。
 //

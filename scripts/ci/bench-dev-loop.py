@@ -13,9 +13,9 @@ Two independent measurements, both on a real generated project:
 
 Usage:
     ./zigw build -Dgtk=false                 # produces zig-out/bin/zts
-    python3 scripts/bench-dev-loop.py bench --iters 7
-    python3 scripts/bench-dev-loop.py verify
-    python3 scripts/bench-dev-loop.py bench --zts /path/to/zts --iters 5
+    python3 scripts/ci/bench-dev-loop.py bench --iters 7
+    python3 scripts/ci/bench-dev-loop.py verify
+    python3 scripts/ci/bench-dev-loop.py bench --zts /path/to/zts --iters 5
 
 The script never touches the repository's own sources: the project is created in a temporary
 directory with `zts init` and removed at the end.

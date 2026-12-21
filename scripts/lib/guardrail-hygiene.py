@@ -238,6 +238,68 @@ def _matches(code: str, needle: str) -> list:
     return out
 
 
+def _test_block_spans(raw: str) -> list:
+    """`(test keyword start, closing brace + 1)` for every top-level `test ... { ... }` block.
+
+    Comments, `\\\\` multiline strings and string/char literals are skipped. `.test` field access
+    never starts a block; `test "name" {`, `test Foo {` and `test {` all do.
+    """
+    spans: list = []
+    i, n = 0, len(raw)
+    depth = 0
+    expect_start: int | None = None
+    body_start: int | None = None
+    while i < n:
+        c = raw[i]
+        if raw.startswith("//", i) or raw.startswith("\\\\", i):
+            nl = raw.find("\n", i)
+            if nl < 0:
+                break
+            i = nl
+            continue
+        if c in ('"', "'"):
+            j = i + 1
+            while j < n:
+                if raw[j] == "\\":
+                    j += 2
+                    continue
+                if raw[j] == c:
+                    j += 1
+                    break
+                j += 1
+            i = j
+            continue
+        if c.isspace():
+            i += 1
+            continue
+        if c.isalpha() or c == "_":
+            j = i
+            while j < n and (raw[j].isalnum() or raw[j] == "_"):
+                j += 1
+            if raw[i:j] == "test" and depth == 0 and (i == 0 or raw[i - 1] != "."):
+                expect_start = i
+            i = j
+            continue
+        if c == "{":
+            depth += 1
+            if expect_start is not None and depth == 1:
+                body_start = expect_start
+                expect_start = None
+            i += 1
+            continue
+        if c == "}":
+            depth -= 1
+            if body_start is not None and depth == 0:
+                spans.append((body_start, i + 1))
+                body_start = None
+            i += 1
+            continue
+        if expect_start is not None and depth == 0 and c != ".":
+            expect_start = None
+        i += 1
+    return spans
+
+
 def check_scattered_target_mode_branch(root: str, h: Helpers) -> dict:
     """Count `builtin.os.tag` / `builtin.mode` / `ZTS_DEV_` uses outside the boundary files."""
     counts: dict = {}
@@ -251,10 +313,10 @@ def check_scattered_target_mode_branch(root: str, h: Helpers) -> dict:
         hits = len(TARGET_MODE_CODE_RE.findall(code))
         if "ZTS_DEV_" in raw:
             no_comments = _strip_comments_keep_strings(raw)
-            pairs = _brace_pairs(code)
+            spans = _test_block_spans(raw)
             for m in ZTS_DEV_RE.finditer(no_comments):
                 pos = m.start()
-                if any(open_i < pos < close_i for open_i, close_i in pairs):
+                if not any(ts <= pos < te for ts, te in spans):
                     hits += 1
         if hits:
             counts[f"scattered-target-mode-branch|{rel}"] = hits
@@ -350,11 +412,13 @@ def self_test(h: Helpers) -> list:
         write("src/random.zig", "fn f() bool {\n    return builtin.os.tag == .macos;\n}\n")
         write(
             "src/random_bad.zig",
+            "const TOP = \"ZTS_DEV_TOP\";\n"
             "fn f() void {\n"
             "    if (builtin.mode == .Debug) devMode();\n"
             "    const dev = ZTS_DEV_SOCKET;\n"
             "    const env = getenv(\"ZTS_DEV_TOKEN\");\n"
-            "}\n",
+            "}\n"
+            "test \"dev\" { const x = \"ZTS_DEV_IGNORED\"; }\n",
         )
         write("src/app_runtime.zig", "fn f() bool {\n    return builtin.os.tag == .windows or builtin.mode == .Debug;\n}\n")
         write("src/webview/linux.zig", "fn f() bool {\n    return builtin.os.tag == .linux;\n}\n")
@@ -378,7 +442,7 @@ def self_test(h: Helpers) -> list:
 
         want_scatter = {
             "scattered-target-mode-branch|src/random.zig": 1,
-            "scattered-target-mode-branch|src/random_bad.zig": 3,
+            "scattered-target-mode-branch|src/random_bad.zig": 4,
             "scattered-target-mode-branch|src/tauri/plugins/menu.zig": 1,
         }
         got_scatter = check_scattered_target_mode_branch(tmp, h)

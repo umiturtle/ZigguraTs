@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Cold-start-safe TypeScript checker & bundler for `tests/e2e/tauri/` (`M1-07`).
 //
-// 1. Auto-runs `npm ci --prefix tests/tauri` ONLY when `tests/e2e/tauri/node_modules/@tauri-apps/api` is absent.
+// 1. Auto-runs `npm ci --prefix tests/e2e/tauri` ONLY when `tests/e2e/tauri/node_modules/@tauri-apps/api` is absent.
 // 2. Runs `tsc --noEmit` (`strict: true`) verifying `generated_api.ts` + `@tauri-apps/api` v2 types.
 // 3. Bundles `tests/e2e/tauri/src/e2e_suite.ts` -> `<out_file>` via `esbuild` in ~25ms.
 

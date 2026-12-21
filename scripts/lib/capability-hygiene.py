@@ -1,4 +1,4 @@
-"""Capability-hygiene rules for `scripts/check-static-hygiene.py` (M6-45, Issue #108).
+"""Capability-hygiene rules for `scripts/checks/check-static-hygiene.py` (M6-45, Issue #108).
 
 Rules
 -----

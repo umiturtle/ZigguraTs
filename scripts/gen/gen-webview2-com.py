@@ -12,7 +12,7 @@ So: parse the header once, emit a small auditable Zig file, **commit the output*
 dependency-free (no Python, no SDK); regenerating only happens when the WebView2 SDK is bumped.
 
 Usage:
-    python3 scripts/gen-webview2-com.py /path/to/WebView2.h [-o src/webview/webview2_com.zig]
+    python3 scripts/gen/gen-webview2-com.py /path/to/WebView2.h [-o src/webview/webview2_com.zig]
 
 `WebView2.h` ships with the WebView2 SDK (NuGet `Microsoft.Web.WebView2`). A copy also lives in
 `sumatrapdfreader/sumatrapdf` under `ext/webview2/WebView2.h`, which is where this script was
@@ -151,7 +151,7 @@ INTERFACES: dict[str, dict[str, str]] = {
 HEADER = r'''//! WebView2 COM interfaces — **GENERATED, DO NOT EDIT** (`src/webview/webview2_com.zig`, `M3-02`).
 //!
 //! Source: Microsoft's `WebView2.h` (MIDL output). Regenerate with:
-//!   `python3 scripts/gen-webview2-com.py /path/to/WebView2.h`
+//!   `python3 scripts/gen/gen-webview2-com.py /path/to/WebView2.h`
 //!
 //! Only the vtable **field order** is taken from the header — methods `zts_webview` never calls are
 //! erased to `?*const anyopaque` slots, so every struct below is byte-identical to the real COM

@@ -17,9 +17,9 @@
 
 - **確認バージョン**: `ziggurats 0.2.0` / Zig `0.17.1`
 - **確認日**: `2026-12-21`
-- **基準コミット**: `057f266`（確認開始時点の HEAD。実装の同一性は下のハッシュで判定）
+- **基準コミット**: `a1060e2`（確認開始時点の HEAD。実装の同一性は下のハッシュで判定）
 - **確認コマンド**: `python3 scripts/checks/check-docs.py` · `python3 scripts/gen/gen-framework-tutorials.py --check` · `./zigw docs-check` · `./zigw quick-test` · `./zigw test --dep zts_safe_cast --dep zts_escape -Mroot=src/cli/mod.zig -Mzts_safe_cast=src/core/safe_cast.zig -Mzts_escape=src/core/escape.zig` · `./zigw fmt --check src/ build.zig build.zig.zon`
-- **実装ハッシュ**: `8107422f13044b01592f30c1def04638f215e2d055b63f6c71abc7d7afaa25ef`
+- **実装ハッシュ**: `b4fc4580cc3daed231ba6b68dbf4619e5d9d643206765369f41e2d002f19af63`
 
 実装として突き合わせたファイル: `build.zig`, `build.zig.zon`, `src/cli/args.zig`, `src/cli/main.zig`, `src/cli/template.zig`, `src/docsite/main.zig`, `src/docsite/learn_path.zig`, `src/docsite/i18n.zig`, `src/docsite/site.zig`, `src/docsite/frameworks.zig`, `src/docsite/frameworks.json`, `src/docsite/assets/site.js`, `src/docsite/assets/site.css`, `scripts/checks/check-docs.py`, `scripts/checks/check-docs-sync.py`, `scripts/checks/check-docs-gates.py`, `scripts/gen/gen-framework-tutorials.py`, `scripts/gen/gen-framework-demos.mjs`
 
@@ -74,9 +74,9 @@
 | `docs/reference/cli.md` | `docs/reference/cli.en.md` | 2026-12-04 | 0.2.0 |
 | `docs/reference/tauri-usage.md` | `docs/reference/tauri-usage.en.md` | 2026-12-04 | 0.2.0 |
 | `examples/c_embed/README.md` | `examples/c_embed/README.en.md` | 2026-12-04 | 0.2.0 |
-| `examples/counter/README.md` | `examples/counter/README.en.md` | 2026-12-03 | 0.2.0 |
-| `examples/frameworks/README.md` | `examples/frameworks/README.en.md` | 2026-12-04 | 0.2.0 |
-| `examples/gallery/README.md` | `examples/gallery/README.en.md` | 2026-12-04 | 0.2.0 |
+| `examples/counter/README.md` | `examples/counter/README.en.md` | 2026-12-21 | 0.2.0 |
+| `examples/frameworks/README.md` | `examples/frameworks/README.en.md` | 2026-12-21 | 0.2.0 |
+| `examples/gallery/README.md` | `examples/gallery/README.en.md` | 2026-12-21 | 0.2.0 |
 
 ## 更新のしかた
 

@@ -1,7 +1,7 @@
 //! Full End-to-End Verification of Unmodified Upstream `@tauri-apps/api` v2 (`M1-07`).
 //!
 //! Proves zero-compromise wire compatibility across THREE independent verification gates:
-//!   1. `tsgen` Exact Snapshot Gate — verifies `tests/tauri/src/generated_api.ts` (checked under
+//!   1. `tsgen` Exact Snapshot Gate — verifies `tests/e2e/tauri/src/generated_api.ts` (checked under
 //!      `tsc --strict`) matches `DemoOnlySchema.ts_bindings` byte-for-byte.
 //!   2. Cross-OS Live HTTP + Cookie + SSE Gate (`BridgeServer` + `BridgeHost` + Node 22) — runs
 //!      the unmodified npm `@tauri-apps/api` v2 bundle (`core`, `window`, `dpi`, `event`, `path`,

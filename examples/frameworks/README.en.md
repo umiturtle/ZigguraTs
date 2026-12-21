@@ -22,7 +22,7 @@ layout, the screenshots must be identical across frameworks and across Linux, ma
 
 ```bash
 # this one script installs dependencies and builds all nine (network required)
-node scripts/gen-framework-demos.mjs
+node scripts/gen/gen-framework-demos.mjs
 ```
 
 The generated sites are published with the documentation site under
@@ -96,7 +96,7 @@ The host side is real code: [`examples/gallery/src/main.zig`](../gallery/src/mai
 [`examples/gallery/src/web/zig-bridge.js`](../gallery/src/web/zig-bridge.js) is injected at
 `DOCUMENT_START`. Both use the unmodified `js_bootstrap` `window.__TAURI_INTERNALS__.invoke`. CI
 fails unless all nine manifest entries report `zig_online: true` and `zig_invoked: true`
-(`scripts/verify-screenshots.mjs --require-zig`).
+(`scripts/ci/verify-screenshots.mjs --require-zig`).
 
 ## Build notes per framework
 

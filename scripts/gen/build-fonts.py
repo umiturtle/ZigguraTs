@@ -15,11 +15,11 @@ woff2 にし、`examples/gallery/src/web/fonts/` に置く。ギャラリーは�
     node/npm（`npm pack` で取得するため）
 
 使い方:
-    python3 scripts/build-fonts.py
+    python3 scripts/gen/build-fonts.py
 
 カバレッジ:
     収録文字を `examples/gallery/src/web/fonts/coverage.txt` に書き出す。
-    `node scripts/verify-screenshots.mjs --check-font-coverage` が
+    `node scripts/ci/verify-screenshots.mjs --check-font-coverage` が
     「examples 配下のデモ HTML に出てくる文字がすべて収録されているか」を検証するので、
     文言を足したら本スクリプトを再実行すること。
 """
@@ -168,7 +168,7 @@ def build() -> None:
             print(f"{target.relative_to(ROOT)}: {target.stat().st_size} bytes, {len(covered)} glyphs")
 
     (OUT_DIR / "coverage.txt").write_text(
-        "# examples/gallery/src/web/fonts に収録されている文字（scripts/build-fonts.py が生成）\n"
+        "# examples/gallery/src/web/fonts に収録されている文字（scripts/gen/build-fonts.py が生成）\n"
         + "".join(sorted(set(text)))
         + "\n",
         encoding="utf-8",

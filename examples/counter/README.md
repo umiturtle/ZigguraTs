@@ -40,7 +40,7 @@ examples/counter/
 │   ├── index.html            # 共通 HTML（`./app.js` を読み込むだけ）
 │   ├── main.ts               # 無改造 `@tauri-apps/api` v2 の `invoke` / `listen` のみ
 │   ├── styles.css
-│   └── tsconfig.json         # strict + `paths` で tests/tauri の依存を共有
+│   └── tsconfig.json         # strict + `paths` で tests/e2e/tauri の依存を共有
 ├── scripts/build-web.mjs     # tsc --noEmit → esbuild(IIFE) → 埋め込み用ディレクトリ
 └── tests/
     ├── live_probe.mjs        # 実 HTTP: HTML / Cookie / Invoke-Key / Origin / CSRF / SSE

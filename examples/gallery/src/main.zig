@@ -3,7 +3,7 @@
 //! Opens one native window per pattern, waits for the page to settle, asks the backend for a PNG
 //! via `Engine.captureWindow()` / `takeCapture()`, writes it to `--out`, and finally dumps a
 //! `manifest.json` describing every image. CI uploads the directory as an artifact and
-//! `scripts/verify-screenshots.mjs` decodes each PNG to prove it is not blank.
+//! `scripts/ci/verify-screenshots.mjs` decodes each PNG to prove it is not blank.
 //!
 //! ```bash
 //! zig build screenshots                          # -> zig-out/screenshots/
@@ -198,7 +198,7 @@ const patterns = [_]Pattern{
     // -- 9 framework builds (M5-05) -------------------------------------------------------------
     // Every demo renders the same 760×520 dashboard-like screen with the same DOM classes, so the
     // 3-OS comparator can diff them against each other *and* across OSes. Sources live in
-    // `examples/frameworks/<name>/`; `scripts/gen-framework-demos.mjs` rebuilds the bundled HTML.
+    // `examples/frameworks/<name>/`; `scripts/gen/gen-framework-demos.mjs` rebuilds the bundled HTML.
     .{
         .name = "fw-react",
         .theme = "light",
@@ -600,7 +600,7 @@ fn jsonNumber(msg: []const u8, key: []const u8) ?u32 {
 // システムフォント（Hiragino / Yu Gothic / Noto CJK / 何も無い Ubuntu）を使うと、同じ HTML でも
 // OS ごとに字形・字幅・行送りが変わり、スクリーンショット比較が成立しない。3 OS のブラウザに
 // **同一の woff2 ファイル**を配信することで、レイアウトと字形を一致させる。
-// 再生成は `python3 scripts/build-fonts.py`（Noto Sans/Serif JP + JetBrains Mono のサブセット）。
+// 再生成は `python3 scripts/gen/build-fonts.py`（Noto Sans/Serif JP + JetBrains Mono のサブセット）。
 
 const FontAsset = struct {
     path: []const u8,
@@ -819,7 +819,7 @@ const ready_script =
     \\    });
     \\  } catch (e) {}
     \\  // 2 通目: レイアウト指紋。フォントのロード完了後・次フレームで測る。
-    \\  // 3 OS のギャラリー出力を `scripts/compare-screenshots.mjs` が突き合わせ、
+    \\  // 3 OS のギャラリー出力を `scripts/ci/compare-screenshots.mjs` が突き合わせ、
     \\  // 「同じ解像度なら同じ位置・同じ大きさ」を機械的に保証する。
     \\  var post = function (payload) {
     \\    try { window.__ztsPostMessage(JSON.stringify(payload)); } catch (e) {}

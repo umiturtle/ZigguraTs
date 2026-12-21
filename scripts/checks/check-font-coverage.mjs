@@ -1,18 +1,18 @@
 #!/usr/bin/env node
-// scripts/check-font-coverage.mjs — 文字化け（豆腐）防止ゲート。
+// scripts/checks/check-font-coverage.mjs — 文字化け（豆腐）防止ゲート。
 //
 // ギャラリーは 3 OS で画素を一致させるため **システムフォントを使わず**、同梱の
 // `ZTS Sans` / `ZTS Serif` / `ZTS Mono`（Noto Sans/Serif JP + JetBrains Mono のサブセット）だけを
 // 描画する。したがって、ページに収録外の文字を書くと **Linux では豆腐（□）** になる。
 // 本スクリプトは `examples/` 配下のデモ HTML に出てくる全文字を
-// `examples/gallery/src/web/fonts/coverage.txt`（`scripts/build-fonts.py` が生成）と突き合わせる。
+// `examples/gallery/src/web/fonts/coverage.txt`（`scripts/gen/build-fonts.py` が生成）と突き合わせる。
 //
 // 使い方:
-//   node scripts/check-font-coverage.mjs            # examples/gallery/src/web 配下の *.html
-//   node scripts/check-font-coverage.mjs <file>...  # 指定ファイルだけ
+//   node scripts/checks/check-font-coverage.mjs            # examples/gallery/src/web 配下の *.html
+//   node scripts/checks/check-font-coverage.mjs <file>...  # 指定ファイルだけ
 //
 // 失敗時: `FAIL font-coverage <file>: U+3042 …` + exit 1。文言を足したら
-//   `python3 scripts/build-fonts.py` を再実行してフォントと coverage.txt を作り直す。
+//   `python3 scripts/gen/build-fonts.py` を再実行してフォントと coverage.txt を作り直す。
 
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
@@ -22,7 +22,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.
 const COVERAGE = path.join(ROOT, 'examples', 'gallery', 'src', 'web', 'fonts', 'coverage.txt');
 
 if (!existsSync(COVERAGE)) {
-  console.error(`FAIL font-coverage missing ${path.relative(ROOT, COVERAGE)} (run scripts/build-fonts.py)`);
+  console.error(`FAIL font-coverage missing ${path.relative(ROOT, COVERAGE)} (run scripts/gen/build-fonts.py)`);
   process.exit(1);
 }
 
@@ -72,7 +72,7 @@ for (const file of files) {
 if (missing > 0) {
   console.error(
     `FAIL font-coverage ${missing} file(s) use characters the bundled fonts cannot draw — ` +
-      `run \`python3 scripts/build-fonts.py\` after adding the text`,
+      `run \`python3 scripts/gen/build-fonts.py\` after adding the text`,
   );
   process.exit(1);
 }

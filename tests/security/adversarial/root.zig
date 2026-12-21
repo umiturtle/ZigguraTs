@@ -1,4 +1,4 @@
-//! Root entry point for the `M6-32` adversarial guardrail suite (`tests/adversarial/`).
+//! Root entry point for the `M6-32` adversarial guardrail suite (`tests/security/adversarial/`).
 
 pub const guardrails_options = @import("guardrails_options");
 

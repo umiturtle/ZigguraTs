@@ -720,5 +720,7 @@ pub fn build(b: *std.Build) void {
         .tauri_mod = tauri_mod,
         .bundler_mod = bundler_mod,
         .test_step = test_step,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
     });
 }

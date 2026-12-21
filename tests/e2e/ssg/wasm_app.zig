@@ -1,12 +1,12 @@
 //! `wasm32-freestanding` Demo Application Spec for the Isomorphic SSG E2E gate (`M2-01`).
 //!
 //! The *exact same* `DemoCommands` Zig implementation is compiled to:
-//!   1. A native `wasm32-freestanding` `.wasm` binary consumed by `tests/ssg/node_wasm_runner.mjs`
+//!   1. A native `wasm32-freestanding` `.wasm` binary consumed by `tests/e2e/ssg/node_wasm_runner.mjs`
 //!      (real `@tauri-apps/api` v2 suite over WebAssembly linear-memory IPC — no server at all!)
 //!   2. A native host binary test (`zig build test`) verifying zero-leak `Instance(Spec)` lifecycles.
 //!
 //! `stream_frames`, `open_pack`, `invert_bytes`, and `emit_from_backend` are byte-identical in
-//! behavior to `tests/tauri/e2e_live.zig`, proving full 4-mode isomorphism.
+//! behavior to `tests/e2e/tauri/e2e_live.zig`, proving full 4-mode isomorphism.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
