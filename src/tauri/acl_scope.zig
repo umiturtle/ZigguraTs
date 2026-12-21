@@ -113,11 +113,17 @@ const PortSpec = union(enum) {
     exact: u16,
 };
 
-const ParsedUrlPattern = struct {
+const HierarchicalPattern = struct {
     scheme: []const u8,
     host: []const u8,
     port: PortSpec,
     path: ?[]const u8,
+};
+
+const Mailbox = struct { local: []const u8, domain: []const u8 };
+const ParsedUrlPattern = union(enum) {
+    hierarchical: HierarchicalPattern,
+    mailto: ?Mailbox, // null means any single valid mailbox (`mailto:*`).
 };
 
 fn defaultPortForScheme(scheme: []const u8) ?u16 {
@@ -135,6 +141,15 @@ fn hasControlOrBackslash(s: []const u8) bool {
 
 fn parseUrlPattern(raw: []const u8) ?ParsedUrlPattern {
     if (raw.len == 0 or hasControlOrBackslash(raw)) return null;
+    if (std.ascii.startsWithIgnoreCase(raw, "mailto:")) {
+        const recipient = raw["mailto:".len..];
+        if (std.mem.eql(u8, recipient, "*")) return .{ .mailto = null };
+        return .{ .mailto = parseMailbox(recipient, true) orelse return null };
+    }
+    return .{ .hierarchical = parseHierarchicalPattern(raw) orelse return null };
+}
+
+fn parseHierarchicalPattern(raw: []const u8) ?HierarchicalPattern {
     const scheme_sep = std.mem.indexOf(u8, raw, "://") orelse return null;
     const scheme = raw[0..scheme_sep];
     if (scheme.len == 0 or !std.ascii.isAlphabetic(scheme[0])) return null;
@@ -181,6 +196,64 @@ fn parseUrlPattern(raw: []const u8) ?ParsedUrlPattern {
     };
 }
 
+fn parseMailbox(text: []const u8, pattern: bool) ?Mailbox {
+    const at = std.mem.indexOfScalar(u8, text, '@') orelse return null;
+    const local = text[0..at];
+    const domain = text[at + 1 ..];
+    if (local.len == 0 or domain.len == 0) return null;
+    // Accept one plain address. Reject percent escapes, delimiters, and quoted/ambiguous
+    // recipients rather than letting the OS client interpret a different recipient list.
+    for (local) |c| switch (c) {
+        'a'...'z', 'A'...'Z', '0'...'9', '.', '!', '$', '\'', '+', '-', '=', '_', '~' => {},
+        '*' => if (!pattern) return null,
+        else => return null,
+    };
+    for (domain) |c| switch (c) {
+        'a'...'z', 'A'...'Z', '0'...'9', '.', '-' => {},
+        '*' => if (!pattern) return null,
+        else => return null,
+    };
+    for ([_][]const u8{ local, domain }) |part| {
+        if (part[0] == '.' or part[part.len - 1] == '.' or std.mem.indexOf(u8, part, "..") != null) return null;
+    }
+    return .{ .local = local, .domain = domain };
+}
+
+fn parseMailto(url: []const u8) ?Mailbox {
+    if (url.len > 2048 or hasControlOrBackslash(url) or !std.ascii.startsWithIgnoreCase(url, "mailto:")) return null;
+    const rest = url["mailto:".len..];
+    const query = std.mem.indexOfScalar(u8, rest, '?') orelse return parseMailbox(rest, false);
+    const mailbox = parseMailbox(rest[0..query], false) orelse return null;
+    // Headers such as `to`, `cc`, and `bcc` must not extend the scoped recipient list.
+    var fields = std.mem.splitScalar(u8, rest[query + 1 ..], '&');
+    while (fields.next()) |field| {
+        const equals = std.mem.indexOfScalar(u8, field, '=') orelse return null;
+        const name = field[0..equals];
+        if (!std.ascii.eqlIgnoreCase(name, "subject") and !std.ascii.eqlIgnoreCase(name, "body")) return null;
+        var i = equals + 1;
+        while (i < field.len) : (i += 1) {
+            switch (field[i]) {
+                '#' => return null,
+                '%' => {
+                    if (i + 2 >= field.len) return null;
+                    const hi = std.fmt.charToDigit(field[i + 1], 16) catch return null;
+                    const lo = std.fmt.charToDigit(field[i + 2], 16) catch return null;
+                    const decoded = hi * 16 + lo;
+                    if (std.ascii.isControl(decoded) or decoded == '\\') return null;
+                    i += 2;
+                },
+                else => {},
+            }
+        }
+    }
+    return mailbox;
+}
+
+/// Whether a `mailto:` URI has one unambiguous recipient and only safe message metadata.
+pub fn isValidMailtoUrl(url: []const u8) bool {
+    return parseMailto(url) != null;
+}
+
 fn parsePortSpec(raw_port: []const u8) ?PortSpec {
     if (raw_port.len == 0) return null;
     if (std.mem.eql(u8, raw_port, "*")) return .any;
@@ -224,22 +297,36 @@ fn matchHostPatternResult(pat_host: []const u8, host: []const u8) MatchResult {
 }
 
 /// Three-valued component-aware URL pattern matcher (`matched` / `not_matched` / `eval_error`).
-/// Parses both `pattern` and `url` into `(scheme, host, port, normalized path)` and fails closed
+/// Compares mailbox components for `mailto:` or `(scheme, host, port, normalized path)` for
+/// hierarchical URLs. Fails closed
 /// with `.eval_error` if parsing, path normalization (>2048B URLs, invalid `%`), pattern length
 /// limits, or host glob step limits fail.
 pub fn urlPatternMatchResult(pattern: []const u8, url: []const u8) MatchResult {
     if (url.len == 0 or hasControlOrBackslash(url)) return .eval_error;
     if (pattern.len > glob.MAX_PATTERN_LEN) return .eval_error;
-    const pat = parseUrlPattern(pattern) orelse return .eval_error;
+    const scope = parseUrlPattern(pattern) orelse return .eval_error;
+    if (std.ascii.startsWithIgnoreCase(url, "mailto:")) {
+        const mailbox = parseMailto(url) orelse return .eval_error;
+        if (scope != .mailto) return .not_matched;
+        const wanted = scope.mailto orelse return .matched;
+        // Mailbox local parts can be case-sensitive; domains cannot.
+        const local = globMatchFoldResult(wanted.local, mailbox.local, false);
+        if (local != .matched) return local;
+        return matchHostPatternResult(wanted.domain, mailbox.domain);
+    }
     const parsed = url_mod.ParsedUrl.parse(url) catch return .eval_error;
 
     // Reject userinfo (`good.example.com@evil.com`) or empty host in target URL authority.
     if (parsed.host.len == 0 or std.mem.indexOfScalar(u8, parsed.host, '@') != null) return .eval_error;
 
     // Normalize path up front so malformed or >2048B URLs always surface `.eval_error`.
+    // 2048 bounds only the decoded URL path component (not the whole URL, which `http/scope.zig`
+    // caps at `max_url_len = 8192` for long signed query strings); overflow fails closed (`.eval_error`).
     var norm_buf: [2048]u8 = undefined;
     const canon_path = url_mod.decodeAndNormalizeUrlPath(&norm_buf, parsed.path) catch return .eval_error;
 
+    if (scope != .hierarchical) return .not_matched;
+    const pat = scope.hierarchical;
     // 1. Exact case-insensitive scheme match.
     if (!std.ascii.eqlIgnoreCase(pat.scheme, parsed.scheme)) return .not_matched;
 

@@ -17,6 +17,14 @@ const UpdaterServer = struct {
     artifact_bytes: []const u8,
     max_requests: usize,
     thread: ?std.Thread = null,
+    /// Set when any request carried an `Accept-Encoding` header.
+    accept_encoding_seen: std.atomic.Value(bool) = .init(false),
+    /// Releases handlers that deliberately stall (`/stall-head`, `/stall-body`).
+    release: std.atomic.Value(bool) = .init(false),
+
+    fn stall(self: *UpdaterServer) void {
+        while (!self.release.load(.acquire)) self.io.sleep(Io.Duration.fromMilliseconds(10), .awake) catch return;
+    }
 
     fn start(io: Io, manifest_json: []const u8, artifact_bytes: []const u8, max_requests: usize) !UpdaterServer {
         const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
@@ -36,6 +44,7 @@ const UpdaterServer = struct {
     }
 
     fn stop(self: *UpdaterServer) void {
+        self.release.store(true, .release);
         if (self.thread) |t| t.join();
         self.listener.deinit(self.io);
     }
@@ -45,13 +54,63 @@ const UpdaterServer = struct {
         while (served < self.max_requests) : (served += 1) {
             var stream = self.listener.accept(self.io) catch break;
             defer stream.close(self.io);
-            var rbuf: [2048]u8 = undefined;
+            var rbuf: [8192]u8 = undefined;
             var wbuf: [4096]u8 = undefined;
             var reader = stream.reader(self.io, &rbuf);
             var writer = stream.writer(self.io, &wbuf);
             var srv = std.http.Server.init(&reader.interface, &writer.interface);
             var req = srv.receiveHead() catch continue;
             const hdrs = [_]std.http.Header{.{ .name = "connection", .value = "close" }};
+            var hit = req.iterateHeaders();
+            while (hit.next()) |h| {
+                if (std.ascii.eqlIgnoreCase(h.name, "accept-encoding")) self.accept_encoding_seen.store(true, .release);
+            }
+            if (std.mem.eql(u8, req.head.target, "/gzip")) {
+                const gz = [_]std.http.Header{
+                    .{ .name = "content-encoding", .value = "gzip" },
+                    .{ .name = "connection", .value = "close" },
+                };
+                req.respond("\x1f\x8b-not-really-gzip", .{ .status = .ok, .keep_alive = false, .extra_headers = &gz }) catch {};
+                continue;
+            }
+            if (std.mem.eql(u8, req.head.target, "/stall-head")) {
+                self.stall();
+                continue;
+            }
+            if (std.mem.eql(u8, req.head.target, "/stall-body")) {
+                writer.interface.writeAll("HTTP/1.1 200 OK\r\ncontent-length: 65536\r\nconnection: close\r\n\r\n") catch continue;
+                var sent: usize = 0;
+                const fill: [1024]u8 = @splat('a');
+                const first_chunk = @import("std_transport.zig").chunk_size + 3;
+                while (sent < first_chunk) {
+                    const n = @min(fill.len, first_chunk - sent);
+                    writer.interface.writeAll(fill[0..n]) catch break;
+                    sent += n;
+                }
+                writer.interface.flush() catch continue;
+                self.stall();
+                continue;
+            }
+            if (std.mem.eql(u8, req.head.target, "/d/redir-rel")) {
+                const redir = [_]std.http.Header{
+                    .{ .name = "location", .value = "../latest.json" },
+                    .{ .name = "connection", .value = "close" },
+                };
+                req.respond("", .{ .status = .found, .keep_alive = false, .extra_headers = &redir }) catch {};
+                continue;
+            }
+            if (std.mem.eql(u8, req.head.target, "/d/redir-bare")) {
+                const redir = [_]std.http.Header{
+                    .{ .name = "location", .value = "latest.json" },
+                    .{ .name = "connection", .value = "close" },
+                };
+                req.respond("", .{ .status = .found, .keep_alive = false, .extra_headers = &redir }) catch {};
+                continue;
+            }
+            if (std.mem.startsWith(u8, req.head.target, "/latest.json?") or std.mem.eql(u8, req.head.target, "/d/latest.json")) {
+                req.respond(self.manifest_json, .{ .status = .ok, .keep_alive = false, .extra_headers = &hdrs }) catch {};
+                continue;
+            }
             if (std.mem.eql(u8, req.head.target, "/redir-manifest")) {
                 const redir = [_]std.http.Header{
                     .{ .name = "location", .value = "/latest.json" },
@@ -113,6 +172,7 @@ test "StdUpdaterTransport + AtomicFileInstaller: live loopback download, Ed25519
 
     var transport = StdUpdaterTransport.init(testing.allocator, testing.io);
     defer transport.deinit();
+    transport.block_private_hosts = false;
     var installer: AtomicFileInstaller = .{
         .io = testing.io,
         .allocator = testing.allocator,
@@ -180,6 +240,7 @@ test "StdUpdaterTransport + AtomicFileInstaller: tampered bytes fail verificatio
 
     var transport = StdUpdaterTransport.init(testing.allocator, testing.io);
     defer transport.deinit();
+    transport.block_private_hosts = false;
     var installer: AtomicFileInstaller = .{
         .io = testing.io,
         .allocator = testing.allocator,
@@ -262,6 +323,7 @@ test "StdUpdaterTransport + AtomicFileInstaller: 64 KiB multi-chunk streaming in
 
         var transport = StdUpdaterTransport.init(testing.allocator, testing.io);
         defer transport.deinit();
+        transport.block_private_hosts = false;
         var installer: AtomicFileInstaller = .{
             .io = testing.io,
             .allocator = testing.allocator,
@@ -304,6 +366,7 @@ test "StdUpdaterTransport + AtomicFileInstaller: 64 KiB multi-chunk streaming in
 
         var transport = StdUpdaterTransport.init(testing.allocator, testing.io);
         defer transport.deinit();
+        transport.block_private_hosts = false;
         var installer: AtomicFileInstaller = .{
             .io = testing.io,
             .allocator = testing.allocator,
@@ -409,6 +472,7 @@ test "StdUpdaterTransport + AtomicFileInstaller: chunked stream exceeding max_by
 
     var transport = StdUpdaterTransport.init(testing.allocator, testing.io);
     defer transport.deinit();
+    transport.block_private_hosts = false;
     var installer: AtomicFileInstaller = .{
         .io = testing.io,
         .allocator = testing.allocator,
@@ -477,6 +541,7 @@ test "StdUpdaterTransport + AtomicFileInstaller: follows 302 redirects on manife
 
     var transport = StdUpdaterTransport.init(testing.allocator, testing.io);
     defer transport.deinit();
+    transport.block_private_hosts = false;
     var installer: AtomicFileInstaller = .{
         .io = testing.io,
         .allocator = testing.allocator,
@@ -505,4 +570,145 @@ test "StdUpdaterTransport + AtomicFileInstaller: follows 302 redirects on manife
     defer testing.allocator.free(installed);
     try testing.expectEqualSlices(u8, new_bin, installed);
     try expectNoTempFiles(&tmp);
+}
+
+test "StdUpdaterTransport blocks private hosts by default, before the server ever accepts" {
+    var srv = try UpdaterServer.start(testing.io, "m", "bin", 1);
+    try srv.spawn();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/latest.json", .{srv.port});
+    {
+        var transport = StdUpdaterTransport.init(testing.allocator, testing.io);
+        defer transport.deinit();
+        try testing.expect(transport.block_private_hosts);
+        try testing.expectError(error.ConnectionFailed, transport.get(testing.allocator, url, 1024));
+        const Sink = struct {
+            fn write(_: ?*anyopaque, _: []const u8) up.UpdaterError!void {}
+        };
+        const sink: up.ChunkSink = .{ .ctx = null, .write = Sink.write };
+        try testing.expectError(error.ConnectionFailed, transport.getStream(url, 1024, sink));
+        for ([_][]const u8{ "http://localhost/x", "http://[::1]/x", "http://10.0.0.1/x", "http://169.254.169.254/x", "http://2130706433/x" }) |u| {
+            try testing.expectError(error.ConnectionFailed, transport.get(testing.allocator, u, 1024));
+        }
+    }
+    // Consume the single accept the server is waiting for, then join it.
+    var plain = StdUpdaterTransport.init(testing.allocator, testing.io);
+    defer plain.deinit();
+    plain.block_private_hosts = false;
+    const ok = try plain.get(testing.allocator, url, 1024);
+    defer testing.allocator.free(ok);
+    srv.stop();
+    try testing.expectEqualStrings("m", ok);
+}
+
+test "StdUpdaterTransport re-validates every redirect hop against the SSRF guard" {
+    var scratch: [2048]u8 = undefined;
+    var transport = StdUpdaterTransport.init(testing.allocator, testing.io);
+    defer transport.deinit();
+    try testing.expectEqualStrings("https://example.com/next", try transport.nextHop(&scratch, "https://example.com/a", "/next"));
+    const bad = [_][]const u8{
+        "http://169.254.169.254/latest/meta-data", "http://127.0.0.1:8080/", "http://[::1]/",
+        "http://localhost/",                       "http://192.168.1.1/",    "http://0x7f.0.0.1/",
+    };
+    for (bad) |loc| try testing.expectError(error.ConnectionFailed, transport.nextHop(&scratch, "https://example.com/a", loc));
+    try testing.expectError(error.Network, transport.nextHop(&scratch, "https://example.com/a", "ftp://example.com/x"));
+    // Scheme-relative references keep the scheme and are re-validated like any other hop.
+    try testing.expectEqualStrings("https://evil.example/x", try transport.nextHop(&scratch, "https://example.com/a", "//evil.example/x"));
+    try testing.expectError(error.ConnectionFailed, transport.nextHop(&scratch, "https://example.com/a", "//127.0.0.1/x"));
+    try testing.expectError(error.ConnectionFailed, transport.nextHop(&scratch, "https://example.com/a", "//[::1]/x"));
+    // Directory-relative references stay on the base host, so they can never reach another peer.
+    try testing.expectEqualStrings("https://example.com/v2/manifest.json", try transport.nextHop(&scratch, "https://example.com/a", "v2/manifest.json"));
+    try testing.expectEqualStrings("https://example.com/private", try transport.nextHop(&scratch, "https://example.com/x/y/z", "../../private"));
+    try testing.expectError(error.ConnectionFailed, transport.nextHop(&scratch, "http://127.0.0.1/x", "v2/x"));
+    try testing.expectError(error.Network, transport.nextHop(&scratch, "https://example.com/a", "a\\b"));
+    transport.block_private_hosts = false;
+    try testing.expectEqualStrings("http://127.0.0.1:8080/", try transport.nextHop(&scratch, "https://example.com/a", "http://127.0.0.1:8080/"));
+}
+
+test "StdUpdaterTransport omits Accept-Encoding and refuses compressed responses" {
+    var srv = try UpdaterServer.start(testing.io, "manifest", "bin", 2);
+    try srv.spawn();
+    defer srv.stop();
+    var transport = StdUpdaterTransport.init(testing.allocator, testing.io);
+    defer transport.deinit();
+    transport.block_private_hosts = false;
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/latest.json", .{srv.port});
+    const body = try transport.get(testing.allocator, url, 1024);
+    defer testing.allocator.free(body);
+    try testing.expectEqualStrings("manifest", body);
+    try testing.expect(!srv.accept_encoding_seen.load(.acquire));
+    // A server that compresses anyway is rejected instead of being passed through undecoded.
+    const gz_url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/gzip", .{srv.port});
+    try testing.expectError(error.Network, transport.get(testing.allocator, gz_url, 1024));
+    try testing.expect(!srv.accept_encoding_seen.load(.acquire));
+}
+
+test "StdUpdaterTransport follows relative Location headers and accepts URLs longer than 2048 bytes" {
+    var srv = try UpdaterServer.start(testing.io, "manifest", "binary", 5);
+    try srv.spawn();
+    defer srv.stop();
+    var transport = StdUpdaterTransport.init(testing.allocator, testing.io);
+    defer transport.deinit();
+    transport.block_private_hosts = false;
+    var url_buf: [4096]u8 = undefined;
+
+    const dotdot = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/d/redir-rel", .{srv.port});
+    const a = try transport.get(testing.allocator, dotdot, 1024);
+    defer testing.allocator.free(a);
+    try testing.expectEqualStrings("manifest", a);
+
+    const bare = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/d/redir-bare", .{srv.port});
+    const b = try transport.get(testing.allocator, bare, 1024);
+    defer testing.allocator.free(b);
+    try testing.expectEqualStrings("manifest", b);
+
+    // A signed-CDN-style URL far beyond the old 2048-byte limit is accepted end to end.
+    const prefix = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/latest.json?sig=", .{srv.port});
+    @memset(url_buf[prefix.len..][0..3000], 'a');
+    const long_url = url_buf[0 .. prefix.len + 3000];
+    try testing.expect(long_url.len > 2048);
+    const c = try transport.get(testing.allocator, long_url, 1024);
+    defer testing.allocator.free(c);
+    try testing.expectEqualStrings("manifest", c);
+}
+
+test "StdUpdaterTransport enforces timeout_ms on stalled response headers and stalled bodies" {
+    var transport = StdUpdaterTransport.init(testing.allocator, testing.io);
+    defer transport.deinit();
+    transport.block_private_hosts = false;
+    transport.timeout_ms = 300;
+    var url_buf: [64]u8 = undefined;
+
+    const started = Io.Timestamp.now(testing.io, .awake);
+
+    var head_srv = try UpdaterServer.start(testing.io, "manifest", "binary", 1);
+    try head_srv.spawn();
+    defer head_srv.stop();
+    const head_url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/stall-head", .{head_srv.port});
+    try testing.expectError(error.Timeout, transport.get(testing.allocator, head_url, 1024));
+
+    var body_srv = try UpdaterServer.start(testing.io, "manifest", "binary", 1);
+    try body_srv.spawn();
+    defer body_srv.stop();
+    const body_url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/stall-body", .{body_srv.port});
+    try testing.expectError(error.Timeout, transport.get(testing.allocator, body_url, 65536));
+
+    var stream_srv = try UpdaterServer.start(testing.io, "manifest", "binary", 1);
+    try stream_srv.spawn();
+    defer stream_srv.stop();
+    const stream_url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/stall-body", .{stream_srv.port});
+    const Sink = struct {
+        got: usize = 0,
+        fn write(ctx: ?*anyopaque, bytes: []const u8) up.UpdaterError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.got += bytes.len;
+        }
+    };
+    var sink_state: Sink = .{};
+    try testing.expectError(error.Timeout, transport.getStream(stream_url, 65536, .{ .ctx = &sink_state, .write = Sink.write }));
+    // Confirms headers and at least one full chunk arrived before the deadline cancelled the read.
+    try testing.expect(sink_state.got >= @import("std_transport.zig").chunk_size);
+    const elapsed = started.durationTo(Io.Timestamp.now(testing.io, .awake)).toMilliseconds();
+    try testing.expect(elapsed >= 900 and elapsed < 10_000);
 }

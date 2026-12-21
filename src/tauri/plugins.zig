@@ -37,8 +37,7 @@ const acl = @import("acl.zig");
 const monitor = @import("monitor.zig");
 const opener_os = @import("opener_os.zig");
 const os_info = @import("os_info.zig");
-const path_mod = @import("path.zig");
-
+/// Errors reported by core plugin commands.
 pub const PluginError = error{
     OutOfMemory,
     /// A provider (opener) or an OS facility is not installed on this host.
@@ -529,21 +528,17 @@ pub const OpenerCommands = struct {
 
     /// Opens an `http(s)` / `mailto` URL through the installed provider.
     pub fn open_url(ctx: *rpc.Ctx, state: *PluginState, args: struct { url: []const u8 }) PluginError!void {
-        const prefix_len: usize = if (std.mem.startsWith(u8, args.url, "https://")) 8 else if (std.mem.startsWith(u8, args.url, "http://") or std.mem.startsWith(u8, args.url, "mailto:")) 7 else return error.InvalidValue;
-        if (args.url.len <= prefix_len or opener_os.hasControlChar(args.url)) return error.InvalidValue;
+        if (!opener_os.isSafeOpenUrl(args.url)) return error.InvalidValue;
         if (!acl.scopeAllowsUrl(ctx, args.url)) return error.OutOfScope;
         try open(state, args.url);
     }
 
-    /// Opens a filesystem path through the installed provider.
+    /// Resolves and checks a filesystem path before calling the installed provider.
     pub fn open_path(ctx: *rpc.Ctx, state: *PluginState, args: struct { path: []const u8 }) PluginError!void {
-        const style = path_mod.PathStyle.current();
-        if (opener_os.isUnsafeOpenPath(style, args.path)) return error.InvalidValue;
-        const normalized = try path_mod.normalizeWithStyle(ctx.scratch, style, args.path);
-        defer ctx.scratch.free(normalized);
-        if (opener_os.isUnsafeOpenPath(style, normalized)) return error.InvalidValue;
-        if (!acl.scopeAllowsPath(ctx, normalized)) return error.OutOfScope;
-        try open(state, normalized);
+        const canonical = try opener_os.resolveOpenPathAlloc(ctx.io, ctx.scratch, @import("path.zig").PathStyle.current(), args.path);
+        defer ctx.scratch.free(canonical);
+        if (!acl.scopeAllowsPath(ctx, canonical)) return error.OutOfScope;
+        try open(state, canonical);
     }
 };
 

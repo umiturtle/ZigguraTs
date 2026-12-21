@@ -21,6 +21,11 @@ Rules
 8. rodata-html-gz-binary  -- built native binaries / generated `assets_manifest.zig` embedding
                              unreachable `.html.gz` twins in `.rodata` (checked with `--check-artifacts`).
 
+9. capability-token-forge -- sealed capability tokens forged via `undefined` / `@ptrFromInt`
+                             (see `scripts/lib/capability_hygiene.py`).
+10. tauri-raw-cwd-fs      -- raw `cwd().openFile/readFileAlloc` in `src/tauri/` outside
+                             `fs/scope.zig` / `fs/pinned.zig` (see `scripts/lib/capability_hygiene.py`).
+
 Known debt on `develop` is held in `scripts/static-hygiene-baseline.json` (shrink-only).
 Run `--ratchet` as M6-33..M6-41 burn down each violation to 0, or `--strict` for zero-debt mode.
 """
@@ -38,6 +43,8 @@ import tempfile
 import zlib
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+import capability_hygiene  # noqa: E402
 BASELINE = os.path.join("scripts", "static-hygiene-baseline.json")
 
 WASM_DEBUG_SECTIONS = {"name", "sourceMappingURL", "external_debug_info"}
@@ -487,6 +494,12 @@ def check_artifacts(root: str, scan_cache: bool) -> dict[str, int]:
     return counts
 
 
+def capability_helpers() -> capability_hygiene.Helpers:
+    return capability_hygiene.Helpers(
+        walk_files, read_text, lambda t: strip_zig_test_blocks(strip_comments_and_strings(t))
+    )
+
+
 def collect_findings(root: str, include_artifacts: bool, scan_cache: bool) -> dict[str, int]:
     counts: dict[str, int] = {}
     for fn in (
@@ -498,6 +511,8 @@ def collect_findings(root: str, include_artifacts: bool, scan_cache: bool) -> di
         check_rodata_html_gz_source,
     ):
         counts.update(fn(root))
+    counts.update(capability_hygiene.check_capability_token_forge(root, capability_helpers()))
+    counts.update(capability_hygiene.check_tauri_raw_cwd_fs(root, capability_helpers()))
     if include_artifacts:
         counts.update(check_artifacts(root, scan_cache))
     return dict(sorted(counts.items()))
@@ -693,11 +708,12 @@ def self_test() -> int:
         expect(not r_errs and "rodata-html-gz-source|src/build_tools/assets.zig" not in ratcheted, "ratchet drops")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+    failures.extend(capability_hygiene.self_test(capability_helpers()))
     if failures:
         for f in failures:
             print(f"ERR self-test {f}", file=sys.stderr)
         return 1
-    print("OK static-hygiene self-test cases=10")
+    print("OK static-hygiene self-test cases=12")
     return 0
 
 

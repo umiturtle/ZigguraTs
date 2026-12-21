@@ -7,10 +7,7 @@ fn detectSystemGtkWebkit(b: *std.Build) bool {
     return code == 0;
 }
 
-// ---------------------------------------------------------------------------
-// Public Build Helper: `embedFrontendDir`
-// ---------------------------------------------------------------------------
-
+/// Inputs to the public `embedFrontendDir` build helper.
 pub const EmbedFrontendDirOptions = struct {
     /// Frontend static build output directory (Astro `dist/`, Next.js `out/`, Vite `dist/`, ...).
     src_dir: std.Build.LazyPath,
@@ -22,6 +19,7 @@ pub const EmbedFrontendDirOptions = struct {
     csp: bool = true,
 };
 
+/// Generated frontend module and its associated build step.
 pub const EmbeddedFrontendDir = struct {
     /// The generation step (add it as a dependency of anything consuming the module).
     run: *std.Build.Step.Run,
@@ -113,16 +111,19 @@ const WasmModules = struct {
             }
         };
         const ctx: Ctx = .{ .b = b, .target = target, .optimize = optimize, .strip = strip, .unwind_tables = unwind_tables };
-        const foundation = ctx.mod("src/core/foundation.zig", &.{.{ .name = "agora_core", .module = agora_core_mod }});
+        const cast_import: std.Build.Module.Import = .{ .name = "zts_safe_cast", .module = ctx.mod("src/core/safe_cast.zig", &.{}) };
+        const escape_import: std.Build.Module.Import = .{ .name = "zts_escape", .module = ctx.mod("src/core/escape.zig", &.{}) };
+        const foundation = ctx.mod("src/core/foundation.zig", &.{ cast_import, escape_import, .{ .name = "agora_core", .module = agora_core_mod } });
         const web = ctx.mod("src/core/web.zig", &.{.{ .name = "zts_foundation", .module = foundation }});
-        const rpc = ctx.mod("src/rpc/mod.zig", &.{.{ .name = "zts_foundation", .module = foundation }});
+        const rpc = ctx.mod("src/rpc/mod.zig", &.{ cast_import, escape_import, .{ .name = "zts_foundation", .module = foundation } });
         const core = ctx.mod("src/core/mod.zig", &.{ .{ .name = "zts_foundation", .module = foundation }, .{ .name = "zts_web", .module = web } });
         const tauri = ctx.mod("src/tauri/mod.zig", &.{ .{ .name = "zts_foundation", .module = foundation }, .{ .name = "zts_web", .module = web }, .{ .name = "zts_core", .module = core }, .{ .name = "zts_rpc", .module = rpc } });
-        const wasm = ctx.mod("src/wasm/mod.zig", &.{ .{ .name = "zts_foundation", .module = foundation }, .{ .name = "zts_core", .module = core }, .{ .name = "zts_rpc", .module = rpc }, .{ .name = "zts_tauri", .module = tauri } });
+        const wasm = ctx.mod("src/wasm/mod.zig", &.{ cast_import, escape_import, .{ .name = "zts_foundation", .module = foundation }, .{ .name = "zts_core", .module = core }, .{ .name = "zts_rpc", .module = rpc }, .{ .name = "zts_tauri", .module = tauri } });
         return .{ .core = core, .rpc = rpc, .tauri = tauri, .wasm = wasm };
     }
 };
 
+/// Configures the public modules, executables, and repository test steps.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -176,12 +177,11 @@ pub fn build(b: *std.Build) void {
     webview_opts.addOption(bool, "enable_headless_mock", enable_headless_mock);
     webview_opts.addOption(bool, "export_c_api", false);
 
-    // -------------------------------------------------------------------------
-    // 1. Standalone Public Modules (independently importable via `b.dependency`)
-    //    Every `.zig` source file belongs to strictly ONE module (disjoint DAG).
-    // -------------------------------------------------------------------------
-
-    // Level 0: `zts_foundation` — Zero-dependency runtime primitives (`agora_core` re-exports).
+    // Standalone public modules: each source file has one owner in the import graph.
+    const safe_cast_mod = b.addModule("zts_safe_cast", .{ .root_source_file = b.path("src/core/safe_cast.zig"), .target = target, .optimize = optimize, .strip = strip, .unwind_tables = unwind_tables, .link_libc = false });
+    const escape_mod = b.addModule("zts_escape", .{ .root_source_file = b.path("src/core/escape.zig"), .target = target, .optimize = optimize, .strip = strip, .unwind_tables = unwind_tables, .link_libc = false });
+    const cast_import: std.Build.Module.Import = .{ .name = "zts_safe_cast", .module = safe_cast_mod };
+    const escape_import: std.Build.Module.Import = .{ .name = "zts_escape", .module = escape_mod };
     const agora_dep = b.dependency("agora", .{ .target = target, .optimize = optimize });
     const agora_core_mod = agora_dep.module("agora_core");
     if (agora_core_mod.strip == false) agora_core_mod.strip = null;
@@ -192,7 +192,7 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .unwind_tables = unwind_tables,
         .link_libc = false,
-        .imports = &.{.{ .name = "agora_core", .module = agora_core_mod }},
+        .imports = &.{ cast_import, escape_import, .{ .name = "agora_core", .module = agora_core_mod } },
     });
     // Level 1a: `zts_web` — Standalone embedded asset server, RFC 9110 `206` HTTP Range, MIME & CSP.
     const web_mod = b.addModule("zts_web", .{
@@ -212,7 +212,7 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .unwind_tables = unwind_tables,
         .link_libc = false,
-        .imports = &.{.{ .name = "zts_foundation", .module = foundation_mod }},
+        .imports = &.{ cast_import, escape_import, .{ .name = "zts_foundation", .module = foundation_mod } },
     });
 
     // Level 1c: `zts_bridge` — Standalone pure-Zig HTTP/1.1 + `206` Range + triple-CSRF RPC + SSE server.
@@ -353,7 +353,7 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .unwind_tables = unwind_tables,
         .link_libc = false,
-        .imports = &.{ .{ .name = "zts_foundation", .module = foundation_mod }, .{ .name = "zts_core", .module = core_mod }, .{ .name = "zts_rpc", .module = rpc_mod }, .{ .name = "zts_tauri", .module = tauri_mod } },
+        .imports = &.{ cast_import, escape_import, .{ .name = "zts_foundation", .module = foundation_mod }, .{ .name = "zts_core", .module = core_mod }, .{ .name = "zts_rpc", .module = rpc_mod }, .{ .name = "zts_tauri", .module = tauri_mod } },
     });
 
     // Level 1h: `zts_ssg` — Bidirectional SSG toolkit (`embedFrontendDir` manifest generation +
@@ -408,10 +408,6 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    // -------------------------------------------------------------------------
-    // 2. Test Targets (strictly enforces standalone extractability & C ABI in CI!)
-    // -------------------------------------------------------------------------
-
     // Reuse the public graph when it already includes the mock. Otherwise substitute the
     // same mock-enabled webview everywhere in the test graph, even with -Dheadless-mock=false.
     const test_webview_mod = if (enable_headless_mock) webview_mod else blk: {
@@ -442,12 +438,7 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    // -------------------------------------------------------------------------
-    // 2b. Isomorphic SSG / WebAssembly E2E Gate (`M2-01`)
-    //     Compiles the SAME app spec to `wasm32-freestanding`, exports a real
-    //     serverless `dist/` tree, and drives the unmodified `@tauri-apps/api` v2
-    //     suite over WebAssembly with Node 22 (Linux / macOS / Windows).
-    // -------------------------------------------------------------------------
+    // SSG / WebAssembly E2E: the same app spec as the native tests, driven by `@tauri-apps/api` in Node 22.
     const wasm_optimize = b.option(
         std.builtin.Optimize,
         "wasm-optimize",
@@ -745,6 +736,7 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .unwind_tables = unwind_tables,
         .link_libc = false,
+        .imports = &.{ cast_import, escape_import },
     });
     const docsite_tests = b.addTest(.{ .root_module = docsite_mod });
     const docsite_exe = b.addExecutable(.{
@@ -754,6 +746,10 @@ pub fn build(b: *std.Build) void {
             .target = b.graph.host,
             .optimize = .safe,
             .link_libc = false,
+            .imports = &.{
+                .{ .name = "zts_escape", .module = b.createModule(.{ .root_source_file = b.path("src/core/escape.zig"), .link_libc = false }) },
+                .{ .name = "zts_safe_cast", .module = b.createModule(.{ .root_source_file = b.path("src/core/safe_cast.zig"), .link_libc = false }) },
+            },
         }),
     });
     const run_docsite = b.addRunArtifact(docsite_exe);
@@ -800,6 +796,7 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .unwind_tables = unwind_tables,
         .link_libc = false,
+        .imports = &.{ cast_import, escape_import },
     });
 
     const cli_mod = b.createModule(.{
@@ -809,6 +806,7 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .unwind_tables = unwind_tables,
         .link_libc = false,
+        .imports = &.{ cast_import, escape_import },
     });
     const cli_tests = b.addTest(.{ .root_module = cli_mod });
     const bundler_tests = b.addTest(.{ .root_module = bundler_mod });
@@ -823,6 +821,8 @@ pub fn build(b: *std.Build) void {
             .unwind_tables = unwind_tables,
             .link_libc = false,
             .imports = &.{
+                cast_import,
+                escape_import,
                 .{ .name = "zts_cli_options", .module = cli_options.createModule() },
                 .{ .name = "zts_bundler", .module = bundler_mod },
             },
@@ -831,6 +831,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(zts_exe);
 
     const test_step = b.step("test", "Run isolated standalone package tests + C99 ABI check + full ziggurats & Tauri v2 E2E suite");
+    for ([_]*std.Build.Module{ safe_cast_mod, escape_mod }) |mod| test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
     test_step.dependOn(&b.addRunArtifact(foundation_tests).step);
     test_step.dependOn(&b.addRunArtifact(web_tests).step);
     test_step.dependOn(&b.addRunArtifact(rpc_tests).step);

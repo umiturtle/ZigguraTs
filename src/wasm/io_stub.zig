@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const safe_cast = @import("zts_safe_cast");
 const Io = std.Io;
 const testing = std.testing;
 
@@ -416,14 +417,12 @@ fn stubInheritParentFile(_: ?*anyopaque, _: Io.File.Handle, _: Io.File.Flags) Io
     return error.UnsupportedOperation;
 }
 
-/// Converts host millisecond clock readings to `i96` nanoseconds safely, clamping
-/// non-finite, non-positive, and overflow-inducing inputs instead of invoking `@intFromFloat` UB.
+/// Converts host milliseconds to truncated `i96` nanoseconds. Non-finite or nonpositive input
+/// maps to zero; readings at or above `2^94` nanoseconds clamp to that value.
 pub fn msToNanoseconds(ms: f64) i96 {
     if (!std.math.isFinite(ms) or ms <= 0.0) return 0;
-    const scaled = ms * 1_000_000.0;
-    const max_safe_ns: f64 = 0x1p94;
-    if (!std.math.isFinite(scaled) or scaled >= max_safe_ns) return @as(i96, 1) << 94;
-    return @intFromFloat(scaled);
+    // A signed 95-bit integer gives the existing 2^94 exclusive threshold.
+    return safe_cast.safeFloatToIntTrunc(i95, ms * 1_000_000.0) catch @as(i96, 1) << 94;
 }
 
 fn implNow(_: ?*anyopaque, _: Io.Clock) Io.Timestamp {

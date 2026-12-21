@@ -19,10 +19,12 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const escape = @import("zts_escape");
 
 /// Longest package name accepted by `zts init` (Zig has no hard limit; this keeps paths sane).
 pub const max_name_len = 64;
 
+/// Inputs for rendering a new Zig project scaffold.
 pub const Options = struct {
     /// Package name: `[a-z][a-z0-9_]*`, at most [`max_name_len`] characters.
     name: []const u8,
@@ -37,17 +39,21 @@ pub const Options = struct {
     /// Value written for `.fingerprint`; `0` means "patch it after the first build".
     fingerprint: u64 = 0,
 
+    /// Whether the scaffold points to a published archive rather than a checkout.
     pub fn usesRelease(self: Options) bool {
         return self.zts_url != null and self.zts_hash != null;
     }
 };
 
+/// One rendered file in a new project.
 pub const File = struct {
     /// POSIX-style relative path of the generated file.
     path: []const u8,
+    /// Contents to write to the file.
     contents: []const u8,
 };
 
+/// Reasons a scaffold package name is invalid.
 pub const NameError = error{
     EmptyName,
     NameTooLong,
@@ -121,21 +127,16 @@ pub fn scaffold(alloc: Allocator, options: Options) RenderError![]File {
     return files;
 }
 
-/// Validates and escapes a string placed inside a Zig `"..."` literal.
-/// Rejects invalid UTF-8, `\n`, `\r`, `\x00`, and all ASCII control characters (`< 0x20`, `0x7f`),
-/// and escapes `"` and `\` so breaking out of a ZON/Zig string literal is impossible.
+/// Writes a complete Zig dependency literal.
 fn writeZigStringEscaped(w: *std.Io.Writer, raw: []const u8) RenderError!void {
-    if (!std.unicode.utf8ValidateSlice(raw)) return error.UnsafeString;
-    for (raw) |ch| {
-        if (ch < 0x20 or ch == 0x7f) return error.UnsafeString;
-    }
-    for (raw) |ch| {
-        switch (ch) {
-            '"' => w.writeAll("\\\"") catch return error.OutOfMemory,
-            '\\' => w.writeAll("\\\\") catch return error.OutOfMemory,
-            else => w.writeByte(ch) catch return error.OutOfMemory,
-        }
-    }
+    escape.writeZigString(w, raw) catch |err| return mapZigStringError(err);
+}
+
+fn mapZigStringError(err: error{ InvalidZigString, WriteFailed }) RenderError {
+    return switch (err) {
+        error.InvalidZigString => error.UnsafeString,
+        error.WriteFailed => error.OutOfMemory,
+    };
 }
 
 /// The `.z_ts = …` expression: a release archive when the binary knows one, a checkout path
@@ -143,26 +144,21 @@ fn writeZigStringEscaped(w: *std.Io.Writer, raw: []const u8) RenderError!void {
 /// on the machine that built the binary, not on the reader's.
 fn writeDependency(w: *std.Io.Writer, options: Options) RenderError!void {
     if (options.zts_url) |url| {
-        if (!std.unicode.utf8ValidateSlice(url)) return error.UnsafeString;
-        for (url) |ch| if (ch < 0x20 or ch == 0x7f) return error.UnsafeString;
-    }
-    if (options.zts_hash) |hash| {
-        if (!std.unicode.utf8ValidateSlice(hash)) return error.UnsafeString;
-        for (hash) |ch| if (ch < 0x20 or ch == 0x7f) return error.UnsafeString;
-    }
-    if (options.zts_url) |url| {
         if (options.zts_hash) |hash| {
-            w.writeAll(".{ .url = \"") catch return error.OutOfMemory;
+            w.writeAll(".{ .url = ") catch return error.OutOfMemory;
             try writeZigStringEscaped(w, url);
-            w.writeAll("\", .hash = \"") catch return error.OutOfMemory;
+            w.writeAll(", .hash = ") catch return error.OutOfMemory;
             try writeZigStringEscaped(w, hash);
-            w.writeAll("\" }") catch return error.OutOfMemory;
+            w.writeAll(" }") catch return error.OutOfMemory;
             return;
         }
     }
-    w.writeAll(".{ .path = \"") catch return error.OutOfMemory;
+    // Keep validating even an incomplete release pair before falling back to the checkout path.
+    if (options.zts_url) |url| escape.validateZigString(url) catch return error.UnsafeString;
+    if (options.zts_hash) |hash| escape.validateZigString(hash) catch return error.UnsafeString;
+    w.writeAll(".{ .path = ") catch return error.OutOfMemory;
     try writeZigStringEscaped(w, options.zts_path);
-    w.writeAll("\" }") catch return error.OutOfMemory;
+    w.writeAll(" }") catch return error.OutOfMemory;
 }
 
 /// Replaces the `{{…}}` placeholders. Written as a manual scan (not `std.fmt`) because the
@@ -180,7 +176,7 @@ pub fn render(alloc: Allocator, body: []const u8, options: Options) RenderError!
         if (std.mem.eql(u8, token, "NAME")) {
             out.writer.writeAll(options.name) catch return error.OutOfMemory;
         } else if (std.mem.eql(u8, token, "ZTS_PATH")) {
-            try writeZigStringEscaped(&out.writer, options.zts_path);
+            escape.writeZigStringContent(&out.writer, options.zts_path) catch |err| return mapZigStringError(err);
         } else if (std.mem.eql(u8, token, "Z_TS_DEP")) {
             try writeDependency(&out.writer, options);
         } else if (std.mem.eql(u8, token, "FINGERPRINT")) {
@@ -196,6 +192,7 @@ pub fn render(alloc: Allocator, body: []const u8, options: Options) RenderError!
     return out.toOwnedSlice();
 }
 
+/// Zig diagnostic prefix for a mismatched package fingerprint.
 pub const fingerprint_error_text = "invalid fingerprint";
 
 /// Recovers the fingerprint Zig suggests when `build.zig.zon` carries a wrong one:

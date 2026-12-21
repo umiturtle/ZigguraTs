@@ -14,6 +14,7 @@
 //! Nothing here touches the filesystem.
 
 const std = @import("std");
+const escape = @import("zts_escape");
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
@@ -24,6 +25,7 @@ pub const max_name_len = 32;
 /// Longest identifier component (Apple's limit for `CFBundleIdentifier`).
 const max_identifier_component_len = 63;
 
+/// Invalid application metadata or an allocation failure.
 pub const InitError = error{
     EmptyName,
     InvalidName,
@@ -35,6 +37,7 @@ pub const InitError = error{
     OutOfMemory,
 };
 
+/// Errors producing a bundle file or artifact name.
 pub const RenderError = InitError || error{
     InvalidMetadata,
 };
@@ -157,20 +160,20 @@ pub const App = struct {
     pub fn desktopEntry(self: App, allocator: Allocator) RenderError![]u8 {
         try self.validate();
         const comment = firstLine(self.description);
-        if (hasControlChar(comment, false) or comment.len == 0) return error.InvalidMetadata;
-        return std.fmt.allocPrint(
-            allocator,
-            "[Desktop Entry]\n" ++
-                "Type=Application\n" ++
-                "Name={s}\n" ++
-                "Comment={s}\n" ++
-                "Exec={s} %U\n" ++
-                "Icon={s}\n" ++
-                "Terminal=false\n" ++
-                "Categories={s};\n" ++
-                "StartupWMClass={s}\n",
-            .{ self.display_name, comment, self.name, self.name, self.category, self.display_name },
-        );
+        if (comment.len == 0) return error.InvalidMetadata;
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        const w = &out.writer;
+
+        w.writeAll("[Desktop Entry]\nType=Application\n") catch return error.OutOfMemory;
+        try writeDesktopField(w, "Name", self.display_name, "\n");
+        try writeDesktopField(w, "Comment", comment, "\n");
+        try writeDesktopField(w, "Exec", self.name, " %U\n");
+        try writeDesktopField(w, "Icon", self.name, "\n");
+        w.writeAll("Terminal=false\n") catch return error.OutOfMemory;
+        try writeDesktopField(w, "Categories", self.category, ";\n");
+        try writeDesktopField(w, "StartupWMClass", self.display_name, "\n");
+        return out.toOwnedSlice();
     }
 
     /// `DEBIAN/control`. `installed_size_kib` is what `du -sk` would report; dpkg only uses it for
@@ -186,36 +189,23 @@ pub const App = struct {
         const deb_name = try self.debName(allocator);
         defer allocator.free(deb_name);
 
-        w.print(
-            "Package: {s}\n" ++
-                "Version: {s}\n" ++
-                "Section: utils\n" ++
-                "Priority: optional\n" ++
-                "Architecture: {s}\n" ++
-                "Maintainer: {s}\n" ++
-                "Installed-Size: {d}\n",
-            .{ deb_name, self.version, architecture, self.maintainer, installed_size_kib },
-        ) catch return error.OutOfMemory;
-        if (self.homepage) |homepage| {
-            w.print("Homepage: {s}\n", .{homepage}) catch return error.OutOfMemory;
-        }
+        try writeControlField(w, "Package", deb_name);
+        try writeControlField(w, "Version", self.version);
+        try writeControlField(w, "Section", "utils");
+        try writeControlField(w, "Priority", "optional");
+        try writeControlField(w, "Architecture", architecture);
+        try writeControlField(w, "Maintainer", self.maintainer);
+        var size_buf: [20]u8 = undefined; // The maximum decimal width of a u64.
+        const size = std.fmt.bufPrint(&size_buf, "{d}", .{installed_size_kib}) catch unreachable;
+        try writeControlField(w, "Installed-Size", size);
+        if (self.homepage) |homepage| try writeControlField(w, "Homepage", homepage);
         // `License` is deliberately absent: Debian policy has no such binary field (the licence
         // lives in `usr/share/doc/<pkg>/copyright`), and `lintian` warns about unknown fields.
         if (self.depends) |deps| {
-            if (deps.len > 0) w.print("Depends: {s}\n", .{deps}) catch return error.OutOfMemory;
+            if (deps.len > 0) try writeControlField(w, "Depends", deps);
         }
-        w.print("Description: {s}\n", .{firstLine(self.description)}) catch return error.OutOfMemory;
-        // Debian continuation lines each start with a space; a blank line is a lone " .".
-        var it = std.mem.splitScalar(u8, self.description, '\n');
-        _ = it.next();
-        while (it.next()) |line| {
-            if (std.mem.trim(u8, line, " \t").len == 0) {
-                w.writeAll(" .\n") catch return error.OutOfMemory;
-            } else {
-                w.print(" {s}\n", .{line}) catch return error.OutOfMemory;
-            }
-        }
-        return out.toOwnedSlice() catch error.OutOfMemory;
+        escape.writeControlDescription(w, self.description) catch |err| return mapEscapeError(err);
+        return out.toOwnedSlice();
     }
 
     /// `Contents/Info.plist`. `CFBundleExecutable` must match the file name under `Contents/MacOS`.
@@ -228,17 +218,17 @@ pub const App = struct {
 
         w.writeAll(plist_header()) catch return error.OutOfMemory;
         w.writeAll(plist_info()) catch return error.OutOfMemory;
-        writePlistString(w, "CFBundleExecutable", self.name) catch return error.OutOfMemory;
-        writePlistString(w, "CFBundleIdentifier", self.identifier) catch return error.OutOfMemory;
-        writePlistString(w, "CFBundleName", self.display_name) catch return error.OutOfMemory;
-        writePlistString(w, "CFBundleDisplayName", self.display_name) catch return error.OutOfMemory;
+        try writePlistString(w, "CFBundleExecutable", self.name);
+        try writePlistString(w, "CFBundleIdentifier", self.identifier);
+        try writePlistString(w, "CFBundleName", self.display_name);
+        try writePlistString(w, "CFBundleDisplayName", self.display_name);
         w.writeAll("  <key>CFBundlePackageType</key><string>APPL</string>\n") catch return error.OutOfMemory;
         w.writeAll("  <key>CFBundleSignature</key><string>????</string>\n") catch return error.OutOfMemory;
-        writePlistString(w, "CFBundleShortVersionString", self.version) catch return error.OutOfMemory;
-        writePlistString(w, "CFBundleVersion", self.version) catch return error.OutOfMemory;
+        try writePlistString(w, "CFBundleShortVersionString", self.version);
+        try writePlistString(w, "CFBundleVersion", self.version);
         w.writeAll("  <key>LSMinimumSystemVersion</key><string>11.0</string>\n") catch return error.OutOfMemory;
         w.writeAll("  <key>NSHighResolutionCapable</key><true/>\n") catch return error.OutOfMemory;
-        writePlistString(w, "NSHumanReadableCopyright", self.maintainer) catch return error.OutOfMemory;
+        try writePlistString(w, "NSHumanReadableCopyright", self.maintainer);
         w.writeAll(plist_footer()) catch return error.OutOfMemory;
         return out.toOwnedSlice() catch error.OutOfMemory;
     }
@@ -297,10 +287,15 @@ pub const App = struct {
 
 /// Output format of `zts package`. `auto` is resolved by the CLI from the host OS.
 pub const Format = enum {
+    /// Debian package.
     deb,
+    /// Linux AppDir tree.
     appdir,
+    /// macOS application bundle.
     app,
+    /// macOS disk image.
     dmg,
+    /// Windows executable.
     exe,
     /// Portable tarball — the only format that works for every target from every host.
     tar_gz,
@@ -331,6 +326,7 @@ pub const Format = enum {
         };
     }
 
+    /// Filename suffix used for this artifact, including the leading dot.
     pub fn extension(self: Format) []const u8 {
         return switch (self) {
             .deb => ".deb",
@@ -410,23 +406,25 @@ fn firstLine(text: []const u8) []const u8 {
     return text[0..end];
 }
 
-fn writePlistString(w: *std.Io.Writer, key: []const u8, value: []const u8) std.Io.Writer.Error!void {
-    try w.print("  <key>{s}</key><string>", .{key});
-    try writeXmlEscaped(w, value);
-    try w.writeAll("</string>\n");
+fn writeDesktopField(w: *std.Io.Writer, comptime key: []const u8, value: []const u8, comptime suffix: []const u8) RenderError!void {
+    w.writeAll(key ++ "=") catch return error.OutOfMemory;
+    escape.writeDesktopValue(w, value) catch |err| return mapEscapeError(err);
+    w.writeAll(suffix) catch return error.OutOfMemory;
 }
 
-fn writeXmlEscaped(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
-    for (text) |ch| {
-        switch (ch) {
-            '&' => try w.writeAll("&amp;"),
-            '<' => try w.writeAll("&lt;"),
-            '>' => try w.writeAll("&gt;"),
-            '"' => try w.writeAll("&quot;"),
-            '\'' => try w.writeAll("&apos;"),
-            else => try w.writeByte(ch),
-        }
-    }
+fn writeControlField(w: *std.Io.Writer, key: []const u8, value: []const u8) RenderError!void {
+    escape.writeControlField(w, key, value) catch |err| return mapEscapeError(err);
+}
+
+fn writePlistString(w: *std.Io.Writer, key: []const u8, value: []const u8) RenderError!void {
+    escape.writePlistString(w, key, value) catch |err| return mapEscapeError(err);
+}
+
+fn mapEscapeError(err: error{ WriteFailed, InvalidDesktopValue, InvalidControlField, InvalidXmlText }) RenderError {
+    return switch (err) {
+        error.WriteFailed => error.OutOfMemory,
+        else => error.InvalidMetadata,
+    };
 }
 
 fn plist_header() []const u8 {
@@ -472,6 +470,7 @@ pub fn validateDisplayName(display_name: []const u8) InitError!void {
     return validateSingleComponent(display_name, true);
 }
 
+/// Requires a semantic version that is also safe as a filename component.
 pub fn validateVersion(version: []const u8) InitError!void {
     if (std.SemanticVersion.parse(version)) |_| {} else |_| return error.InvalidVersion;
     validateSingleComponent(version, false) catch return error.InvalidVersion;
@@ -493,6 +492,7 @@ fn validateSingleLineMeta(value: []const u8) RenderError!void {
     if (hasControlChar(value, false)) return error.InvalidMetadata;
 }
 
+/// Requires an architecture string that is safe as a single filename component.
 pub fn validateArchitecture(arch: []const u8) RenderError!void {
     validateSingleComponent(arch, false) catch return error.InvalidMetadata;
 }
@@ -609,6 +609,29 @@ test "desktopEntry follows the freedesktop spelling" {
     try testing.expect(std.mem.find(u8, entry, "Icon=demo_app\n") != null);
     try testing.expect(std.mem.find(u8, entry, "Categories=Utility;\n") != null);
     try testing.expect(std.mem.endsWith(u8, entry, "StartupWMClass=Demo App\n"));
+}
+
+test "desktopEntry rejects a description whose first line is empty" {
+    var app = sample();
+    app.description = "\nsecond line";
+    // `validate` (run first) already rejects it as `EmptyDescription`; the `comment.len == 0` guard
+    // in `desktopEntry` is defense in depth and can never emit an empty `Comment=` line.
+    try testing.expectError(error.EmptyDescription, app.desktopEntry(testing.allocator));
+}
+
+test "bundle metadata writers release partial output on allocation failure" {
+    const scenario = struct {
+        fn run(alloc: Allocator) !void {
+            const app = sample();
+            const desktop = try app.desktopEntry(alloc);
+            defer alloc.free(desktop);
+            const control = try app.controlFile(alloc, std.math.maxInt(u64), "amd64");
+            defer alloc.free(control);
+            const plist = try app.infoPlist(alloc);
+            defer alloc.free(plist);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, scenario.run, .{});
 }
 
 test "controlFile puts the long description in padded continuation lines" {

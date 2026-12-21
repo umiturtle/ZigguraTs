@@ -23,6 +23,7 @@ const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 const path = @import("../path.zig");
+const pinned = @import("pinned.zig");
 
 /// Hard upper bound on chained symlink rewrites (`a -> b -> c -> ...`).
 pub const max_symlink_hops: usize = 40;
@@ -41,13 +42,22 @@ pub const ResolveError = Allocator.Error || error{
 };
 
 /// Errors returned when walking or opening an FD-pinned directory handle.
-pub const PinnedOpenError = Io.Dir.OpenError || Io.Dir.StatError || Io.Dir.RealPathError || error{ OutOfScope, InvalidPath, SymLinkLoop, CannotVerify };
+pub const PinnedOpenError = Allocator.Error || Io.Dir.OpenError || Io.Dir.StatError || Io.Dir.RealPathError || error{ OutOfScope, InvalidPath, SymLinkLoop, CannotVerify };
 
-/// Errors returned by [`PinnedParent.createFileNoFollow`].
-pub const PinnedCreateFileError = Io.File.OpenError || Io.File.StatError || Io.File.RealPathError || Io.File.SetLengthError || error{ OutOfScope, WouldBlock };
+/// Errors returned by [`PinnedTarget.createFileNoFollow`].
+pub const PinnedCreateFileError = Io.File.OpenError || Io.File.StatError || Io.File.RealPathError || Io.File.SetLengthError || error{ OutOfScope, UnsupportedOperation, WouldBlock };
 
 /// Errors returned by [`Scope.createDirPathPinned`].
 pub const PinnedCreateDirError = PinnedOpenError || Io.Dir.CreateDirError;
+
+/// Sealed descriptor capability for an opened directory.
+pub const PinnedDir = pinned.PinnedDir;
+/// Sealed descriptor capability for an entry and its pinned parent.
+pub const PinnedTarget = pinned.PinnedTarget;
+/// Compatibility alias for [`PinnedTarget`].
+pub const PinnedEntry = pinned.PinnedEntry;
+/// Compatibility alias for [`PinnedTarget`].
+pub const PinnedParent = pinned.PinnedParent;
 
 /// One allowed root. `recursive = false` admits only the root itself (a single file grant).
 pub const Root = struct {
@@ -123,23 +133,6 @@ pub fn splitRoot(style: path.PathStyle, abs: []const u8) SplitRoot {
     }
 }
 
-const ComponentIter = struct {
-    style: path.PathStyle,
-    rest: []const u8,
-    cursor: usize = 0,
-
-    fn next(self: *ComponentIter) ?[]const u8 {
-        while (self.cursor < self.rest.len) {
-            const start = self.cursor;
-            var end = start;
-            while (end < self.rest.len and !isSep(self.style, self.rest[end])) : (end += 1) {}
-            self.cursor = end + 1;
-            if (end > start) return self.rest[start..end];
-        }
-        return null;
-    }
-};
-
 fn normalizeWinExtendedPath(buf: []u8, len: usize) []const u8 {
     const s = buf[0..len];
     if (std.mem.startsWith(u8, s, "\\\\?\\UNC\\")) {
@@ -166,6 +159,20 @@ fn pushComponentsReverse(pending: *std.ArrayList([]const u8), allocator: Allocat
         try pending.append(allocator, rest[start..end]);
         end = start;
     }
+}
+
+/// Resolves a Windows drive-less root-relative symlink target against `current_path`'s drive root.
+/// UNC and drive-qualified targets are returned unchanged; relative targets retain link-parent semantics.
+pub fn resolveWindowsLinkTargetAlloc(allocator: Allocator, current_path: []const u8, target: []const u8) (Allocator.Error || error{InvalidPath})![]u8 {
+    if (target.len == 0 or !isSep(.windows, target[0])) return allocator.dupe(u8, target);
+    if (target.len >= 2 and isSep(.windows, target[1])) return allocator.dupe(u8, target);
+    if (target.len >= 2 and std.ascii.isAlphabetic(target[0]) and target[1] == ':') return allocator.dupe(u8, target);
+
+    const parts = splitRoot(.windows, current_path);
+    if (parts.root.len != 3 or !std.ascii.isAlphabetic(parts.root[0]) or parts.root[1] != ':') return error.InvalidPath;
+    var start: usize = 0;
+    while (start < target.len and isSep(.windows, target[start])) : (start += 1) {}
+    return path.joinWithStyle(allocator, .windows, &.{ parts.root, target[start..] });
 }
 
 /// Resolves every symlink component of an already-normalized absolute path in O(K+D) without
@@ -231,7 +238,10 @@ pub fn canonicalizeNormalizedAlloc(io: Io, allocator: Allocator, style: path.Pat
         const raw_target = if (style == .windows) normalizeWinExtendedPath(&link_buf, n) else link_buf[0..n];
         if (raw_target.len == 0) return error.CannotVerify;
 
-        const target = try arena.dupe(u8, raw_target);
+        const target = if (style == .windows)
+            resolveWindowsLinkTargetAlloc(arena, resolved.items, raw_target) catch return error.CannotVerify
+        else
+            try arena.dupe(u8, raw_target);
         if (path.isAbsoluteWithStyle(style, target)) {
             const t_parts = splitRoot(style, target);
             if (t_parts.root.len == 0) return error.CannotVerify;
@@ -279,111 +289,6 @@ pub fn allowsPath(style: path.PathStyle, roots: []const Root, canonical: []const
     return allowsPathCase(style, roots, canonical, style == .windows);
 }
 
-/// An open parent directory FD pinned with `.follow_symlinks = false` along with the leaf name.
-pub const PinnedParent = struct {
-    /// Pinned parent directory handle (opened without following symlinks).
-    dir: Io.Dir,
-    /// Leaf component relative to `dir` (or `"."` when targeting a root directory itself).
-    leaf: []const u8,
-    /// Resolved canonical target path expected after opening `leaf` (guards Windows capability ACLs).
-    canonical: []const u8,
-    /// Borrowed capability scope for post-open validation on Windows.
-    scope: *const Scope,
-    /// True when the resolved canonical target is a root prefix (`/`, `C:\`, `\\server\share`).
-    is_root: bool = false,
-
-    /// Closes the pinned directory handle and poisons the struct.
-    pub fn close(self: *PinnedParent, io: Io) void {
-        self.dir.close(io);
-        self.* = undefined;
-    }
-
-    /// Opens `leaf` relative to `dir` with `.follow_symlinks = false`.
-    pub fn openFileNoFollow(self: *const PinnedParent, io: Io, opts: Io.Dir.OpenFileOptions) (Io.File.OpenError || error{OutOfScope})!Io.File {
-        var effective = opts;
-        effective.follow_symlinks = false;
-        const file = try self.dir.openFile(io, self.leaf, effective);
-        if (builtin.os.tag == .windows) {
-            errdefer file.close(io);
-            const st = file.stat(io) catch return error.AccessDenied;
-            if (st.kind == .sym_link) return error.SymLinkLoop;
-            try verifyWinFileFinalPath(self.scope, io, file, self.canonical);
-        }
-        return file;
-    }
-
-    /// Creates or opens `leaf` relative to `dir` without following a symlink at `leaf`.
-    pub fn createFileNoFollow(self: *const PinnedParent, io: Io, opts: Io.Dir.CreateFileOptions) PinnedCreateFileError!Io.File {
-        if (self.is_root) return error.IsDir;
-        if (builtin.os.tag == .windows) {
-            if (self.dir.statFile(io, self.leaf, .{ .follow_symlinks = false })) |st| {
-                if (st.kind == .sym_link) return error.SymLinkLoop;
-            } else |err| switch (err) {
-                error.FileNotFound => {},
-                else => return err,
-            }
-            // Zig 0.17.1 `Io.Dir.createFile` lacks `FILE_FLAG_OPEN_REPARSE_POINT`; a TOCTOU swap to
-            // a dangling symlink can leave a 0-byte out-of-scope file before `verifyWinFileFinalPath`
-            // rejects it with `OutOfScope`. TODO: switch to a direct `NtCreateFile` wrapper.
-            var create_opts = opts;
-            create_opts.truncate = false;
-            const file = try self.dir.createFile(io, self.leaf, create_opts);
-            errdefer file.close(io);
-            try verifyWinFileFinalPath(self.scope, io, file, self.canonical);
-            if (opts.truncate) try file.setLength(io, 0);
-            return file;
-        } else {
-            if (opts.exclusive) return self.dir.createFile(io, self.leaf, opts);
-            // Zig 0.17.1 `Io.Dir.createFile` lacks `.follow_symlinks`, so call `openat` with `.NOFOLLOW`.
-            var flags: std.posix.O = .{
-                .ACCMODE = if (opts.read) .RDWR else .WRONLY,
-                .CREAT = true,
-                .TRUNC = opts.truncate,
-                .NOFOLLOW = true,
-            };
-            if (@hasField(std.posix.O, "LARGEFILE")) flags.LARGEFILE = true;
-            if (@hasField(std.posix.O, "CLOEXEC")) flags.CLOEXEC = true;
-            const mode: std.posix.mode_t = if (@hasDecl(Io.File.Permissions, "toMode")) opts.permissions.toMode() else 0o666;
-            const fd = try std.posix.openat(self.dir.handle, self.leaf, flags, mode);
-            return .{ .handle = fd, .flags = .{ .nonblocking = false } };
-        }
-    }
-
-    /// Opens `leaf` as a directory relative to `dir` with `.follow_symlinks = false`.
-    pub fn openDirNoFollow(self: *const PinnedParent, io: Io, iterate: bool) Io.Dir.OpenError!Io.Dir {
-        return openDirComponentNoFollow(self.dir, io, self.leaf, iterate);
-    }
-
-    /// Stats `leaf` relative to `dir` with `.follow_symlinks = false`.
-    pub fn statFileNoFollow(self: *const PinnedParent, io: Io) Io.Dir.StatFileError!Io.Dir.Stat {
-        return self.dir.statFile(io, self.leaf, .{ .follow_symlinks = false });
-    }
-};
-
-fn trimWinSep(p: []const u8) []const u8 {
-    var end = p.len;
-    while (end > 1 and isSep(.windows, p[end - 1]) and !(end == 3 and std.ascii.isAlphabetic(p[0]) and p[1] == ':')) : (end -= 1) {}
-    return p[0..end];
-}
-
-fn winPathMatches(ci: bool, actual: []const u8, expected: []const u8) bool {
-    const a = trimWinSep(actual);
-    const e = trimWinSep(expected);
-    if (a.len != e.len) return false;
-    for (a, e) |ca, ce| {
-        if (isSep(.windows, ca) and isSep(.windows, ce)) continue;
-        if ((if (ci) std.ascii.toLower(ca) else ca) != (if (ci) std.ascii.toLower(ce) else ce)) return false;
-    }
-    return true;
-}
-
-fn verifyWinFileFinalPath(scope: *const Scope, io: Io, file: Io.File, expected: []const u8) (Io.File.OpenError || error{OutOfScope})!void {
-    var rp_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const len = file.realPath(io, &rp_buf) catch return error.AccessDenied;
-    const actual = normalizeWinExtendedPath(&rp_buf, len);
-    if (!scope.allowsCanonical(actual) or !winPathMatches(scope.case_insensitive, actual, expected)) return error.OutOfScope;
-}
-
 /// Opens a direct child directory `comp` without dereferencing symlinks or reparse points.
 pub fn openDirComponentNoFollow(dir: Io.Dir, io: Io, comp: []const u8, iterate: bool) Io.Dir.OpenError!Io.Dir {
     const opened = dir.openDir(io, comp, .{ .access_sub_paths = true, .iterate = iterate, .follow_symlinks = false }) catch |err| switch (err) {
@@ -401,29 +306,6 @@ pub fn openDirComponentNoFollow(dir: Io.Dir, io: Io, comp: []const u8, iterate: 
         if (st.kind == .sym_link) return error.SymLinkLoop;
     }
     return opened;
-}
-
-fn verifyWinDirHandle(scope: *const Scope, io: Io, dir: Io.Dir, expected_prefix: []const u8, leaf: ?[]const u8) PinnedOpenError!void {
-    if (builtin.os.tag != .windows) return;
-    const st = try dir.stat(io);
-    if (st.kind == .sym_link) return error.SymLinkLoop;
-    if (st.kind != .directory) return error.NotDir;
-
-    var rp_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const actual = normalizeWinExtendedPath(&rp_buf, try dir.realPath(io, &rp_buf));
-    if (!winPathMatches(scope.case_insensitive, actual, expected_prefix)) return error.OutOfScope;
-    if (scope.allowsCanonical(expected_prefix) and !scope.allowsCanonical(actual)) return error.OutOfScope;
-
-    const l = leaf orelse return;
-    if (std.mem.eql(u8, l, ".")) return if (scope.allowsCanonical(actual)) {} else error.OutOfScope;
-    var jbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const sep: []const u8 = if (actual.len == 0 or !isSep(.windows, actual[actual.len - 1])) "\\" else "";
-    const joined = std.fmt.bufPrint(&jbuf, "{s}{s}{s}", .{ actual, sep, l }) catch return error.NameTooLong;
-    if (!scope.allowsCanonical(joined)) return error.OutOfScope;
-}
-
-fn compEndOffset(base: []const u8, comp: []const u8) usize {
-    return (@intFromPtr(comp.ptr) + comp.len) - @intFromPtr(base.ptr);
 }
 
 /// The allow-list of directories a `plugin:fs` call may touch, plus the runtime grants that
@@ -540,94 +422,30 @@ pub const Scope = struct {
         return canonical;
     }
 
-    fn validateCanonicalParts(self: *const Scope, canonical: []const u8) PinnedOpenError!SplitRoot {
-        if (canonical.len == 0 or !path.isAbsoluteWithStyle(self.style, canonical)) return error.InvalidPath;
-        if (!self.allowsCanonical(canonical)) return error.OutOfScope;
-        const parts = splitRoot(self.style, canonical);
-        if (parts.root.len == 0) return error.InvalidPath;
-        return parts;
-    }
-
     /// Walks parent components of `canonical` from the OS root one at a time using
     /// `.follow_symlinks = false`, closing each intermediate handle immediately.
-    pub fn openPinnedParent(self: *const Scope, io: Io, canonical: []const u8) PinnedOpenError!PinnedParent {
-        const parts = try self.validateCanonicalParts(canonical);
-        var cur = try Io.Dir.openDirAbsolute(io, parts.root, .{ .access_sub_paths = true, .iterate = false, .follow_symlinks = false });
-        errdefer cur.close(io);
-
-        var end = canonical.len;
-        while (end > parts.root.len and isSep(self.style, canonical[end - 1])) : (end -= 1) {}
-        if (end <= parts.root.len) {
-            try verifyWinDirHandle(self, io, cur, parts.root, ".");
-            return .{ .dir = cur, .leaf = ".", .canonical = parts.root, .scope = self, .is_root = true };
-        }
-
-        var leaf_start = end;
-        while (leaf_start > parts.root.len and !isSep(self.style, canonical[leaf_start - 1])) : (leaf_start -= 1) {}
-        const leaf = canonical[leaf_start..end];
-        if (leaf.len == 0 or std.mem.eql(u8, leaf, ".") or std.mem.eql(u8, leaf, "..")) return error.InvalidPath;
-
-        try verifyWinDirHandle(self, io, cur, parts.root, null);
-        const parent_rest = if (leaf_start > parts.root.len) canonical[parts.root.len..leaf_start] else "";
-        var it = ComponentIter{ .style = self.style, .rest = parent_rest };
-        while (it.next()) |comp| {
-            if (std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) return error.InvalidPath;
-            const next = try openDirComponentNoFollow(cur, io, comp, false);
-            cur.close(io);
-            cur = next;
-            try verifyWinDirHandle(self, io, cur, canonical[0..compEndOffset(canonical, comp)], null);
-        }
-        try verifyWinDirHandle(self, io, cur, canonical[0..leaf_start], leaf);
-        return .{ .dir = cur, .leaf = leaf, .canonical = canonical[0..end], .scope = self, .is_root = false };
+    pub fn openPinnedParent(self: *const Scope, io: Io, canonical: []const u8) PinnedOpenError!pinned.PinnedTarget {
+        return pinned.openPinnedParent(self, io, canonical);
     }
 
-    /// Opens an existing canonical directory with `.follow_symlinks = false` via an FD-pinned walk.
-    pub fn openPinnedDir(self: *const Scope, io: Io, canonical: []const u8, iterate: bool) PinnedOpenError!Io.Dir {
-        const parts = try self.validateCanonicalParts(canonical);
-        if (parts.rest.len == 0) {
-            const root_dir = try Io.Dir.openDirAbsolute(io, parts.root, .{ .access_sub_paths = true, .iterate = iterate, .follow_symlinks = false });
-            errdefer root_dir.close(io);
-            try verifyWinDirHandle(self, io, root_dir, parts.root, null);
-            return root_dir;
-        }
-        var parent = try self.openPinnedParent(io, canonical);
-        defer parent.close(io);
-        const dir = try parent.openDirNoFollow(io, iterate);
-        errdefer dir.close(io);
-        try verifyWinDirHandle(self, io, dir, canonical, null);
-        return dir;
+    /// Creates a sealed target capability for an already-canonical path.
+    pub fn pinTarget(self: *const Scope, io: Io, canonical: []const u8) PinnedOpenError!pinned.PinnedTarget {
+        return pinned.pinTarget(self, io, canonical);
+    }
+
+    /// Opens an existing canonical directory as a sealed capability.
+    pub fn openPinnedDir(self: *const Scope, io: Io, canonical: []const u8, iterate: bool) PinnedOpenError!pinned.PinnedDir {
+        return pinned.openPinnedDir(self, io, canonical, iterate);
+    }
+
+    /// Creates a sealed directory capability for an existing canonical directory.
+    pub fn pinDir(self: *const Scope, io: Io, canonical: []const u8, iterate: bool) PinnedOpenError!pinned.PinnedDir {
+        return pinned.pinDir(self, io, canonical, iterate);
     }
 
     /// Creates `canonical` and missing ancestors component-by-component with `.follow_symlinks = false`.
     pub fn createDirPathPinned(self: *const Scope, io: Io, canonical: []const u8) PinnedCreateDirError!void {
-        const parts = try self.validateCanonicalParts(canonical);
-        var cur = try Io.Dir.openDirAbsolute(io, parts.root, .{ .access_sub_paths = true, .iterate = false, .follow_symlinks = false });
-        defer cur.close(io);
-        try verifyWinDirHandle(self, io, cur, parts.root, null);
-
-        var parent_prefix: []const u8 = parts.root;
-        var it = ComponentIter{ .style = self.style, .rest = parts.rest };
-        while (it.next()) |comp| {
-            if (std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) return error.InvalidPath;
-            const comp_prefix = canonical[0..compEndOffset(canonical, comp)];
-            const next = openDirComponentNoFollow(cur, io, comp, false) catch |err| switch (err) {
-                error.FileNotFound => blk: {
-                    if (!self.allowsCanonical(comp_prefix)) return error.OutOfScope;
-                    if (builtin.os.tag == .windows) try verifyWinDirHandle(self, io, cur, parent_prefix, null);
-                    cur.createDir(io, comp, .default_dir) catch |cerr| switch (cerr) {
-                        error.PathAlreadyExists => {},
-                        else => return cerr,
-                    };
-                    break :blk try openDirComponentNoFollow(cur, io, comp, false);
-                },
-                else => return err,
-            };
-            errdefer next.close(io);
-            try verifyWinDirHandle(self, io, next, comp_prefix, null);
-            cur.close(io);
-            cur = next;
-            parent_prefix = comp_prefix;
-        }
+        return pinned.createDirPathPinned(self, io, canonical);
     }
 };
 
@@ -644,7 +462,7 @@ fn trySymLink(dir: Io.Dir, target: []const u8, link_path: []const u8) !bool {
     return true;
 }
 
-test "allowsPath, allowsPathCase, hasRecursiveRootCovering, splitRoot & winPathMatches" {
+test "allowsPath, allowsPathCase, hasRecursiveRootCovering, and splitRoot" {
     const roots = [_]Root{ .{ .path = "/srv/app", .recursive = true }, .{ .path = "/srv/single.txt", .recursive = false } };
     try testing.expect(allowsPath(.posix, &roots, "/srv/app"));
     try testing.expect(allowsPath(.posix, &roots, "/srv/app/a/b"));
@@ -659,11 +477,6 @@ test "allowsPath, allowsPathCase, hasRecursiveRootCovering, splitRoot & winPathM
     try testing.expect(allowsPath(.windows, &win, "c:\\users\\app\\data\\a.txt"));
     try testing.expect(!allowsPath(.windows, &win, "C:\\Users\\App\\Data2\\a.txt"));
     try testing.expect(!allowsPath(.posix, &[_]Root{.{ .path = "/Data" }}, "/data/x"));
-    try testing.expect(winPathMatches(true, "C:\\app\\public", "C:\\APP\\PUBLIC\\"));
-    try testing.expect(!winPathMatches(true, "C:\\app\\private", "C:\\app\\public\\dir"));
-    try testing.expect(winPathMatches(true, "C:\\", "C:\\"));
-    try testing.expect(winPathMatches(true, "\\\\srv\\shr", "\\\\SRV\\SHR\\"));
-
     const apfs = [_]Root{ .{ .path = "/Users/Alice/AppData", .recursive = true }, .{ .path = "/Users/Alice/single", .recursive = false } };
     try testing.expect(allowsPathCase(.posix, &apfs, "/users/alice/appdata/save.dat", true));
     try testing.expect(!allowsPathCase(.posix, &apfs, "/users/alice/appdata/save.dat", false));
@@ -680,6 +493,20 @@ test "allowsPath, allowsPathCase, hasRecursiveRootCovering, splitRoot & winPathM
     try testing.expectEqualStrings("/", splitRoot(.posix, "/usr/bin").root);
     try testing.expectEqualStrings("C:\\", splitRoot(.windows, "C:\\Users\\me").root);
     try testing.expectEqualStrings("\\\\server\\share", splitRoot(.windows, "\\\\server\\share\\dir\\f.txt").root);
+}
+
+test "Windows root-relative symlink target resolves from the drive root on any host" {
+    const resolved = try resolveWindowsLinkTargetAlloc(testing.allocator, "C:\\app\\links\\alias", "\\Windows\\System32");
+    defer testing.allocator.free(resolved);
+    try testing.expectEqualStrings("C:\\Windows\\System32", resolved);
+
+    const unc = try resolveWindowsLinkTargetAlloc(testing.allocator, "C:\\app\\alias", "\\\\server\\share\\file");
+    defer testing.allocator.free(unc);
+    try testing.expectEqualStrings("\\\\server\\share\\file", unc);
+
+    const relative = try resolveWindowsLinkTargetAlloc(testing.allocator, "C:\\app\\alias", "..\\data");
+    defer testing.allocator.free(relative);
+    try testing.expectEqualStrings("..\\data", relative);
 }
 
 fn jpath(a: Allocator, style: path.PathStyle, parts: []const []const u8) ![]u8 {
@@ -796,4 +623,57 @@ test "PinnedParent: rejects parent/leaf symlink TOCTOU and preserves FileNotFoun
     defer uncreated.deinit();
     try testing.expectError(error.OutOfScope, uncreated.createDirPathPinned(io, try jpath(aa, .posix, &.{ root_path, "missing_parent", "scoped", "sub" })));
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "missing_parent", .{ .follow_symlinks = false }));
+}
+
+test "sealed target rejects an invalid seal and no-follow methods reject symlink leaves" {
+    if (path.PathStyle.current() != .posix) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "root", .default_dir);
+    try tmp.dir.createDir(io, "outside", .default_dir);
+    const file = try tmp.dir.createFile(io, "outside/secret", .{});
+    file.close(io);
+    try tmp.dir.symLink(io, "../outside/secret", "root/link", .{});
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const root_path = try std.fs.path.join(testing.allocator, &.{ root, "root" });
+    defer testing.allocator.free(root_path);
+    const link_path = try std.fs.path.join(testing.allocator, &.{ root_path, "link" });
+    defer testing.allocator.free(link_path);
+    var scope = try Scope.init(testing.allocator, .posix, &.{.{ .path = root_path }});
+    defer scope.deinit();
+    var target = try pinned.pinTarget(&scope, io, link_path);
+    defer target.close(io);
+    try testing.expectError(error.SymLinkLoop, target.openFileNoFollow(io, .{}));
+    var forged = target;
+    var invalid_seal: u8 = 0;
+    forged._seal = @ptrCast(&invalid_seal);
+    try testing.expectError(error.OutOfScope, forged.statFileNoFollow(io));
+}
+
+test "deleteTreeNoFollow unlinks a directory symlink without touching its outside target" {
+    if (path.PathStyle.current() != .posix) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "outside", .default_dir);
+    try tmp.dir.createDir(io, "inside", .default_dir);
+    const sentinel = try tmp.dir.createFile(io, "outside/sentinel.txt", .{ .read = true });
+    defer sentinel.close(io);
+    try sentinel.writeStreamingAll(io, "outside intact");
+    try tmp.dir.symLink(io, "../outside", "inside/link", .{});
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const inside_path = try std.fs.path.join(testing.allocator, &.{ root, "inside" });
+    defer testing.allocator.free(inside_path);
+    var scope = try Scope.initCanonical(testing.allocator, io, .posix, &.{.{ .path = root }});
+    defer scope.deinit();
+    var target = try scope.pinTarget(io, inside_path);
+    defer target.close(io);
+    try target.deleteTreeNoFollow(io);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "inside", .{ .follow_symlinks = false }));
+    var bytes: [32]u8 = undefined;
+    const n = try sentinel.readPositionalAll(io, &bytes, 0);
+    try testing.expectEqualStrings("outside intact", bytes[0..n]);
 }

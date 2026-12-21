@@ -207,6 +207,27 @@ test "http redirects: in-scope follow, SSRF hop blocked, 303 becomes GET, hop li
     try testing.expectEqual(@as(u32, 0), state.openHandles());
 }
 
+test "http 303 keeps HEAD and rewrites POST to GET (RFC 9110 15.4.4)" {
+    const routes = [_]Route{
+        .{ .url = "https://a.com/see", .status = 303, .headers = &.{.{ .name = "location", .value = "https://a.com/next" }} },
+        .{ .url = "https://a.com/next", .chunks = &.{"ok"} },
+    };
+    var mock: Mock = .{ .routes = &routes };
+    var state = http.HttpState.init(testing.allocator, testing.io, mock.transport(), allow_all);
+    defer state.deinit();
+    var f: Fixture = undefined;
+    f.init();
+    defer f.arena.deinit();
+    const C = http.HttpCommands;
+    for ([_][]const u8{ "HEAD", "POST" }) |m| {
+        const rid = try C.fetch(&f.ctx, &state, .{ .client_config = .{ .url = "https://a.com/see", .method = m, .data = if (m[0] == 'P') "x" else null } });
+        const head = try C.fetch_send(&f.ctx, &state, .{ .rid = rid });
+        try testing.expectEqualStrings(if (m[0] == 'H') "HEAD" else "GET", mock.last_method[0..mock.last_method_len]);
+        try C.fetch_cancel_body(&f.ctx, &state, .{ .rid = head.rid });
+    }
+    try testing.expectEqual(@as(usize, 0), mock.open_bodies);
+}
+
 test "http cancel, timeout, size cap, missing transport and forged rids" {
     const routes = [_]Route{
         .{ .url = "https://a.com/slow", .send_error = error.Timeout },

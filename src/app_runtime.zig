@@ -20,7 +20,7 @@ const tauri = @import("zts_tauri");
 const webview_host = @import("webview_host.zig");
 
 /// Everything `DesktopRuntime.init()` needs: which backend to build, the app identity, the embedded
-/// asset bundle, and the protocol knobs. `.{}` is a runnable app (headless-capable, no assets).
+/// asset bundle, and the protocol knobs. `.{}` is runnable, with no assets or IPC grants.
 pub const DesktopConfig = struct {
     /// Which WebView engine to create.
     backend: webview.BackendKind = .auto,
@@ -39,7 +39,7 @@ pub const DesktopConfig = struct {
     /// Fixed invoke key (tests / embedded hosts); random when `null`.
     invoke_key_override: ?[]const u8 = null,
     /// `app.security.pattern: "isolation"` key. `null` = brownfield (plaintext IPC bodies).
-    /// Build it with `tauri.isolation.keyFor(app.identifier, pattern.isolation.key_hex)`.
+    /// Build it with `tauri.isolation.keyFor(io, pattern.isolation.key_hex)`.
     isolation_key: ?tauri.IsolationKey = null,
     /// Asset path prefix backing `isolation://localhost/`.
     isolation_asset_prefix: []const u8 = "/isolation/",
@@ -47,6 +47,8 @@ pub const DesktopConfig = struct {
     freeze_prototype: bool = false,
     /// Optional Tauri capability policy enforced on each incoming IPC command.
     acl_policy: ?*const tauri.acl.Policy = null,
+    /// Access rule without a capability policy. Denial is the default.
+    acl_fallback: tauri.AclFallback = .deny_all,
 };
 
 fn noopRpcDispatch(
@@ -144,8 +146,9 @@ pub const DesktopRuntime = struct {
             .isolation_key = cfg.isolation_key,
             .isolation_asset_prefix = cfg.isolation_asset_prefix,
             .acl_policy = cfg.acl_policy,
-            .acl_window_label = if (cfg.acl_policy != null) resolveAclWindowLabel else null,
-            .acl_window_label_ctx = if (cfg.acl_policy != null) self else null,
+            .acl_fallback = cfg.acl_fallback,
+            .acl_window_label = resolveAclWindowLabel,
+            .acl_window_label_ctx = self,
         }, .{ .userdata = null, .dispatchFn = noopRpcDispatch });
 
         const scheme_handler: webview.SchemeHandler = .{
@@ -386,6 +389,7 @@ test "DesktopRuntime + HeadlessMock runs end-to-end Tauri v2 custom commands, Ch
     };
 
     const UserCmds = struct {
+        /// Emits the requested series of test frames and closes the stream.
         pub fn stream_frames(ctx: *rpc.Ctx, args: struct { count: u32, on_tick: tauri.Channel(FrameTick) }) !u32 {
             var ch = args.on_tick;
             var i: u32 = 0;
@@ -406,6 +410,7 @@ test "DesktopRuntime + HeadlessMock runs end-to-end Tauri v2 custom commands, Ch
 
     const rt = try DesktopRuntime.create(testing.allocator, testing.io, .{
         .backend = .headless_mock,
+        .acl_fallback = .allow_all_insecure,
         .app = .{ .name = "VN Engine", .version = "1.2.3", .identifier = "jp.zts.vn" },
         .assets = &assets,
     });
@@ -503,7 +508,7 @@ test "DesktopRuntime + HeadlessMock runs end-to-end Tauri v2 custom commands, Ch
 }
 
 test "P0-1: JS WebviewWindow creation goes through the runtime factory and injects its own bootstrap" {
-    const rt = try DesktopRuntime.create(testing.allocator, testing.io, .{ .backend = .headless_mock });
+    const rt = try DesktopRuntime.create(testing.allocator, testing.io, .{ .backend = .headless_mock, .acl_fallback = .allow_all_insecure });
     defer rt.destroy();
 
     var bound = tauri.CorePluginsSchema.bind(.{
@@ -551,20 +556,20 @@ test "P0-1: JS WebviewWindow creation goes through the runtime factory and injec
     try testing.expect(std.mem.indexOf(u8, list, "{\"label\":\"settings\",\"windowLabel\":\"settings\"}") != null);
 }
 
-test "M5-22 ①: OS-originated window state reaches WindowRegistry across all ten kinds" {
-    const assets: web.Assets = .{
-        .entries = &.{.{ .path = "/index.html", .bytes = "<h1>state</h1>" }},
-    };
-    const rt = try DesktopRuntime.create(testing.allocator, testing.io, .{
-        .backend = .headless_mock,
-        .app = .{ .name = "State", .version = "1.0.0", .identifier = "jp.zts.state" },
-        .assets = &assets,
-    });
+test "default DesktopConfig denies IPC and mirrors all OS window state events" {
+    var cfg: DesktopConfig = .{};
+    cfg.backend = .headless_mock;
+    const rt = try DesktopRuntime.create(testing.allocator, testing.io, cfg);
     defer rt.destroy();
 
     const win_id = try rt.openWindow(.{ .label = "main" });
     const mock = rt.engine.headless_mock;
     const e = &rt.plugins.windows.entries.items[0];
+
+    _ = try mock.simulateSchemeRequest(win_id, "POST", "ipc://localhost/ping", &.{ .{ .name = "Origin", .value = "tauri://localhost" }, .{ .name = "Tauri-Invoke-Key", .value = rt.invoke_key } }, "{}");
+    _ = rt.step(.poll);
+    try testing.expectEqual(@as(u16, 403), mock.completed_records.items[0].status_code);
+    try testing.expectEqualStrings("{\"code\":\"Forbidden\"}", mock.completed_records.items[0].body);
 
     // Boolean flags: all eight native kinds are mirrored into the registry.
     try testing.expectEqual(false, e.minimized);
@@ -683,9 +688,11 @@ fn formatOrigin(buf: *[512]u8, raw_url: []const u8) []const u8 {
 
 test "DesktopRuntime postMessage tracks live window origin and fails closed for blank or hostile pages" {
     const Cmds = struct {
+        /// Returns a sentinel for successful IPC from allowed local or remote origins.
         pub fn ping() []const u8 {
             return "pong";
         }
+        /// Returns a sentinel for a command restricted to the local origin.
         pub fn local_only() []const u8 {
             return "secret";
         }

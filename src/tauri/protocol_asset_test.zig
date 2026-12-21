@@ -8,9 +8,39 @@ const core = @import("zts_core");
 const rpc = @import("zts_rpc");
 
 const protocol = @import("protocol.zig");
+const protocol_asset = @import("protocol_asset.zig");
 const isolation = @import("isolation.zig");
 
 const ProtocolRouter = protocol.ProtocolRouter;
+
+test "asset:// opens filesystem assets through a pinned scope capability" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "root", .default_dir);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "root/hello.txt", .data = "pinned asset" });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const asset_root = try std.fs.path.join(testing.allocator, &.{ root, "root" });
+    defer testing.allocator.free(asset_root);
+
+    const S = rpc.Schema(.{});
+    var bound = S.bind(.{});
+    const router = ProtocolRouter.init(testing.allocator, testing.io, .{
+        .invoke_key = "k",
+        .asset_root_dir = asset_root,
+        .asset_allow_globs = &.{"**"},
+    }, bound.handler());
+
+    var response = protocol_asset.handleFilesystemAsset(&router, .{
+        .window_id = core.WindowId.invalid,
+        .method = "GET",
+        .uri = "asset://localhost/hello.txt",
+    }, "/hello.txt");
+    defer response.body.deinit();
+    try testing.expectEqual(@as(u16, 200), response.status_code);
+    try testing.expectEqualStrings("pinned asset", response.body.slice());
+}
 
 test "asset:// returns identical 403 Forbidden Path Traversal for existing and missing outside paths (no existence oracle)" {
     var tmp = testing.tmpDir(.{});

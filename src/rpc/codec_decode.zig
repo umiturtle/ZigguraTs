@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const safe_cast = @import("zts_safe_cast");
 
 const naming = @import("naming.zig");
 const scanner = @import("scanner.zig");
@@ -224,15 +225,8 @@ fn awaitVector(
     return arr;
 }
 
-fn pow2F64(comptime exp: comptime_int) f64 {
-    if (exp >= 1024) return std.math.inf(f64);
-    const biased: u64 = @intCast(exp + 1023);
-    return @bitCast(biased << 52);
-}
-
 /// Parses a JSON number token into the integer type `T`. Float syntax (`1e3`, `2.0`) is accepted
-/// only when the value is integral and inside `T`, checked against exact powers of two so the
-/// 2^63 / 2^64 boundaries fail with `error.Overflow` instead of tripping `@intFromFloat`.
+/// only when the parsed value is finite, integral and inside `T`.
 pub fn parseJsonInt(comptime T: type, tok: scanner.NumberToken) DecodeError!T {
     if (!tok.is_float_syntax) {
         return std.fmt.parseInt(T, tok.slice, 10) catch |err| switch (err) {
@@ -241,24 +235,11 @@ pub fn parseJsonInt(comptime T: type, tok: scanner.NumberToken) DecodeError!T {
         };
     }
     const f = std.fmt.parseFloat(f64, tok.slice) catch return error.InvalidNumber;
-    if (!std.math.isFinite(f)) return error.NonFiniteFloat;
-    if (@trunc(f) != f) return error.InvalidNumber;
-
-    const info = @typeInfo(T).int;
-    if (info.bits == 0) {
-        if (f != 0.0) return error.Overflow;
-        return 0;
-    }
-    // For any integer width >= 54 (e.g. i64, u64), `@floatFromInt(maxInt(T))` rounds UP in IEEE 754
-    // f64 to 2^(bits-1) or 2^bits, so `f > @floatFromInt(maxInt(T))` misses the rounded boundary
-    // (such as 9223372036854775808.0 for i64) and panics in `@intFromFloat`. Checking against the
-    // exact power-of-two exclusive upper bound avoids rounding errors for every bit width.
-    const min_inclusive: f64 = if (info.signedness == .signed) -comptime pow2F64(info.bits - 1) else 0.0;
-    const max_exclusive: f64 = if (info.signedness == .signed) comptime pow2F64(info.bits - 1) else comptime pow2F64(info.bits);
-    if (f < min_inclusive or f >= max_exclusive) {
-        return error.Overflow;
-    }
-    return @intFromFloat(f);
+    return safe_cast.safeFloatToInt(T, f) catch |err| switch (err) {
+        error.NotFinite => error.NonFiniteFloat,
+        error.NotInteger => error.InvalidNumber,
+        error.Overflow, error.Underflow => error.Overflow,
+    };
 }
 
 fn decodeCustomJsonParse(

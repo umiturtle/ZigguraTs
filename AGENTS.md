@@ -96,6 +96,9 @@ Arena サンドボックスでは **新しいチャット（ブランチ）ご�
 5. **1 ファイル 800 行まで（機械ゲート）**
    - `src/` と `scripts/` 配下の `.zig` / `.m` / `.py` / `.sh`、およびルート `build.zig` は **800 行以下** に保つ。超えそうなら同ディレクトリの責務別ファイルに分割し、公開 API は元のファイルから re-export する（テストは `test { _ = @import("..."); }` で配線。例: `src/rpc/codec.zig`, `src/tauri/window.zig`）。
    - `python3 scripts/check-file-sizes.py` が CI（`ci-static`）で検査する。800 行超の既存ファイルは [`scripts/file-size-baseline.json`](scripts/file-size-baseline.json) に記録され、**記録値より増やすと失敗**（縮小のみ許可）。縮めたら `--ratchet` で記録値を下げ、800 行以下になったエントリは削除する。新規ファイルをベースラインに追加して逃がしてはいけない。
+6. **M7 以降の特権プラグインは封印済み Capability トークンを受け取る（Forward Convention）**
+   - `opener` / `sql` / `updater` / `autostart` / `global-shortcut` など、OS・ネットワーク sink に到達する新規プラグインは、生の `[]const u8` ではなく **`AuthorizedCall`（IPC 入口: `src/tauri/ingress.zig`）、`PinnedDir` / `PinnedTarget`（ファイル: `src/tauri/fs/pinned.zig`）、`ValidatedUrl` / `AuthorizedHttpTarget`（HTTP: `src/tauri/http/target.zig`）** を引数に取ること。
+   - トークンを `undefined` / `@ptrFromInt` で偽造しない・`src/tauri/` で生の `Io.Dir.cwd().openFile` / `readFileAlloc` を呼ばない。`python3 scripts/check-static-hygiene.py`（`capability-token-forge` / `tauri-raw-cwd-fs`、実装は `scripts/lib/capability_hygiene.py`）が機械的に拒否する。
 
 ---
 

@@ -8,8 +8,10 @@ const core = @import("zts_core");
 const glob = core.glob;
 const net = std.Io.net;
 
-/// Longest request URL accepted, in bytes.
-pub const max_url_len = 2048;
+/// Longest request URL accepted, in bytes. This bounds the *total* URL length (leaving room for long
+/// signed query strings); the ACL URL matcher separately bounds only the decoded path component
+/// (`norm_buf: [2048]u8` in `acl_scope.zig`) and fails closed there.
+pub const max_url_len = 8192;
 
 /// Errors raised while checking a URL, method or header.
 pub const ScopeError = error{
@@ -98,21 +100,105 @@ fn normalize(buf: []u8, p: core.url.ParsedUrl) error{WriteFailed}![]const u8 {
     return w.buffered();
 }
 
-/// Resolves a `Location` value against `base`: absolute `http(s)` URLs are returned as-is and
-/// absolute paths (`/x`) are joined onto the origin of `base`. Anything else is rejected.
+/// Resolves a `Location` value against `base` per RFC 3986 §5.2 and re-validates the result.
+///
+/// Handles absolute `http(s)` URLs, scheme-relative (`//host/p`), root-relative (`/p`),
+/// directory-relative (`p`, `./p`, `../p`, with `.`/`..` dot segments removed), query-only (`?q`)
+/// and fragment-only (`#f`) references. The fragment is always dropped. Control characters,
+/// backslashes, non-`http(s)` schemes and results longer than `max_url_len` are rejected.
 pub fn resolveLocation(buf: []u8, base: []const u8, location: []const u8) ScopeError![]const u8 {
-    if (location.len == 0) return error.InvalidUrl;
-    if (location[0] == '/' and !(location.len > 1 and location[1] == '/')) {
-        const p = try parseHttpUrl(base);
-        var w: std.Io.Writer = .fixed(buf);
-        w.print("{s}://{s}", .{ p.scheme, p.host }) catch return error.InvalidUrl;
-        if (p.port) |port| w.print(":{d}", .{port}) catch return error.InvalidUrl;
-        w.writeAll(location) catch return error.InvalidUrl;
-        _ = try parseHttpUrl(w.buffered());
-        return w.buffered();
+    if (location.len == 0 or location.len > max_url_len) return error.InvalidUrl;
+    for (location) |c| if (c <= 0x20 or c >= 0x7f or c == '\\') return error.InvalidUrl;
+    const ref = location[0 .. std.mem.indexOfScalar(u8, location, '#') orelse location.len];
+
+    var w: std.Io.Writer = .fixed(buf);
+    if (hasScheme(ref)) {
+        const p = try parseHttpUrl(ref);
+        return writeNormalizedParsed(&w, p);
     }
-    _ = try parseHttpUrl(location);
-    return location;
+    const b = try parseHttpUrl(base);
+    if (std.mem.startsWith(u8, ref, "//")) {
+        var tmp: [max_url_len]u8 = undefined;
+        var tw: std.Io.Writer = .fixed(&tmp);
+        tw.print("{s}:{s}", .{ b.scheme, ref }) catch return error.InvalidUrl;
+        const p = try parseHttpUrl(tw.buffered());
+        return writeNormalizedParsed(&w, p);
+    }
+    w.print("{s}://{s}", .{ b.scheme, b.host }) catch return error.InvalidUrl;
+    if (b.port) |port| w.print(":{d}", .{port}) catch return error.InvalidUrl;
+
+    const ref_path_end = std.mem.indexOfScalar(u8, ref, '?') orelse ref.len;
+    const ref_path = ref[0..ref_path_end];
+    const ref_query: ?[]const u8 = if (ref_path_end < ref.len) ref[ref_path_end + 1 ..] else null;
+    if (ref_path.len == 0) {
+        // Query-only or fragment-only: keep the base path (and the base query unless replaced).
+        w.writeAll(b.path) catch return error.InvalidUrl;
+        const q = ref_query orelse b.query;
+        if (q) |qq| w.print("?{s}", .{qq}) catch return error.InvalidUrl;
+    } else {
+        var merged: [max_url_len]u8 = undefined;
+        const joined = if (ref_path[0] == '/') ref_path else blk: {
+            const dir_end = (std.mem.lastIndexOfScalar(u8, b.path, '/') orelse 0) + 1;
+            var mw: std.Io.Writer = .fixed(&merged);
+            mw.writeAll(b.path[0..dir_end]) catch return error.InvalidUrl;
+            mw.writeAll(ref_path) catch return error.InvalidUrl;
+            break :blk mw.buffered();
+        };
+        var cleaned: [max_url_len]u8 = undefined;
+        const path = removeDotSegments(&cleaned, joined) orelse return error.InvalidUrl;
+        w.writeAll(path) catch return error.InvalidUrl;
+        if (ref_query) |qq| w.print("?{s}", .{qq}) catch return error.InvalidUrl;
+    }
+    _ = try parseHttpUrl(w.buffered());
+    return w.buffered();
+}
+
+/// Re-emits a parsed `http(s)` URL with RFC 3986 §5.2.4 dot segments removed from its path.
+fn writeNormalizedParsed(w: *std.Io.Writer, p: core.url.ParsedUrl) ScopeError![]const u8 {
+    w.print("{s}://{s}", .{ p.scheme, p.host }) catch return error.InvalidUrl;
+    if (p.port) |port| w.print(":{d}", .{port}) catch return error.InvalidUrl;
+    const raw_path = if (p.path.len == 0) "/" else p.path;
+    if (raw_path[0] != '/') return error.InvalidUrl;
+    var cleaned: [max_url_len]u8 = undefined;
+    const norm_path = removeDotSegments(&cleaned, raw_path) orelse return error.InvalidUrl;
+    w.writeAll(norm_path) catch return error.InvalidUrl;
+    if (p.query) |q| w.print("?{s}", .{q}) catch return error.InvalidUrl;
+    _ = try parseHttpUrl(w.buffered());
+    return w.buffered();
+}
+
+/// Whether `ref` starts with `scheme:` (RFC 3986 §3.1), i.e. is not a relative reference.
+fn hasScheme(ref: []const u8) bool {
+    if (ref.len == 0 or !std.ascii.isAlphabetic(ref[0])) return false;
+    for (ref[1..]) |c| {
+        if (c == ':') return true;
+        if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '-' and c != '.') return false;
+    }
+    return false;
+}
+
+/// RFC 3986 §5.2.4 for an absolute `path` (leading `/`); `..` never climbs above the root.
+fn removeDotSegments(out: []u8, path: []const u8) ?[]const u8 {
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, path[1..], '/');
+    while (it.next()) |seg| {
+        const last = it.peek() == null;
+        if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) {
+            if (seg.len == 2) n = std.mem.lastIndexOfScalar(u8, out[0..n], '/') orelse 0;
+            if (last) {
+                if (n + 1 > out.len) return null;
+                out[n] = '/';
+                n += 1;
+            }
+            continue;
+        }
+        if (n + 1 + seg.len > out.len) return null;
+        out[n] = '/';
+        @memcpy(out[n + 1 ..][0..seg.len], seg);
+        n += 1 + seg.len;
+    }
+    if (n == 0) return "/";
+    return out[0..n];
 }
 
 fn isPrivateV4(b: [4]u8) bool {
@@ -271,6 +357,35 @@ test "isPrivateHost covers loopback, private, mapped, mixed hex/octal/shorthand 
     for (public) |h| try testing.expect(!isPrivateHost(h));
 }
 
+test "resolveLocation follows RFC 3986 relative references and dot segments" {
+    var buf: [max_url_len]u8 = undefined;
+    const base = "https://a.com:8443/dir/sub/file.json?old=1#frag";
+    const cases = [_][2][]const u8{
+        .{ "v2/manifest.json", "https://a.com:8443/dir/sub/v2/manifest.json" },
+        .{ "./v2/manifest.json", "https://a.com:8443/dir/sub/v2/manifest.json" },
+        .{ "../v2/manifest.json", "https://a.com:8443/dir/v2/manifest.json" },
+        .{ "../../../../etc/x", "https://a.com:8443/etc/x" },
+        .{ "../", "https://a.com:8443/dir/" },
+        .{ ".", "https://a.com:8443/dir/sub/" },
+        .{ "a/./b/../c?q=1#f", "https://a.com:8443/dir/sub/a/c?q=1" },
+        .{ "/v2/manifest.json#x", "https://a.com:8443/v2/manifest.json" },
+        .{ "?sig=abc", "https://a.com:8443/dir/sub/file.json?sig=abc" },
+        .{ "#only", "https://a.com:8443/dir/sub/file.json?old=1" },
+        .{ "//cdn.example.com/p", "https://cdn.example.com/p" },
+        .{ "http://b.com/x", "http://b.com/x" },
+    };
+    for (cases) |c| try testing.expectEqualStrings(c[1], try resolveLocation(&buf, base, c[0]));
+    try testing.expectEqualStrings("https://a.com/v2", try resolveLocation(&buf, "https://a.com", "v2"));
+    // Relative hops cannot change the host, so they cannot bypass SSRF / scope checks.
+    const hop = try resolveLocation(&buf, "https://a.com/x/y", "../../private");
+    try testing.expectEqualStrings("https://a.com/private", hop);
+    // Over-long results are rejected instead of truncated.
+    var long: [max_url_len]u8 = undefined;
+    @memset(&long, 'a');
+    try testing.expectError(error.InvalidUrl, resolveLocation(&buf, "https://a.com/x", &long));
+    try testing.expectError(error.InvalidUrl, resolveLocation(&buf, "https://a.com/x", long[0 .. max_url_len - 10]));
+}
+
 test "isPrivateIp and isSameOrigin match expected SSRF and origin boundaries" {
     try testing.expect(isPrivateIp(try net.IpAddress.parse("127.0.0.1", 80)));
     try testing.expect(isPrivateIp(try net.IpAddress.parse("10.0.0.1", 443)));
@@ -301,8 +416,16 @@ test "redirect policy, Location resolution, methods and headers" {
     var buf: [max_url_len]u8 = undefined;
     try testing.expectEqualStrings("https://a.com:8443/next", try resolveLocation(&buf, "https://a.com:8443/x", "/next"));
     try testing.expectEqualStrings("https://b.com/", try resolveLocation(&buf, "https://a.com/x", "https://b.com/"));
-    try testing.expectError(error.InvalidUrl, resolveLocation(&buf, "https://a.com/x", "//evil.com/"));
-    try testing.expectError(error.InvalidUrl, resolveLocation(&buf, "https://a.com/x", "relative"));
+    try testing.expectEqualStrings("https://evil.com/", try resolveLocation(&buf, "https://a.com/x", "//evil.com/"));
+    try testing.expectEqualStrings("https://cdn.example/latest.json", try resolveLocation(&buf, "https://a.com/x", "//cdn.example/releases/../latest.json"));
+    try testing.expectEqualStrings("https://cdn.example/a/c.json?v=1", try resolveLocation(&buf, "https://a.com/x", "https://cdn.example/a/b/../c.json?v=1#frag"));
+    try testing.expectEqualStrings("https://cdn.example/c.json", try resolveLocation(&buf, "https://a.com/x", "https://cdn.example/../../c.json"));
+    try testing.expectError(error.InvalidUrl, resolveLocation(&buf, "https://a.com/x", "//"));
+    try testing.expectError(error.InvalidUrl, resolveLocation(&buf, "https://a.com/x", "ftp://a.com/"));
+    try testing.expectError(error.InvalidUrl, resolveLocation(&buf, "https://a.com/x", "javascript:alert(1)"));
+    try testing.expectError(error.InvalidUrl, resolveLocation(&buf, "https://a.com/x", "a\\b"));
+    try testing.expectError(error.InvalidUrl, resolveLocation(&buf, "https://a.com/x", "a\nb"));
+    try testing.expectError(error.InvalidUrl, resolveLocation(&buf, "https://a.com/x", ""));
 
     try validateMethod("PATCH");
     try testing.expectError(error.InvalidMethod, validateMethod("get"));

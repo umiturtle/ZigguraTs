@@ -30,7 +30,12 @@ const builtin = @import("builtin");
 const rpc = @import("zts_rpc");
 const config_import = @import("config_import.zig");
 const acl_scope = @import("acl_scope.zig");
+const ingress = @import("ingress.zig");
 
+/// Origin checked by the IPC ingress allowlist.
+pub const ValidatedOrigin = ingress.ValidatedOrigin;
+/// IPC invocation admitted by the complete ingress pipeline.
+pub const AuthorizedCall = ingress.AuthorizedCall;
 /// Pre-parsed allow/deny scope rules attached to a permission entry.
 pub const CompiledScope = acl_scope.CompiledScope;
 /// Target domain (`any`, `path`, `url`) for a compiled scope pattern.

@@ -27,9 +27,13 @@ const scope_mod = @import("scope.zig");
 const acl = @import("../acl.zig");
 const asset_scope = @import("../asset_scope.zig");
 
+/// Filesystem capability scope used by the command state.
 pub const Scope = scope_mod.Scope;
+/// One configured filesystem scope root.
 pub const ScopeRoot = scope_mod.Root;
+/// Errors returned while resolving filesystem paths.
 pub const ResolveError = scope_mod.ResolveError;
+/// Compatibility alias for filesystem scope-resolution errors.
 pub const ScopeError = scope_mod.ResolveError;
 
 /// Errors surfaced to the webview. Names are stable: they become `{"code":"<Name>"}` bodies.
@@ -347,7 +351,7 @@ pub const FsState = struct {
 
     const max_dir_depth: usize = 64;
 
-    fn openPinned(self: *const FsState, canonical: []const u8) FsError!scope_mod.PinnedParent {
+    fn openPinned(self: *const FsState, canonical: []const u8) FsError!scope_mod.PinnedTarget {
         return self.scope.openPinnedParent(self.io, canonical) catch |err| return mapIoError(err);
     }
 
@@ -423,7 +427,7 @@ pub const FsState = struct {
     }
 
     fn dirSize(self: *FsState, canonical: []const u8, budget: *usize) FsError!u64 {
-        const DirFrame = struct { dir: Io.Dir, it: Io.Dir.Iterator, path_len: usize };
+        const DirFrame = struct { dir: scope_mod.PinnedDir, it: Io.Dir.Iterator, path_len: usize };
         const all_allowed = self.scope.hasRecursiveRootCovering(canonical);
         var path_buf: std.ArrayList(u8) = .empty;
         defer path_buf.deinit(self.allocator);
@@ -437,13 +441,14 @@ pub const FsState = struct {
         };
 
         const root_dir = self.scope.openPinnedDir(self.io, canonical, true) catch |err| return mapIoError(err);
-        stack[0] = .{ .dir = root_dir, .it = root_dir.iterate(), .path_len = canonical.len };
-        sp = 1;
+        stack[0] = .{ .dir = root_dir, .it = undefined, .path_len = canonical.len };
+        sp = 1; // from here the `defer` above owns `root_dir`, so a failing `iterate` cannot leak it
+        stack[0].it = root_dir.iterate() catch |err| return mapIoError(err);
 
         var total: u64 = 0;
         while (sp > 0) {
             const top = &stack[sp - 1];
-            const entry = (top.it.next(self.io) catch |err| return mapIoError(err)) orelse {
+            const entry = (top.dir.next(self.io, &top.it) catch |err| return mapIoError(err)) orelse {
                 sp -= 1;
                 top.dir.close(self.io);
                 if (!all_allowed) path_buf.items.len = top.path_len;
@@ -453,7 +458,7 @@ pub const FsState = struct {
             budget.* -= 1;
             if (entry.kind == .sym_link) continue;
 
-            const st = top.dir.statFile(self.io, entry.name, .{ .follow_symlinks = false }) catch |err| return mapIoError(err);
+            const st = top.dir.statFileNoFollow(self.io, entry.name) catch |err| return mapIoError(err);
             if (st.kind != .file and st.kind != .directory) continue;
 
             var saved_len: usize = 0;
@@ -476,9 +481,10 @@ pub const FsState = struct {
                     path_buf.items.len = saved_len;
                 };
                 if (sp >= max_dir_depth) return error.FileTooLarge;
-                const sub = scope_mod.openDirComponentNoFollow(top.dir, self.io, entry.name, true) catch |err| return mapIoError(err);
-                stack[sp] = .{ .dir = sub, .it = sub.iterate(), .path_len = saved_len };
-                sp += 1;
+                const sub = top.dir.openDirNoFollow(self.io, entry.name, true) catch |err| return mapIoError(err);
+                stack[sp] = .{ .dir = sub, .it = undefined, .path_len = saved_len };
+                sp += 1; // the `defer` above now owns `sub`, so a failing `iterate` cannot leak it
+                stack[sp - 1].it = sub.iterate() catch |err| return mapIoError(err);
             }
         }
         return total;
@@ -627,8 +633,8 @@ pub const Commands = struct {
         } else {
             var parent = try state.openPinned(target);
             defer parent.close(state.io);
-            if (parent.is_root) return error.AlreadyExists;
-            parent.dir.createDir(state.io, parent.leaf, .default_dir) catch |err| return mapIoError(err);
+            if (try parent.isRoot()) return error.AlreadyExists;
+            parent.createDirNoFollow(state.io) catch |err| return mapIoError(err);
         }
     }
 
@@ -636,19 +642,17 @@ pub const Commands = struct {
     pub fn remove(ctx: *rpc.Ctx, state: *FsState, args: struct { path: []const u8, options: ?RemoveOptions = null }) FsError!void {
         const opts = args.options orelse RemoveOptions{};
         const target = try resolveScoped(ctx, state, args.path, opts.base_dir);
-        var parent = try state.openPinned(target);
-        defer parent.close(state.io);
-        if (parent.is_root) return error.AccessDenied;
-        const st = parent.statFileNoFollow(state.io) catch |err| return mapIoError(err);
-        switch (st.kind) {
-            .directory => {
-                if (opts.recursive) {
-                    parent.dir.deleteTree(state.io, parent.leaf) catch |err| return mapIoError(err);
-                } else {
-                    parent.dir.deleteDir(state.io, parent.leaf) catch |err| return mapIoError(err);
-                }
-            },
-            else => parent.dir.deleteFile(state.io, parent.leaf) catch |err| return mapIoError(err),
+        var pinned_target = try state.openPinned(target);
+        defer pinned_target.close(state.io);
+        if (try pinned_target.isRoot()) return error.AccessDenied;
+        const st = pinned_target.statFileNoFollow(state.io) catch |err| return mapIoError(err);
+        if (st.kind == .directory) {
+            if (opts.recursive) {
+                if (!state.scope.hasRecursiveRootCovering(target)) return error.OutOfScope;
+                pinned_target.deleteTreeNoFollow(state.io) catch |err| return mapIoError(err);
+            } else pinned_target.deleteDirNoFollow(state.io) catch |err| return mapIoError(err);
+        } else {
+            pinned_target.deleteFileNoFollow(state.io) catch |err| return mapIoError(err);
         }
     }
 
@@ -657,12 +661,12 @@ pub const Commands = struct {
         const opts = args.options orelse RenameOptions{};
         const from = try resolveScoped(ctx, state, args.old_path, opts.old_path_base_dir);
         const to = try resolveScoped(ctx, state, args.new_path, opts.new_path_base_dir);
-        var from_parent = try state.openPinned(from);
-        defer from_parent.close(state.io);
-        var to_parent = try state.openPinned(to);
-        defer to_parent.close(state.io);
-        if (from_parent.is_root or to_parent.is_root) return error.AccessDenied;
-        from_parent.dir.rename(from_parent.leaf, to_parent.dir, to_parent.leaf, state.io) catch |err| return mapIoError(err);
+        var from_target = try state.openPinned(from);
+        defer from_target.close(state.io);
+        var to_target = try state.openPinned(to);
+        defer to_target.close(state.io);
+        if ((try from_target.isRoot()) or (try to_target.isRoot())) return error.AccessDenied;
+        from_target.renameTo(state.io, &to_target) catch |err| return mapIoError(err);
     }
 
     /// `plugin:fs|copy_file` — copies one file to another path.
@@ -698,8 +702,8 @@ pub const Commands = struct {
         var out: std.ArrayList(DirEntry) = .empty;
         errdefer out.deinit(ctx.scratch);
 
-        var it = dir.iterate();
-        while (it.next(state.io) catch |err| return mapIoError(err)) |entry| {
+        var it = dir.iterate() catch |err| return mapIoError(err);
+        while (dir.next(state.io, &it) catch |err| return mapIoError(err)) |entry| {
             // Report the link itself, never what it points at (a link may leave the scope).
             if (!all_allowed) {
                 const child = path.joinWithStyle(ctx.scratch, state.scope.style, &.{ target, entry.name }) catch |e| return mapIoError(e);
@@ -730,23 +734,25 @@ pub const Commands = struct {
     }) FsError!u53 {
         const opts = args.options orelse OpenOptions{};
         const target = try resolveScoped(ctx, state, args.path, opts.base_dir);
-        const mode: Io.Dir.OpenFileOptions.Mode = if (opts.write or opts.append or opts.truncate)
-            (if (opts.read) .read_write else .write_only)
+        const mode: Io.Dir.OpenFileOptions.Mode = if (opts.write or opts.append or opts.truncate) (if (opts.read) .read_write else .write_only) else .read_only;
+        var parent = try state.openPinned(target);
+        defer parent.close(state.io);
+        const file = (if (opts.create_new or opts.create)
+            parent.createFileNoFollow(state.io, .{ .read = opts.read, .truncate = opts.truncate, .exclusive = opts.create_new })
         else
-            .read_only;
-
-        const file = if (opts.create_new or opts.create)
-            try state.createFilePinned(target, .{
-                .read = opts.read,
-                .truncate = opts.truncate,
-                .exclusive = opts.create_new,
-            })
-        else
-            try state.openFilePinned(target, .{ .mode = mode, .allow_directory = false });
-        const pos: u64 = if (opts.append) blk: {
+            parent.openFileNoFollow(state.io, .{ .mode = mode, .allow_directory = false })) catch |err| return mapIoError(err);
+        if (opts.truncate and !opts.create and !opts.create_new) {
             errdefer file.close(state.io);
-            break :blk file.length(state.io) catch |err| return mapIoError(err);
-        } else 0;
+            file.setLength(state.io, 0) catch |err| return mapIoError(err);
+        }
+        var pos: u64 = 0;
+        if (opts.append and !opts.truncate) {
+            errdefer file.close(state.io);
+            pos = file.length(state.io) catch |err| blk: {
+                if (builtin.os.tag != .windows or err != error.AccessDenied or opts.read) return mapIoError(err);
+                break :blk (parent.statFileNoFollow(state.io) catch |se| return mapIoError(se)).size;
+            };
+        }
         return state.insertFileHandle(file, pos);
     }
 
@@ -1016,7 +1022,32 @@ test "plugin:fs stream handles: open, write, seek, read, ftruncate, fstat, close
     try f.execOk("plugin:resources|close", try std.fmt.bufPrint(&buf, "{{\"rid\":{d}}}", .{rid}));
     try f.execCode("plugin:fs|read", try std.fmt.bufPrint(&buf, "{{\"rid\":{d},\"len\":1}}", .{rid}), "BadResourceId");
 }
-
+test "plugin:fs open truncates an existing file when create is false" {
+    const f = try TestFixture.create();
+    defer f.destroy();
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "existing.txt", .data = "keep? no" });
+    f.resetScratch();
+    var ctx = rpc.Ctx.init(testing.io, f.arena.allocator());
+    try f.resources.closeRid(try Commands.open(&ctx, &f.state, .{ .path = "existing.txt", .options = .{ .read = false, .write = true, .truncate = true } }));
+    try f.execBody("plugin:fs|read_text_file", "{\"path\":\"existing.txt\"}", "\"\"");
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "existing.txt", .data = "hello" });
+    for ([_]struct { create: bool, data: []const u8, want: []const u8 }{ .{ .create = false, .data = "!", .want = "\"hello!\"" }, .{ .create = true, .data = "?", .want = "\"hello!?\"" } }) |c| {
+        const rid = try Commands.open(&ctx, &f.state, .{ .path = "existing.txt", .options = .{ .create = c.create, .read = false, .write = true, .append = true } });
+        _ = try Commands.write(&ctx, &f.state, .{ .rid = rid, .data = rpc.Bytes.init(c.data) });
+        try f.resources.closeRid(rid);
+        try f.execBody("plugin:fs|read_text_file", "{\"path\":\"existing.txt\"}", c.want);
+    }
+}
+test "plugin:fs recursive remove requires a recursive root covering the directory" {
+    const f = try TestFixture.create();
+    defer f.destroy();
+    try f.tmp.dir.createDir(testing.io, "single-grant", .default_dir);
+    const target_path = try f.state.resolve(f.arena.allocator(), "single-grant", null);
+    var narrow_state = FsState.init(testing.allocator, testing.io, try Scope.initCanonical(testing.allocator, testing.io, f.state.scope.style, &.{.{ .path = target_path, .recursive = false }}), &f.resources, &f.paths);
+    defer narrow_state.deinit();
+    var ctx = rpc.Ctx.init(testing.io, f.arena.allocator());
+    try testing.expectError(error.OutOfScope, Commands.remove(&ctx, &narrow_state, .{ .path = target_path, .options = .{ .recursive = true } }));
+}
 test "P0-2: a capability scope is enforced end to end by plugin:fs" {
     var f = try TestFixture.create();
     defer f.destroy();
@@ -1067,23 +1098,15 @@ test "P1 #12: plugin:fs asset_scope_* commands update and persist dialog grants"
 test "plugin:fs dirSize depth cap (> 64 nested dirs) fails with FileTooLarge and zero leaks" {
     var f = try TestFixture.create();
     defer f.destroy();
-
-    var cur = try f.tmp.dir.openDir(testing.io, ".", .{ .iterate = false });
-    defer cur.close(testing.io);
-    var depth: usize = 0;
-    while (depth < 66) : (depth += 1) {
-        try cur.createDir(testing.io, "d", .default_dir);
-        const next = try cur.openDir(testing.io, "d", .{ .iterate = false });
-        cur.close(testing.io);
-        cur = next;
-    }
+    var deep: [131]u8 = undefined; // "d/d/.../d": 66 nested directories
+    for (&deep, 0..) |*c, i| c.* = if (i % 2 == 0) 'd' else '/';
+    try f.tmp.dir.createDirPath(testing.io, &deep);
     try f.execCode("plugin:fs|size", "{\"path\":\".\"}", "FileTooLarge");
 }
 
 test "plugin:fs read_dir fast-path vs non-recursive root, pinned ops, and symlink TOCTOU" {
     var f = try TestFixture.create();
     defer f.destroy();
-
     try f.execOk("plugin:fs|mkdir", "{\"path\":\"a/b/c\",\"options\":{\"recursive\":true}}");
     try f.execOk("plugin:fs|write_text_file", "{\"path\":\"a/b/c/src.txt\",\"data\":\"abcdef\"}");
     try f.execOk("plugin:fs|copy_file", "{\"fromPath\":\"a/b/c/src.txt\",\"toPath\":\"a/b/dup.txt\"}");
@@ -1110,10 +1133,7 @@ test "plugin:fs read_dir fast-path vs non-recursive root, pinned ops, and symlin
     if (path.PathStyle.current() == .posix) {
         try f.tmp.dir.createDirPath(testing.io, "outside");
         try f.tmp.dir.createDirPath(testing.io, "pinned");
-        {
-            const file = try f.tmp.dir.createFile(testing.io, "pinned/leaf.txt", .{});
-            file.close(testing.io);
-        }
+        try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "pinned/leaf.txt", .data = "" });
         const target = try f.state.resolve(f.arena.allocator(), "pinned/leaf.txt", null);
         try f.tmp.dir.deleteFile(testing.io, "pinned/leaf.txt");
         if (try f.makeSymlink("../outside/secret.txt", "pinned/leaf.txt")) {

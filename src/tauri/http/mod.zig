@@ -24,6 +24,12 @@ pub const HttpScope = scope.HttpScope;
 pub const std_transport = @import("std_transport.zig");
 /// Live `Transport` implementation backed by `std.http.Client`; never follows redirects itself.
 pub const StdHttpTransport = std_transport.StdHttpTransport;
+/// Sealed `ValidatedUrl` / `AuthorizedHttpTarget` shared with `plugin:updater`.
+pub const target = @import("target.zig");
+/// Scheme/host/port-validated URL (see `target.ValidatedUrl`).
+pub const ValidatedUrl = target.ValidatedUrl;
+/// URL proven to pass the HTTP scope and ACL URL scope (see `target.AuthorizedHttpTarget`).
+pub const AuthorizedHttpTarget = target.AuthorizedHttpTarget;
 /// Redirect handling policy (see `scope.RedirectPolicy`).
 pub const RedirectPolicy = scope.RedirectPolicy;
 
@@ -77,6 +83,9 @@ pub const Request = struct {
     body: []const u8,
     /// Deadline for the whole exchange in milliseconds; `0` means the transport default.
     timeout_ms: u32,
+    /// Authorization proof minted by `HttpState.sendChecked`; `null` only for hand-built requests,
+    /// which `StdHttpTransport` refuses.
+    target: ?AuthorizedHttpTarget = null,
 };
 
 /// A streaming response body. `close` must be called exactly once.
@@ -278,9 +287,7 @@ pub const HttpState = struct {
         defer req.deinit(self.allocator);
         var url = try self.allocator.dupe(u8, req.url);
         errdefer self.allocator.free(url);
-        if (ctx) |c| {
-            if (!acl.scopeAllowsUrl(c, url)) return error.UrlNotAllowed;
-        }
+        var target_url = try AuthorizedHttpTarget.authorize(&self.scope, ctx, url);
         var current_headers: []const Header = req.headers;
         var owned_headers: ?[]Header = null;
         defer if (owned_headers) |oh| self.allocator.free(oh);
@@ -294,7 +301,9 @@ pub const HttpState = struct {
                 .headers = current_headers,
                 .body = body,
                 .timeout_ms = req.timeout_ms,
+                .target = target_url,
             };
+            if (!target_url.verifySeal() or !std.mem.eql(u8, target_url.url.url, url)) return error.InvalidUrl;
             const resp = try transport.vtable.send(transport.ctx, &wire);
             const is_redirect = switch (resp.status) {
                 301, 302, 303, 307, 308 => true,
@@ -311,16 +320,21 @@ pub const HttpState = struct {
             var buf: [scope.max_url_len]u8 = undefined;
             const next = try scope.resolveLocation(&buf, url, location.?);
             try self.scope.checkRedirect(url, next);
-            if (ctx) |c| {
-                if (!acl.scopeAllowsUrl(c, next)) return error.UrlNotAllowed;
-            }
+            _ = try AuthorizedHttpTarget.authorize(&self.scope, ctx, next);
             if (!scope.isSameOrigin(url, next)) {
                 try stripSensitiveHeaders(self.allocator, &current_headers, &owned_headers);
             }
             const next_owned = try self.allocator.dupe(u8, next);
             self.allocator.free(url);
             url = next_owned;
-            if (resp.status == 303 or ((resp.status == 301 or resp.status == 302) and std.mem.eql(u8, method, "POST"))) {
+            // Re-mint against the owned `url`: the pre-check above borrowed the transient `buf`.
+            target_url = try AuthorizedHttpTarget.authorize(&self.scope, ctx, url);
+            const keeps_method = std.mem.eql(u8, method, "GET") or std.mem.eql(u8, method, "HEAD");
+            if (resp.status == 303) {
+                // RFC 9110 §15.4.4: 303 rewrites everything except GET/HEAD to GET and drops the body.
+                if (!keeps_method) method = "GET";
+                body = "";
+            } else if ((resp.status == 301 or resp.status == 302) and std.mem.eql(u8, method, "POST")) {
                 method = "GET";
                 body = "";
             }

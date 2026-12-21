@@ -1,7 +1,7 @@
 //! `zts migrate` — Tauri v2 `src-tauri/` → ziggurats project planner (`src/cli/migrate.zig`).
 //!
-//! Pure functions only, like the rest of `src/cli/`: no `zts_*` import, no filesystem access, no
-//! child processes. `main.zig` reads the existing project into a `Source`, calls `plan()`, and
+//! Pure functions only: no filesystem access or child processes. `main.zig` reads
+//! the existing project into a `Source`, calls `plan()`, and
 //! writes the returned files. That keeps the whole migration deterministic and unit-testable.
 //!
 //! What it copies:
@@ -19,8 +19,10 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
+const safe_cast = @import("zts_safe_cast");
 const template = @import("template.zig");
 
+/// Problems reading migration metadata or producing the migration plan.
 pub const ParseError = error{ InvalidJson, InvalidNumber, OutOfMemory, UnsafePath, WriteFailed };
 
 /// The subset of `tauri.conf.json` a migration can act on. Everything else stays in the copied
@@ -42,11 +44,15 @@ pub const Config = struct {
     before_build_command: ?[]const u8 = null,
     /// Number of `app.windows` entries.
     window_count: usize = 0,
-    /// Geometry/labels of the first window, so `MIGRATION.md` can spell out what to port.
+    /// Label of the first window.
     first_window_label: ?[]const u8 = null,
+    /// Title of the first window.
     first_window_title: ?[]const u8 = null,
+    /// Requested width of the first window.
     first_window_width: ?f64 = null,
+    /// Requested height of the first window.
     first_window_height: ?f64 = null,
+    /// Initial URL of the first window.
     first_window_url: ?[]const u8 = null,
     /// `security.pattern.use == "isolation"`.
     has_isolation_pattern: bool = false,
@@ -64,7 +70,9 @@ pub const Config = struct {
 
 /// One file read from the source project. `path` is POSIX-style and relative to its category root.
 pub const SourceFile = struct {
+    /// Path relative to the source category root.
     path: []const u8,
+    /// Exact source file bytes.
     contents: []const u8,
 };
 
@@ -82,12 +90,15 @@ pub const Source = struct {
     rust_files: []const []const u8 = &.{},
 };
 
+/// Scaffold settings and source layout for a migration plan.
 pub const PlanOptions = struct {
     /// Validated Zig package name.
     name: []const u8,
     /// Path/URL information for `build.zig.zon`.
     zts_path: []const u8 = "../Z-Ts",
+    /// Optional published dependency archive URL.
     zts_url: ?[]const u8 = null,
+    /// Optional Zig package hash for the published archive.
     zts_hash: ?[]const u8 = null,
     /// Source directory (for the report).
     src: []const u8 = "src-tauri",
@@ -97,6 +108,7 @@ pub const PlanOptions = struct {
     config_in_src_tauri: bool = true,
 };
 
+/// Generated project files and metadata for a finished migration plan.
 pub const Plan = struct {
     /// Files to write, in deterministic order.
     files: []const template.File,
@@ -138,13 +150,10 @@ fn asBool(value: Json) ?bool {
     return if (value == .bool) value.bool else null;
 }
 
-/// Converts a window dimension to `i64` while rejecting `NaN`, `Inf`, negative values, and
-/// magnitudes `>= 2^63` (since `@as(f64, std.math.maxInt(i64))` rounds up to `2^63` in IEEE 754).
+/// Truncates a finite, nonnegative window dimension to `i64`, rejecting values at or above `2^63`.
 pub fn safeWindowDim(val: f64) ParseError!i64 {
-    if (std.math.isNan(val) or std.math.isInf(val) or val < 0.0) return error.InvalidNumber;
-    const exclusive_upper: f64 = @floatFromInt(@as(u64, std.math.maxInt(i64)) + 1);
-    if (val >= exclusive_upper) return error.InvalidNumber;
-    return @intFromFloat(val);
+    if (val < 0.0) return error.InvalidNumber;
+    return safe_cast.safeFloatToIntTrunc(i64, val) catch error.InvalidNumber;
 }
 
 fn stringField(allocator: Allocator, root: Json, keys: []const []const u8) ParseError!?[]const u8 {

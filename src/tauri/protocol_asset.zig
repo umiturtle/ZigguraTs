@@ -21,6 +21,8 @@ const core = @import("zts_core");
 const js_bootstrap = @import("js_bootstrap.zig");
 const isolation = @import("isolation.zig");
 const protocol = @import("protocol.zig");
+const fs_scope = @import("fs/scope.zig");
+const path = @import("path.zig");
 
 const max_asset_bytes: u64 = 256 * 1024 * 1024;
 
@@ -204,6 +206,7 @@ pub fn handleFilesystemAsset(
     };
 
     // Enforce symlink containment & re-verify allow globs / runtime AssetScope on the canonical path!
+    var canonical_root_path: ?[]const u8 = null;
     if (router.config.asset_root_dir) |root_dir| {
         const canonical_root = Io.Dir.cwd().realPathFileAlloc(router.io, root_dir, scratch) catch {
             return .{
@@ -212,6 +215,7 @@ pub fn handleFilesystemAsset(
                 .body = core.OwnedBytes.static("Forbidden Path Traversal"),
             };
         };
+        canonical_root_path = canonical_root;
         const rel_canonical = relativeIfContained(canonical_root, canonical_path) orelse {
             return .{
                 .status_code = 403,
@@ -236,7 +240,55 @@ pub fn handleFilesystemAsset(
         }
     }
 
-    const file = Io.Dir.cwd().openFile(router.io, canonical_path, .{
+    const root_path = canonical_root_path orelse canonical_path;
+    var capability_scope = fs_scope.Scope.initCanonical(scratch, router.io, path.PathStyle.current(), &.{.{
+        .path = root_path,
+        .recursive = canonical_root_path != null,
+    }}) catch {
+        return .{
+            .status_code = 403,
+            .content_type = "text/plain; charset=utf-8",
+            .body = core.OwnedBytes.static("Forbidden Path Traversal"),
+        };
+    };
+    defer capability_scope.deinit();
+    const pinned_path = capability_scope.resolveAlloc(router.io, scratch, canonical_path, canonical_path) catch {
+        return .{
+            .status_code = 403,
+            .content_type = "text/plain; charset=utf-8",
+            .body = core.OwnedBytes.static("Forbidden Path Traversal"),
+        };
+    };
+
+    // Re-check the glob policy against the path actually pinned, not only the earlier realpath.
+    if (canonical_root_path) |root| {
+        const rel = relativeIfContained(root, pinned_path) orelse return .{
+            .status_code = 403,
+            .content_type = "text/plain; charset=utf-8",
+            .body = core.OwnedBytes.static("Forbidden Path Traversal"),
+        };
+        if (!isScopeAllowed(router, rel) and !isScopeAllowed(router, pinned_path)) return .{
+            .status_code = 403,
+            .content_type = "text/plain; charset=utf-8",
+            .body = core.OwnedBytes.static("Forbidden Asset Scope"),
+        };
+    } else if (!isScopeAllowed(router, pinned_path)) {
+        return .{
+            .status_code = 403,
+            .content_type = "text/plain; charset=utf-8",
+            .body = core.OwnedBytes.static("Forbidden Asset Scope"),
+        };
+    }
+
+    var target = capability_scope.pinTarget(router.io, pinned_path) catch {
+        return .{
+            .status_code = 404,
+            .content_type = "text/plain; charset=utf-8",
+            .body = core.OwnedBytes.static("Asset Not Found"),
+        };
+    };
+    defer target.close(router.io);
+    const file = target.openFileNoFollow(router.io, .{
         .mode = .read_only,
         .allow_directory = false,
     }) catch {

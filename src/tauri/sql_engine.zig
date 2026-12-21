@@ -16,6 +16,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
+const path_mod = @import("path.zig");
 const sql = @import("sql.zig");
 const parser = @import("sql_parser.zig");
 const sql_eval = @import("sql_eval.zig");
@@ -127,6 +128,11 @@ pub const FileSqlDriver = struct {
         return @intCast(self.conns.items.len - 1);
     }
 
+    /// Path identity for connection sharing: ASCII case-insensitive on Windows, exact elsewhere.
+    pub fn sqlPathsEqual(style: path_mod.PathStyle, a: []const u8, b: []const u8) bool {
+        return if (style == .windows) std.ascii.eqlIgnoreCase(a, b) else std.mem.eql(u8, a, b);
+    }
+
     fn openImpl(ctx: ?*anyopaque, path: []const u8) SqlError!u32 {
         const self = cast(ctx);
         if (path.len == 0) return error.InvalidUrl;
@@ -137,9 +143,13 @@ pub const FileSqlDriver = struct {
         if (free_slot == null) try self.conns.ensureUnusedCapacity(self.allocator, 1);
 
         const memory = std.mem.eql(u8, path, ":memory:");
+        // Lexically normalize (`./`, duplicate and mixed separators, `..`) so `app.db` and `./app.db`
+        // name one file and therefore share one `Db`, instead of two diverging in-memory copies.
+        const norm: []u8 = if (memory) &.{} else try path_mod.normalizeWithStyle(self.allocator, .current(), path);
+        defer if (!memory) self.allocator.free(norm);
         if (!memory) for (self.conns.items) |slot| {
             const db = slot orelse continue;
-            if (db.path != null and std.mem.eql(u8, db.path.?, path)) {
+            if (db.path != null and sqlPathsEqual(.current(), db.path.?, norm)) {
                 if (db.poisoned) return error.PersistFailed;
                 if (db.refs == std.math.maxInt(u32)) return error.QueryFailed;
                 db.refs += 1;
@@ -150,7 +160,7 @@ pub const FileSqlDriver = struct {
         db.* = .{ .path = null };
         errdefer self.freeDb(db);
         if (!memory) {
-            db.path = try self.allocator.dupe(u8, path);
+            db.path = try self.allocator.dupe(u8, norm);
             try self.load(db);
         }
         return self.assignSlot(free_slot, db);
