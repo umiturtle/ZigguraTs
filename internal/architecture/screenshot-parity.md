@@ -47,12 +47,12 @@ examples/gallery (Zig)                         scripts/                      .gi
 | `zts-mono-400.woff2` | JetBrains Mono（OFL） | コード・数値 |
 
 - 置き場所: `examples/gallery/src/web/fonts/`、配信: `/zts/fonts/<file>`（`src/main.zig` の `font_assets`）。
-- 生成: `python3 scripts/build-fonts.py`（`pip install fonttools brotli` が必要。CI では走らせない）。
+- 生成: `python3 scripts/gen/build-fonts.py`（`pip install fonttools brotli` が必要。CI では走らせない）。
 - 収録文字: `examples/gallery/src/web/fonts/coverage.txt`（同スクリプトが出力）。
-- ゲート: `node scripts/check-font-coverage.mjs` — デモ HTML に収録外の文字があれば
+- ゲート: `node scripts/checks/check-font-coverage.mjs` — デモ HTML に収録外の文字があれば
   `FAIL font-coverage <file>: U+XXXX("字"×n)` で落ちる。
 
-**新しい文言を足したら**: `python3 scripts/build-fonts.py` → フォントと `coverage.txt` が更新される →
+**新しい文言を足したら**: `python3 scripts/gen/build-fonts.py` → フォントと `coverage.txt` が更新される →
 コミット。CI は生成物をそのまま使う。
 
 ---
@@ -96,7 +96,7 @@ examples/gallery (Zig)                         scripts/                      .gi
   レイアウトがフォールバック書体のまま進むので、`font_ok` だけでは見逃すことがある）。
 - ギャラリーはこれを `manifest.json` の `layout`（JSON 文字列）に保存し、`ci-parity` が突き合わせる。
 
-比較ルール（`scripts/compare-screenshots.mjs`）。フラグはディレクトリの前後どちらに置いてもよい:
+比較ルール（`scripts/ci/compare-screenshots.mjs`）。フラグはディレクトリの前後どちらに置いてもよい:
 
 | 項目 | ルール |
 |---|---|
@@ -173,7 +173,7 @@ FAIL parity fw-react: layout differs by 5px at box #3 (tolerance 1px)
 | `fw-sveltekit` | SvelteKit 3.1 | `vite build` + `adapter-static`（prerender） | `build/` |
 | `fw-solidstart` | SolidStart 2.1 | `vite build`（`ssr: false`）+ 生成した `index.html` | `dist/client` |
 
-すべて `examples/frameworks/<name>/` にソースがあり、`node scripts/gen-framework-demos.mjs [name…]` で
+すべて `examples/frameworks/<name>/` にソースがあり、`node scripts/gen/gen-framework-demos.mjs [name…]` で
 再生成 → `examples/gallery/src/web/fw/<name>/` と `src/fw_assets.zig` が更新される。
 
 デモの中身は 9 つとも同じ: ヘッダ（フレームワーク名 + バージョン）、カウンタ（`−` / `＋`）、
@@ -187,9 +187,9 @@ FAIL parity fw-react: layout differs by 5px at box #3 (tolerance 1px)
 | できる | できない（CI 専用） |
 |---|---|
 | `cd examples/gallery && ../../zigw build screenshots`（mock で 17 枚・約 18 秒） | ネイティブ描画（サンドボックスに `DISPLAY` が無い） |
-| `node scripts/verify-screenshots.mjs <dir> --require-counts 17` | 3 OS 比較（`git push` して `ci-parity` を見る） |
-| `node scripts/check-font-coverage.mjs` | フォントの見た目確認（artifact の `index.html` を見る） |
-| `node scripts/gen-framework-demos.mjs react`（ネットワーク必要） | — |
+| `node scripts/ci/verify-screenshots.mjs <dir> --require-counts 17` | 3 OS 比較（`git push` して `ci-parity` を見る） |
+| `node scripts/checks/check-font-coverage.mjs` | フォントの見た目確認（artifact の `index.html` を見る） |
+| `node scripts/gen/gen-framework-demos.mjs react`（ネットワーク必要） | — |
 
-`bash scripts/ci-logs.sh <run_id>` で `OK parity …` と各パターンの
+`bash scripts/ci/ci-logs.sh <run_id>` で `OK parity …` と各パターンの
 `layout=…px pixels=…% MAD=…` 行が読める（artifact のダウンロードは外部ストレージ制限で不可）。

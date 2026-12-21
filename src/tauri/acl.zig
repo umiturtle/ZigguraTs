@@ -658,8 +658,10 @@ fn parseCapabilityFile(
     default_platform_id: u8,
     out: *std.ArrayListUnmanaged(Capability),
 ) Error!void {
-    const value = std.json.parseFromSliceLeaky(std.json.Value, allocator, json_text, .{}) catch
-        return error.InvalidCapability;
+    const value = std.json.parseFromSliceLeaky(std.json.Value, allocator, json_text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidCapability,
+    };
     return parseCapabilityValue(allocator, value, default_platform_id, out);
 }
 

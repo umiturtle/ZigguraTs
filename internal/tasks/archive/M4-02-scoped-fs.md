@@ -17,7 +17,7 @@
 - [x] スコープ判定: 字句正規化 → シンボリックリンク解決（ホップ上限あり）→ ルート包含判定
 - [x] 読み書き・ディレクトリ走査・メタデータ・リソース（`rid`）ベースのストリーム入出力
 - [x] 単体テスト: 正常系 / `..` 脱出 / シンボリックリンク脱出 / リンク内包 / Windows 形式パス / リーク検査
-- [x] `./zigw quick-test` / `./zigw build test` / `python3 scripts/check-docs.py` / `./zigw fmt --check` のパス
+- [x] `./zigw quick-test` / `./zigw build test` / `python3 scripts/checks/check-docs.py` / `./zigw fmt --check` のパス
 - [x] 3 OS CI グリーン（`40647424821`: Linux / macOS / Windows / parity すべて success）
 
 ---

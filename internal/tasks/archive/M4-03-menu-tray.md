@@ -108,7 +108,7 @@ ziggurats も同じ規則（`1`, `2`, ...）で採番する。ユーザー指定
   `app_runtime` / `wasm/runtime` / `ssg` / `examples/counter` / e2e の bind を更新。
   破棄順は「`resources` → `menu_state` → `tray_state`」（ノードは table 所有のため）。
 - `set_as_app_menu` / `set_as_window_menu` は上流同様**置き換え前**のメニューを返す。
-- `tests/tauri/src/e2e_suite.ts` に menu / tray 節を追加。**上流 npm パッケージそのまま**で
+- `tests/e2e/tauri/src/e2e_suite.ts` に menu / tray 節を追加。**上流 npm パッケージそのまま**で
   `Menu` / `Submenu` / `CheckMenuItem` / `PredefinedMenuItem` / `items()` / `setText` /
   `setEnabled` / `setAccelerator` / `setAsAppMenu` / `setAsWindowMenu` / `popup` /
   `TrayIcon.new` / `getById` / `removeById` を通し、`wasm` では fail-closed を検証。

@@ -416,7 +416,7 @@ test "BridgeServer E2E on port 0: HTML bootstrap injection, 206 media seeking, J
     const base_url = srv.baseUrl(&url_buf);
 
     const res = try std.process.run(testing.allocator, testing.io, .{
-        .argv = &.{ "node", "tests/bridge/verify_bridge_e2e.ts", base_url },
+        .argv = &.{ "node", "tests/e2e/bridge/verify_bridge_e2e.ts", base_url },
     });
     defer testing.allocator.free(res.stdout);
     defer testing.allocator.free(res.stderr);

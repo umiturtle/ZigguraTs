@@ -2,11 +2,11 @@
 
 - **Status**: `done`（Run [`#40475213250`](https://github.com/umiturtle/Z-Ts/actions/runs/40475213250) で 3/3 GREEN）
 - **Branch**: `arena/16ce0c2f-z-ts`
-- **Scope**: `src/webview/{windows,win32,webview2_com,webview2_loader,windows_util}.zig`, `tests/webview/{windows_smoke,windows_e2e}.zig`, `src/webview/mod.zig`, `build.zig`, `zigw`, `scripts/gen-webview2-com.py`, `.github/workflows/ci.yml`, `docs/tasks/M3-02-windows-webview2.md`, `docs/decisions/0007-*.md`
+- **Scope**: `src/webview/{windows,win32,webview2_com,webview2_loader,windows_util}.zig`, `tests/e2e/webview/{windows_smoke,windows_e2e}.zig`, `src/webview/mod.zig`, `build.zig`, `zigw`, `scripts/gen/gen-webview2-com.py`, `.github/workflows/ci.yml`, `docs/tasks/M3-02-windows-webview2.md`, `docs/decisions/0007-*.md`
 - **Upstream Reference**: `vendor/wry/src/webview2/`, [`sumatrapdfreader/sumatrapdf` `ext/webview2/WebView2Loader.cpp`](https://github.com/sumatrapdfreader/sumatrapdf/blob/master/ext/webview2/WebView2Loader.cpp)（MS 純正ローダのクリーンルーム再実装）, `vendor/tao/src/platform_impl/windows/`
 - **Next Step**: `M3-03`（Overlay 埋め込み & C ABI）へ。再検証は
   `gh api "repos/umiturtle/Z-Ts/actions/runs?branch=arena/16ce0c2f-z-ts&per_page=1" --jq '.workflow_runs[0].id'`
-  → `timeout 180 bash scripts/ci-logs.sh <run>` で
+  → `timeout 180 bash scripts/ci/ci-logs.sh <run>` で
   ①`OK windows-wv2 checks=…` ②`OK windows-webview2-smoke single-exe=1 …` ③`3/3 GREEN` を確認する。
 
 ---
@@ -39,7 +39,7 @@
 - [x] Linux からの `./zigw build -Dtarget=x86_64-windows-gnu` クロスコンパイルが単一 `.exe` を出力
       （`zig-out/bin/zts_webview2_smoke.exe` 2.4 MB / DLL 0 件。CI ゲートで常時監視）
 - [x] GitHub Actions `ci-windows` で実ウィンドウ + IPC 往復 + クリーン終了 E2E が通過
-      （`tests/webview/windows_e2e.zig` を **standalone exe** として実行。
+      （`tests/e2e/webview/windows_e2e.zig` を **standalone exe** として実行。
       `OK windows-wv2 checks=19 runtime=155.0.4283.62 preflights=1 dpr=1.00 single-exe=1`）
 
 ---
@@ -47,15 +47,15 @@
 ## 2. 現在の進捗チェックポイント（Context Reset 復元用）
 
 - **完了したこと（実装）**:
-  - `scripts/gen-webview2-com.py`: `WebView2.h` を `DECLSPEC_XFGVIRT` ベースで解析し、**17 IF / 217 スロット**を
+  - `scripts/gen/gen-webview2-com.py`: `WebView2.h` を `DECLSPEC_XFGVIRT` ベースで解析し、**17 IF / 217 スロット**を
     生成（`CALL` 定数、comptime `guid()`、`IID_IUnknown`、`@sizeOf(VTable)` 断言、GUID テスト）。
-    `python3 scripts/gen-webview2-com.py <WebView2.h> -o src/webview/webview2_com.zig` で再生成。
+    `python3 scripts/gen/gen-webview2-com.py <WebView2.h> -o src/webview/webview2_com.zig` で再生成。
   - `src/webview/win32.zig`: 型 + 定数 + 6 DLL の extern + `toWide`/`fromWide`（**3 テスト / 全 OS で実行**）。
   - `src/webview/windows_util.zig`: OS 非依存ヘルパ（**8 テスト / 全 OS**）。
   - `src/webview/webview2_loader.zig`: 4 段探索 + `LoadLibraryExW` + `DllCanUnloadNow` 判定 + 実レジストリ読み取りテスト。
   - `src/webview/windows.zig`: `WindowsWebView2Backend` 本体 + COM ハンドラ 5 種の手書き vtable +
     **E2E テスト 1 本**（`OK windows-wv2 checks=12 …` を出力）+ 純ロジックテスト 2 本。
-  - `tests/webview/windows_smoke.zig`: 単一 `.exe` 配備証明用のスモーク実行ファイル。
+  - `tests/e2e/webview/windows_smoke.zig`: 単一 `.exe` 配備証明用のスモーク実行ファイル。
   - `build.zig`: `-Dwindows` フラグ、Win32 import lib 10 個（**`.use_pkg_config = .no`**）、
     `zts_webview2_smoke` の install。
   - `ci.yml`: `ci-linux` に Linux→Windows クロスコンパイルゲート、`ci-windows` に WebView2 Evergreen 導入 +
@@ -65,7 +65,7 @@
   - `./zigw build test --summary all`: 全ステップ成功。
   - `./zigw build -Dtarget=x86_64-windows-gnu --summary all`: **4/4**。
   - `zig test -target x86_64-windows-gnu`（10 import lib 付き）: `windows.zig` のテストが **リンクまで通る**（x86_64 / aarch64 両方）。
-  - `python3 scripts/check-docs.py`: 33 files OK。
+  - `python3 scripts/checks/check-docs.py`: 33 files OK。
 - **`ci-windows` 実機で見つけて潰した 4 件（`M3-02` の山場）**:
   1. `AddWebResourceRequestedFilter` の第 3 引数 `ResourceContext` に `-1` を渡していた →
      **`0`（`COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL = 0`）**が正。範囲外の enum はブラウザ側を落とし、
@@ -79,7 +79,7 @@
   4. `findClientDll` が `path` を `dupe` したまま未解放（`SafeAllocator: leaked`）→ `load` で解放。
 - **最終状態**: `./zigw build test --summary all` = **41/41 steps / 35/36 tests（skip 1 = Linux 上の
   レジストリテスト）**、`./zigw quick-test` PASS、`./zigw build -Dtarget=x86_64-windows-gnu` **4/4**、
-  `python3 scripts/check-docs.py` 33 files OK、`ci-windows` は
+  `python3 scripts/checks/check-docs.py` 33 files OK、`ci-windows` は
   `OK windows-wv2 checks=19 … preflights=1 dpr=1.00 single-exe=1` を出力して成功（Run `#40474070313`）。
 ---
 
@@ -116,7 +116,7 @@ COM vtable の生成方針、`tauri://` → `http://tauri.localhost` 正規化�
 - **型 / ABI / リンク**: Linux から `-target x86_64-windows-gnu` の `zig build` と、
   10 import lib を付けた `zig test --test-no-exec`（= リンクまで実施）で確認。CI では
   `ci-linux` の「クロスコンパイルゲート」が毎 push で単一 `.exe` を生成する。
-- **振る舞い**: `ci-windows` の E2E（`tests/webview/windows_e2e.zig` を **standalone exe** として
+- **振る舞い**: `ci-windows` の E2E（`tests/e2e/webview/windows_e2e.zig` を **standalone exe** として
   `zig build test` から実行。`OK windows-wv2 checks=… runtime=… preflights=… dpr=… single-exe=1`）と、
   インストール済み `.exe` を直接起動するスモーク（`OK windows-webview2-smoke single-exe=1 …`）。
   どちらもマーカー欠落 = ジョブ失敗にして無言スキップを防ぐ（`windows-latest` には WebView2 Runtime が

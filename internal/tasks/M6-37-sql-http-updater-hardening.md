@@ -17,7 +17,7 @@
 - [x] `plugin:http`: `HttpState.readBody`/`closeBody` 終了処理整理＋`Body.VTable.cancel`＋`active_ops` 参照カウント、接続前 Post-DNS 非同期解決＋IPv4 ピン留め SSRF 対策、`HttpCommands.fetch` およびリダイレクトでの `acl.scopeAllowsUrl` 強制、クロスオリジンリダイレクトでの `Authorization`/`Proxy-Authorization`/`Cookie` 除去、`isPrivateHost` fail-closed 化＆混在 Hex/Octal IPv4 遮断、`OpenBody.arena` 冗長コピー除去
 - [x] `plugin:updater`: `UpdaterState` `pending_arena` UAF 解消（`UpdateInfo.clone`/`deinit`＋`pending_gen`＋ロック下スナップショット）、ユニーク一時ファイルへの直接ストリーミングダウンロード＋単一パス逐次ハッシュ/署名検証（`StreamVerifier`）＋8192B リダイレクトバッファ対応、`AtomicFileInstaller` の `moveAside` 欠損ウィンドウ排除＋ユニーク一時ファイル衝突リトライ＋親ディレクトリ `fsync`、`testMinisign*` テスト限定化
 - [x] 単体テスト・並行性テスト・OOM テスト・クロスコンパイル（`x86_64-windows-gnu`, `aarch64-macos`）・非テスト `ReleaseSafe` `build-obj` パス
-- [x] `AGORA_ROOT=/home/antigravity/umiturtle/Agora bash scripts/gate.sh`（`ALL GATES PASSED`）＆ `python3 scripts/check-os-boundary.py --strict` パス
+- [x] `AGORA_ROOT=/home/antigravity/umiturtle/Agora bash scripts/gate.sh`（`ALL GATES PASSED`）＆ `python3 scripts/checks/check-os-boundary.py --strict` パス
 - [x] 独立レビューア（`zts-reviewer 48ae13c8`）による `VERDICT: PASS`（初回指摘の `StdHttpTransport` 非同期 DNS キュー満杯デッドロックおよび `StdUpdaterTransport` リダイレクトバッファ修正後、全ゲート再通過）
 - [ ] GitHub Actions 3-OS CI グリーン確認
 
@@ -30,7 +30,7 @@
   - 独立レビューア指摘 2 件（`StdHttpTransport` 非同期 DNS ドレイン、`StdUpdaterTransport` リダイレクト `8192B` バッファ）修正＋回帰テスト追加（`95eded5`）後、`zts-reviewer` が `VERDICT: PASS` を発行。
   - ローカルゲート最終確認済み（`0fd6047` + `95eded5`）:
     - `AGORA_ROOT=/home/antigravity/umiturtle/Agora bash scripts/gate.sh`: `ALL GATES PASSED`（`zts_tauri` 220/220、`boundary-file-sql-1000-row-update status=PASS elapsed_ms=0 limit=25`、`steady-file-sql-conn-reuse status=PASS live_delta_bytes=0 limit=1024`）
-    - `python3 scripts/check-os-boundary.py --strict`: `OK os-boundary findings=0 known=0`
+    - `python3 scripts/checks/check-os-boundary.py --strict`: `OK os-boundary findings=0 known=0`
   - PR #135 レビュー指摘 8 件対応（`24042bd`）および独立レビューア（`zts-reviewer 85a4439d`）`VERDICT: PASS`:
     - `FileSqlDriver.rollbackDb` の一時 `Db` ロード＆失敗時 `poisoned` ガード、`UPDATE` `maxInt(i53)` 拒否、`sql_parser.predicate()` 再帰深度カウント統一、`UpdaterState.downloadAndInstall` 同時実行防止（`installing`＋`InstallInProgress`）、`AtomicFileInstaller.copyAtomic` POSIX バックアップ権限継承、`StdUpdaterTransport.Buffer.append` オーバーフロー安全判定、`isPrivateHost` / `isPrivateV6`（RFC 8215 / 6to4 / SIIT / 連続・末尾ドット）補完、`StdHttpTransport.connectResolvedHost` IPv6 注記。
     - ゲート再検証済み: `gate.sh`（`ALL GATES PASSED`, `zts_tauri` 222/222）、`check-os-boundary.py --strict`（`findings=0`）、Windows/macOS `--test-no-exec` & `-OReleaseSafe build-obj`、`zts_docsite`（`api_undoc=0`）、全対象ファイル `<= 774` 行。

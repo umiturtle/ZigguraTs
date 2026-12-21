@@ -19,7 +19,7 @@
 - [x] [`.github/workflows/ci.yml`](../../../.github/workflows/ci.yml) の `ci-static` に `release.sh --self-test` を追加し、`gitflow-pr-base` に `--check-release-version` と `release/*` / `hotfix/*` → `main` 向け PR の `origin/main` 祖先検査を追加
 - [x] [`.github/workflows/release.yml`](../../../.github/workflows/release.yml) を厳格なタグトリガ（`"v[0-9]+.[0-9]+.[0-9]+*"`、`workflow_dispatch` 廃止）へ更新し、`verify` ジョブ、`publish` の `CHANGELOG.md` 抽出、`back-merge` ジョブ（`main -> develop` 自動 PR）を追加
 - [x] `CHANGELOG.md`（Keep-a-Changelog 形式、`[Unreleased]` M6-25〜M6-28、`[0.2.0]`、`[0.1.1]`）を作成
-- [x] [`docs/contributing/gitflow.md`](../../../docs/contributing/gitflow.md) / [`gitflow.en.md`](../../../docs/contributing/gitflow.en.md) と `.github/PULL_REQUEST_TEMPLATE.md` を `default branch = main`・3 アクティブルールセット・PR-only バイパス・自動リリース運用に合わせて更新し、`python3 scripts/check-docs.py --sync` で同期台帳を更新
+- [x] [`docs/contributing/gitflow.md`](../../../docs/contributing/gitflow.md) / [`gitflow.en.md`](../../../docs/contributing/gitflow.en.md) と `.github/PULL_REQUEST_TEMPLATE.md` を `default branch = main`・3 アクティブルールセット・PR-only バイパス・自動リリース運用に合わせて更新し、`python3 scripts/checks/check-docs.py --sync` で同期台帳を更新
 - [x] 全ローカル検証ゲート（`quick-test`, `check-docs`, `check-file-sizes`, `check-os-boundary --strict`, `gitflow.sh --self-test`, `release.sh --self-test`, `fmt --check`, `build docs`）通過
 
 ---

@@ -32,10 +32,10 @@ body:
       description: Checklist that must be green before review.
       value: |
         - [ ] `./zigw quick-test`
-        - [ ] `python3 scripts/check-docs.py`
-        - [ ] `python3 scripts/check-os-boundary.py`
+        - [ ] `python3 scripts/checks/check-docs.py`
+        - [ ] `python3 scripts/checks/check-os-boundary.py`
         - [ ] `bash scripts/gitflow.sh --self-test`
-        - [ ] `./zigw fmt --check src/ tests/ examples/ build.zig build.zig.zon`
+        - [ ] `./zigw fmt --check src/ build/ tests/ examples/ build.zig build.zig.zon examples/counter/build.zig.zon`
     validations:
       required: true
   - type: input

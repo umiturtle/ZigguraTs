@@ -49,7 +49,7 @@
   - `src/cli/main.zig` — `--zts-path` に絶対パスを渡しても `build.zig.zon` に書ける相対パスへ
     変換するよう修正（`relativePath`）。`src/cli/project.zig` に `toPosix` + テスト
 - **作業中・直前の状態**: なし。`./zigw build docs` は `pages=188 links=389 ... api_undoc=0`
-- **再開するとき**: `python3 scripts/check-docs.py && ./zigw build docs`
+- **再開するとき**: `python3 scripts/checks/check-docs.py && ./zigw build docs`
 
 ## 3. 設計判断・技術メモ・ハマりどころ
 

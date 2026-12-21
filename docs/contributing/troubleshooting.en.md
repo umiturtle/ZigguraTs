@@ -12,7 +12,7 @@ repository itself.
 ```bash
 bash scripts/status.sh
 ./zigw quick-test
-python3 scripts/check-docs.py && ./zigw fmt --check src/ build.zig build.zig.zon
+python3 scripts/checks/check-docs.py && ./zigw fmt --check src/ build.zig build.zig.zon
 ./zigw docs-check
 ```
 
@@ -27,7 +27,7 @@ is blocked, put Zig 0.17.1 on `PATH` or set `ZTS_ZIG`. A cold container has no `
 first build is always the slow one.
 
 **`quick-test` / `doctest` cannot find `agora_core`.** `zts_foundation` re-exports Agora v0.2.0
-(`build.zig.zon`). `./zigw quick-test` and `scripts/doc-tests.py` look for it in `$AGORA_ROOT`, a sibling
+(`build.zig.zon`). `./zigw quick-test` and `scripts/checks/doc-tests.py` look for it in `$AGORA_ROOT`, a sibling
 `../Agora` checkout, then the Zig package cache (running `zig fetch` if needed). Offline, point
 `AGORA_ROOT` at an Agora v0.2.0 checkout.
 
@@ -70,7 +70,7 @@ it in the macOS job. Do not add a target-specific `if` to shared Zig code.
 | `docs/INDEX.md: does not link …` (rule 11) | add a row to **both** language indexes |
 | `does not say 'およそ 95 分'` (rule 12) | the step minutes changed in `learn_path.zig`; update README, the index and both hubs |
 | `… missing translation` (rule 8) | `docs/learn/ja` and `docs/learn/en` must hold identical file names |
-| `missing counterpart / verification stamp` (rule 13) | add the `.en.md` mirror and re-run `python3 scripts/check-docs.py --sync` |
+| `missing counterpart / verification stamp` (rule 13) | add the `.en.md` mirror and re-run `python3 scripts/checks/check-docs.py --sync` |
 | `legacy project name … in prose` (rule 14) | write `ziggurats` (lowercase); only repository URLs / checkout paths keep the old name |
 
 The full symptom list with commands is in [`../environment/github-actions.md`](../../internal/environment/github-actions.md)
@@ -88,7 +88,7 @@ memory; use `embedFrontend` and check the CSP hashes of inline scripts.
 
 | Symptom | Cause / fix |
 |---|---|
-| `gh run view --log` fails with `EOF` | logs are redirected to a blocked host; use [`../../scripts/ci-logs.sh`](../../scripts/ci-logs.sh) via `api.github.com` |
+| `gh run view --log` fails with `EOF` | logs are redirected to a blocked host; use [`../../scripts/ci/ci-logs.sh`](../../scripts/ci/ci-logs.sh) via `api.github.com` |
 | Windows only: `error.Unexpected NTSTATUS=0xc000000d` | a handle was passed across the FFI boundary with the wrong representation; check the Win32 shim |
 | `tar -tzf … \| grep -q …` fails with "write error" | `grep -q` closes the pipe early; capture to a variable first |
 | Only the 3-OS pixel comparison fails | compare the layout fingerprint and the font set before suspecting rendering |
@@ -98,4 +98,4 @@ memory; use `embedFrontend` and check the CSP hashes of inline scripts.
 - Repository commands: [`README.en.md`](README.en.md)
 - App-author troubleshooting: [`../learn/en/guides/troubleshooting.md`](../learn/en/guides/troubleshooting.md)
 - Tutorials: [`../learn/en/tutorials/index.md`](../learn/en/tutorials/index.md)
-- [`../../AGENTS.md`](../../AGENTS.md) and [`../../scripts/ci-logs.sh`](../../scripts/ci-logs.sh)
+- [`../../AGENTS.md`](../../AGENTS.md) and [`../../scripts/ci/ci-logs.sh`](../../scripts/ci/ci-logs.sh)

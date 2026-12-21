@@ -7,7 +7,7 @@
   `src/build_tools/assets.zig`, `src/cli/{args,migrate}.zig`, `src/bundler/*`, `src/tauri/plugins/`（新規）,
   `docs/learn/{ja,en}/concepts/security.md`, `docs/learn/{ja,en}/guides/plugins.md`,
   `docs/reference/cli{,.en}.md`, `docs/architecture/tauri-feature-gap{,.en}.md`,
-  `docs/INDEX{,.en}.md`, `scripts/check-docs.py`, `scripts/doc-sync.json`
+  `docs/INDEX{,.en}.md`, `scripts/checks/check-docs.py`, `scripts/doc-sync.json`
 - **Upstream Reference**: [`../../architecture/tauri-feature-gap.md`](../../architecture/tauri-feature-gap.md)
   （P0/P1/P2 の定義と理念の判断基準）／ [`../../reference/tauri-usage.md`](../../../docs/reference/tauri-usage.md)
 - **Next Step**: P0-2（capability scope の実適用）から着手。順序を守り、各項目で

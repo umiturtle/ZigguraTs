@@ -103,7 +103,7 @@ PR_BODY="Closes #74" bash scripts/gitflow.sh --check-pr-issue feature/window-sta
 ## Cutting a release (`scripts/release.sh` and automated cycle)
 
 `build.zig.zon`'s `.version` is the single source of truth. `scripts/gitflow.sh` and
-`scripts/check-docs.py` verify that `src/root.zig`, `src/cli/args.zig`, `CHANGELOG.md`,
+`scripts/checks/check-docs.py` verify that `src/root.zig`, `src/cli/args.zig`, `CHANGELOG.md`,
 release URLs, archive names, and the sync ledger all agree. [`scripts/release.sh`](../../scripts/release.sh)
 automates the release steps:
 
@@ -119,7 +119,7 @@ bash scripts/release.sh --self-test             # non-destructive self-test run 
    bash scripts/release.sh --prepare <x.y.z>            # or --prepare <x.y.z> --hotfix
    ```
 
-   `--prepare` requires a clean working tree, computes and validates all edits in memory before branching or writing files, updates `.version` in `build.zig.zon`, `src/root.zig` (plus its test), `src/cli/args.zig` (plus its test), inserts `## [<x.y.z>] - YYYY-MM-DD` in `CHANGELOG.md`, and runs `python3 scripts/check-docs.py --sync`.
+   `--prepare` requires a clean working tree, computes and validates all edits in memory before branching or writing files, updates `.version` in `build.zig.zon`, `src/root.zig` (plus its test), `src/cli/args.zig` (plus its test), inserts `## [<x.y.z>] - YYYY-MM-DD` in `CHANGELOG.md`, and runs `python3 scripts/checks/check-docs.py --sync`.
 2. **Merge into `main` (merge-only)**: open a PR from `release/<x.y.z>` (or `hotfix/<x.y.z>`) to `main`, confirm 3-OS CI and `gitflow-pr-base` (`--check-release-version` + `origin/main` ancestry) are green, and merge with a **merge commit** (`protect-main`).
 3. **Create and push the annotated tag**:
 

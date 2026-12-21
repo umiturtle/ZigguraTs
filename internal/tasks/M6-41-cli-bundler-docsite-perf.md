@@ -27,7 +27,7 @@
 
 - **完了したこと**:
   - CLI / Bundler / Docsite 3 並列ワーカー実装完了 + レビュー前バグ修正（`template.zig` `.safe`、[`incremental.zig`](../../src/cli/incremental.zig) `HashMap` 事前容量確保による OOM リーク防止）
-  - `python3 scripts/check-docs.py --sync` 実行済み（`build.zig`, `src/cli/{main,template}.zig`, `src/docsite/main.zig` 変更に伴う台帳同期）
+  - `python3 scripts/checks/check-docs.py --sync` 実行済み（`build.zig`, `src/cli/{main,template}.zig`, `src/docsite/main.zig` 変更に伴う台帳同期）
   - 検証実績:
     - `bash scripts/gate.sh` -> `ALL GATES PASSED`（`boundary-check-server-128k` / `boundary-incremental-string-import` が `status=PASS`）
     - `./zigw build docs` -> `OK docsite pages=271 links=1493 assets=28120 api_undoc=0`
@@ -46,6 +46,6 @@
 ## 3. 設計判断・技術メモ・ハマりどころ
 
 - Zig 0.17.1 の `std.builtin.OptimizeMode` は `.debug`, `.safe`, `.fast`, `.small`（`.release_safe` は不可）のため、[`build.zig`](../../build.zig) L761 および [`template.zig`](../../src/cli/template.zig) L258 は `.optimize = .safe` を使用。
-- `scripts/file-size-baseline.json` の上限（`build.zig` <= 888、`src/cli/main.zig` <= 1202、`src/cli/devserver.zig` <= 800）を維持。
-- `tests/perf/perf-baseline.json` と `scripts/static-hygiene-baseline.json` は並列 PR とのコンフリクト回避のため未変更。
+- `scripts/baselines/file-size.json` の上限（`build.zig` <= 888、`src/cli/main.zig` <= 1202、`src/cli/devserver.zig` <= 800）を維持。
+- `scripts/baselines/perf.json` と `scripts/baselines/static-hygiene.json` は並列 PR とのコンフリクト回避のため未変更。
 - `tests/perf/check_server_probe.zig` 互換のため `check_server.Server.start` の 5 引数シグネチャを維持し、第 3 引数を無視してローカル `ArenaAllocator` を使用。

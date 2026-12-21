@@ -15,8 +15,8 @@
 | 段 | 何を見るか | 失敗したときに出るもの |
 |---|---|---|
 | 1 | レンダラの単体テスト（Markdown・リンク・xref 索引） | `All N tests passed` 以外 |
-| 2 | `scripts/check-docs.py` — 構造・リンク・層・CLI・パッケージ・用語集・言語パリティ | `Documentation structure check FAILED` |
-| 3 | `scripts/doc-tests.py` — `zig check` フェンスを実際にコンパイル（単体では `./zigw doctest`） | `doc-tests: N of M blocks failed` |
+| 2 | `scripts/checks/check-docs.py` — 構造・リンク・層・CLI・パッケージ・用語集・言語パリティ | `Documentation structure check FAILED` |
+| 3 | `scripts/checks/doc-tests.py` — `zig check` フェンスを実際にコンパイル（単体では `./zigw doctest`） | `doc-tests: N of M blocks failed` |
 | 4 | `zig build docs` — 生成した HTML の**リンクとアンカー**を検査 | `docsite: N broken link(s)` |
 
 CI も同じ 4 段を回します（[`.github/workflows/ci.yml`](../../.github/workflows/ci.yml)）。
@@ -135,11 +135,11 @@ test "スキーマは名前空間を 1 つ持つ" {
   Zig は遅延解析なので、これが無いと「誰も参照していない宣言」の誤りを見逃します。
 - 使えるパッケージ: `zts_foundation` `zts_web` `zts_core` `zts_rpc` `zts_bridge` `zts_tauri`
   `zts_wasm` `zts_ssg`（`zts_webview` は GTK/Cocoa のヘッダを要するため対象外）。
-- **例を足すときは、まずコードを書いて `python3 scripts/doc-tests.py` に通す**のが速いです。
+- **例を足すときは、まずコードを書いて `python3 scripts/checks/doc-tests.py` に通す**のが速いです。
   落ちたら、それは API が変わったという合図でもあります。
 
 - CI では `zig` が PATH に無いので、`./zigw doctest`（`$ZIG_BIN` を `ZTS_ZIG` として渡す）を使います。
-  手元で `python3 scripts/doc-tests.py` を直接叩く場合は `zig` が PATH にあれば動きます。
+  手元で `python3 scripts/checks/doc-tests.py` を直接叩く場合は `zig` が PATH にあれば動きます。
 
 > なぜ実行しないのか: 例の多くはウィンドウやイベントループを要します。`--test-no-exec` は
 > **型検査とコンパイル**を行うので、改名・引数変更・削除はすべて検出できます。出力の一致まで
@@ -241,7 +241,7 @@ TypeScript の `tsconfig` リファレンスに倣い、**1 項目 = 既定値 +
 確認コミット・確認コマンド・本文ふたつの sha256・実装ファイル群の sha256 を持ちます。
 規約 13 がこれらを検査するので、**本文を書き換えて日付を更新し忘れる**ことも、
 **実装が変わったのに再確認していない**ことも、片方の言語だけ直すことも CI で落ちます。
-更新は `python3 scripts/check-docs.py --sync`（日付は `--date YYYY-MM-DD` で明示可）。
+更新は `python3 scripts/checks/check-docs.py --sync`（日付は `--date YYYY-MM-DD` で明示可）。
 英語版の無いページも規約 13 が落とします。内部資料（ADR・設計メモ・タスク票）は
 日本語専用なので台帳の対象外です。
 
@@ -261,7 +261,7 @@ TypeScript の `tsconfig` リファレンスに倣い、**1 項目 = 既定値 +
 が唯一の正本です。`<!-- framework-picker -->` を置いたページにはその表が日英で展開され、
 `src/docsite/assets/site.js` が JavaScript 有効時に `<select>` へ拡張します（JS 無しでも表の
 リンクだけで選べます）。各ライブラリのチュートリアルは
-`python3 scripts/gen-framework-tutorials.py` が実物のソースから生成するので、本文にコードを
+`python3 scripts/gen/gen-framework-tutorials.py` が実物のソースから生成するので、本文にコードを
 手でコピーしてはいけません。規約 15 が「カタログ ↔ example ディレクトリ ↔ 日英の分岐ページ ↔
 埋め込んだコード片」の一致を検査し、1 つでも欠けたり example を書き換えたのに再生成を
 忘れたりすると落ちます。分岐は**代替の道**なので `learn_path.steps` の分は増やしません。
@@ -315,9 +315,9 @@ TypeScript の `tsconfig` リファレンスに倣い、**1 項目 = 既定値 +
 | `does not say 'およそ 95 分'` / `step 3 says … minutes` | チュートリアルを足したが所要分を直していない | `learn_path.zig` の `minutes` を決め、README・索引・日英ハブの分を合わせる（規約 12） |
 | `GroupKey.order() takes a language` | 言語でメニューを分岐させた | `order()` を 1 本に戻す。未翻訳ページは日本語タイトルのまま両方に出す |
 | `missing English counterpart` | 英語版を書き忘れた | `*.en.md` を足し、両方の索引に 1 行（規約 11・13） |
-| `changed after verification` / `implementation changed since verification` | 本文か実装を変えたが台帳を更新していない | 差分を読み直し、`python3 scripts/check-docs.py --sync` で日付とハッシュを更新（規約 13） |
+| `changed after verification` / `implementation changed since verification` | 本文か実装を変えたが台帳を更新していない | 差分を読み直し、`python3 scripts/checks/check-docs.py --sync` で日付とハッシュを更新（規約 13） |
 | `legacy project name … in prose` | 旧称が本文に残っている／頭文字を大文字にした | `ziggurats`（小文字）に直す。URL とチェックアウトのパス名だけ例外（規約 14） |
-| `embedded excerpt is not verbatim` / `generated tutorial pages are stale` | example を書き換えたが分岐ページを再生成していない | `python3 scripts/gen-framework-tutorials.py` を実行（規約 15） |
+| `embedded excerpt is not verbatim` / `generated tutorial pages are stale` | example を書き換えたが分岐ページを再生成していない | `python3 scripts/gen/gen-framework-tutorials.py` を実行（規約 15） |
 | `missing tutorial branch for 'react'` | カタログにライブラリを足したが日英のページが無い | 生成器を実行し、両方の索引に 1 行足す（規約 11・15） |
 | `missing '<!-- framework-picker -->'` | チュートリアルを足したが分岐の入口を置き忘れた | そのページに 1 行足す（規約 15） |
 | `doc-tests: 1 of 2 blocks failed` | 例が古い（＝API が変わった） | 例を直す。**直せないなら API の変更が意図通りか疑う** |

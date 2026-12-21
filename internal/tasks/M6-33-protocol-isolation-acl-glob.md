@@ -5,7 +5,7 @@
 - **Branch**: `feature/m6-33-protocol-isolation-acl-glob`
 - **Author**: M6-33 Builder
 - **Reviewer**: M6-33 Cross-Reviewer
-- **Scope**: `src/core/glob.zig`, `src/core/csp.zig`, `src/tauri/isolation.zig`, `src/tauri/js_bootstrap.zig`, `src/tauri/acl.zig`, `src/tauri/acl_scope.zig`, `src/tauri/acl_hardening_test.zig`, `src/tauri/protocol.zig`, `src/tauri/protocol_asset.zig`, `src/tauri/protocol_test.zig`, `scripts/file-size-baseline.json`, `internal/tasks/M6-33-protocol-isolation-acl-glob.md`
+- **Scope**: `src/core/glob.zig`, `src/core/csp.zig`, `src/tauri/isolation.zig`, `src/tauri/js_bootstrap.zig`, `src/tauri/acl.zig`, `src/tauri/acl_scope.zig`, `src/tauri/acl_hardening_test.zig`, `src/tauri/protocol.zig`, `src/tauri/protocol_asset.zig`, `src/tauri/protocol_test.zig`, `scripts/baselines/file-size.json`, `internal/tasks/M6-33-protocol-isolation-acl-glob.md`
 - **Upstream Reference**: `vendor/tauri/crates/tauri/src/ipc/`, `vendor/tauri/crates/tauri/src/protocol/`, `vendor/tauri/crates/tauri-utils/src/acl/`
 - **Next Step**: Final Cross-Review sign-off on `git diff` after addressing all 6 findings, then commit/push/PR into `--base develop`.
 
@@ -27,7 +27,7 @@
 
 - **完了したこと**:
   - Implemented all Issue #90 security & performance fixes across `glob.zig`, `csp.zig`, `isolation.zig`, `js_bootstrap.zig`, `acl.zig` (+ `acl_scope.zig`, `acl_hardening_test.zig`), and `protocol.zig` (+ `protocol_asset.zig`, `protocol_test.zig`).
-  - Retired both `src/tauri/acl.zig` and `src/tauri/protocol.zig` below the 800-line ceiling and ratcheted `scripts/file-size-baseline.json`.
+  - Retired both `src/tauri/acl.zig` and `src/tauri/protocol.zig` below the 800-line ceiling and ratcheted `scripts/baselines/file-size.json`.
   - Added targeted adversarial security & zero-allocation regression tests covering every vulnerability and perf issue in #90.
 - **作業中・直前の状態**:
   - Ready for independent Cross-Review (`Status: review`).

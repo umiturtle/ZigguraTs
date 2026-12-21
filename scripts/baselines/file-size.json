@@ -1,0 +1,7 @@
+{
+  "src/cli/main.zig": 1146,
+  "src/tauri/config_import.zig": 1001,
+  "src/tauri/fs/commands.zig": 969,
+  "src/tauri/tray/mod.zig": 895,
+  "src/webview/macos_shim.m": 1659
+}

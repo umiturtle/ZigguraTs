@@ -4,11 +4,11 @@
 - **Branch**: `arena/23e66c7e-z-ts`（main `94a94db` = PR #19 マージ後）
 - **Scope**: `examples/gallery/src/{main.zig,fw_assets.zig}`,
   `examples/gallery/build.zig`, `examples/gallery/src/web/fw/**`（9 デモの生成物）,
-  `examples/frameworks/**`（9 デモのソース）, `scripts/gen-framework-demos.mjs`,
-  `scripts/gen-framework-tutorials.py`, `src/docsite/frameworks.json`,
+  `examples/frameworks/**`（9 デモのソース）, `scripts/gen/gen-framework-demos.mjs`,
+  `scripts/gen/gen-framework-tutorials.py`, `src/docsite/frameworks.json`,
   `docs/learn/{ja,en}/tutorials/*`, `docs/INDEX{,.en}.md`,
   `examples/{gallery,frameworks}/README{,.en}.md`,
-  `docs/architecture/screenshot-parity.md`, `scripts/check-docs.py`, `scripts/doc-sync.json`
+  `docs/architecture/screenshot-parity.md`, `scripts/checks/check-docs.py`, `scripts/doc-sync.json`
 - **Upstream Reference**: [`../architecture/screenshot-parity.md`](../../architecture/screenshot-parity.md),
   [`../tasks/M5-20-framework-tutorial-variants.md`](M5-20-framework-tutorial-variants.md)
 - **Next Step**: PR #20 の再実行 CI（3 OS ＋ Cross-OS parity）を確認してマージ。
@@ -46,7 +46,7 @@
 
 - 既存のローカルカウンタは残す（FW ごとの流儀と画素一致の比較対象として必要）。Zig パネルは**別枠**。
 - 生成器を 1 箇所直して 9 個すべてを再ビルドする（コミット済み静的出力を手で継ぎ接ぎしない）。
-  `node scripts/gen-framework-demos.mjs [name]` は npm registry 到達済みで 8 秒/個程度。
+  `node scripts/gen/gen-framework-demos.mjs [name]` は npm registry 到達済みで 8 秒/個程度。
 - 規約 16 で「9 つの `index.html` に Zig パネルがある」「Gallery が 3 コマンドを実装している」を機械検査し、
   デモだけ直してホストを忘れる／その逆を防ぐ。
 - `learn_path.steps` の 5 ステップ・95 分は不変（分岐は代替の道のまま）。
@@ -62,12 +62,12 @@
   失敗時は `js_bootstrap` の `__ztsPostMessage` フォールバックを `onMessage` で受け、
   `evalJs` で `__TAURI_INTERNALS__.runCallback` を呼ぶ。WebKitGTK が独自スキーム POST を
   拒否しても同じ 3 コマンドに到達する。
-- `manifest.json` の 9 件に `zig_online` を追加。`scripts/verify-screenshots.mjs --require-zig` を
+- `manifest.json` の 9 件に `zig_online` を追加。`scripts/ci/verify-screenshots.mjs --require-zig` を
   3 OS の CI と `ci-parity` の再検証に付けた。
 - `ready_script` の計測セレクタに `.zigbar` 一式を追加し、3 OS の layout 指紋が新しいパネルも
   比較するようにした。`zig_count` はパターンごとに 0 へ戻す。
 - `docs/learn/{ja,en}/tutorials/counter-*.md` の 18 本＋ chooser 2 本は
-  `python3 scripts/gen-framework-tutorials.py` で再生成（付録「Zig が動いているかを画面で確かめる」）。
+  `python3 scripts/gen/gen-framework-tutorials.py` で再生成（付録「Zig が動いているかを画面で確かめる」）。
   `scripts/doc-sync.json` は `--sync --date 2026-10-21` で更新。
 
 ## 5. CI 1 回目で判明した競合と対策（run 42777574746）

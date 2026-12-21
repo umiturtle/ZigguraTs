@@ -17,7 +17,7 @@
 - [x] Agora v0.2.0 の共有プリミティブを採用し、重複していたコア実装を整理
 - [x] Zig 0.17.1 に更新し、コード・ビルド定義・開発用ツールを新しい API に対応
 - [x] ドキュメント同期台帳の Zig バージョンを `0.17.1` に更新
-- [x] `./zigw quick-test` / `./zigw doctest` / `python3 scripts/check-docs.py` / `python3 scripts/check-os-boundary.py` / `bash scripts/gitflow.sh --self-test` を実行
+- [x] `./zigw quick-test` / `./zigw doctest` / `python3 scripts/checks/check-docs.py` / `python3 scripts/checks/check-os-boundary.py` / `bash scripts/gitflow.sh --self-test` を実行
 - [x] 指定された `./zigw fmt --check` / `./zigw build docs --summary all`（`api_undoc=0`）/ Windows クロスビルドを確認
 - [ ] GitHub Actions（Linux Xvfb / macOS / Windows）でのグリーン確認
 

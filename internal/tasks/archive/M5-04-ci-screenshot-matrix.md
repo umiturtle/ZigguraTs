@@ -2,7 +2,7 @@
 
 - **Status**: `done`（3 OS CI グリーン: Run `#40526416028`）
 - **Branch**: `arena/16ce0c2f-z-ts`
-- **Scope**: `src/webview/{types,mod,mock,linux,macos,macos_shim.m,windows,webview2_com,c_api,png}.zig`, `include/zts_webview.h`, `examples/gallery/`, `scripts/verify-screenshots.mjs`, `build.zig`, `.github/workflows/ci.yml`, `docs/tasks/M5-04-ci-screenshot-matrix.md`, `docs/decisions/0009-*.md`, `docs/architecture/zts-webview-backends.md`, `docs/environment/github-actions.md`, `docs/INDEX.md`, `docs/roadmap/m2-m5-platform-and-ecosystem.md`
+- **Scope**: `src/webview/{types,mod,mock,linux,macos,macos_shim.m,windows,webview2_com,c_api,png}.zig`, `include/zts_webview.h`, `examples/gallery/`, `scripts/ci/verify-screenshots.mjs`, `build.zig`, `.github/workflows/ci.yml`, `docs/tasks/M5-04-ci-screenshot-matrix.md`, `docs/decisions/0009-*.md`, `docs/architecture/zts-webview-backends.md`, `docs/environment/github-actions.md`, `docs/INDEX.md`, `docs/roadmap/m2-m5-platform-and-ecosystem.md`
 - **Upstream Reference**: `vendor/wry/src/webview2/mod.rs`（`CapturePreview` 相当の扱いがないことの確認）, `vendor/tao/`, WebKit2GTK `WebKitWebView.h`（`webkit_web_view_get_snapshot`）, `WKWebView.takeSnapshotWithConfiguration:completionHandler:`, `ICoreWebView2::CapturePreview`
 - **Next Step**: なし（完了）。後続は `M4-01` / `M4-02`、または CI 実行時間の短縮が必要になった時点でギャラリーを 1 ジョブに統合する。
 
@@ -23,13 +23,13 @@
   - パターン: `hero-light` / `dashboard-dark` / `typography-cjk` / `scroll-offset` / `hidpi-2x` / `small-viewport` / `wide-viewport` / `js-roundtrip`（`tauri://` スキームへの fetch 往復で DOM が変わる）
   - `zig build screenshots -Dshot-dir=<dir>` で実行、`OK gallery <n> patterns=<n> dir=<dir>` マーカー出力、`SKIP gallery …` は exit 0
   - 各 PNG と一緒に `manifest.json`（パターン名・寸法・期待輝度・SHA-256）を出力する
-- [x] `scripts/verify-screenshots.mjs`（Node 22・依存ゼロ）: PNG を `zlib` でデコードし、寸法一致・非空白（ユニーク色数 / 輝度レンジ）・パターン間の差分・マニフェスト整合を検証して `OK screenshots …` を出力
+- [x] `scripts/ci/verify-screenshots.mjs`（Node 22・依存ゼロ）: PNG を `zlib` でデコードし、寸法一致・非空白（ユニーク色数 / 輝度レンジ）・パターン間の差分・マニフェスト整合を検証して `OK screenshots …` を出力
 - [x] CI のテスト項目を追加する
   - 3 OS すべてで gallery を実行し、PNG を `actions/upload-artifact@v4` で保存（`screenshots-<os>`）
   - `verify-screenshots.mjs` を **ゲート** にする（マーカー必須・失敗時 exit 1）
   - Linux は追加で headless Chrome による Live Preview / SSG `dist/` のブラウザ描画スクリーンショットも取得
   - 既存の M3-01 / M3-02 / M3-03 マーカーゲートは維持
-- [x] `./zigw fmt --check` / `./zigw quick-test` / `./zigw build test` / `python3 scripts/check-docs.py` のパス
+- [x] `./zigw fmt --check` / `./zigw quick-test` / `./zigw build test` / `python3 scripts/checks/check-docs.py` のパス
 - [x] 3 OS GitHub Actions でグリーン（キャプチャのマーカーが各 OS で実走していること）
 
 ---
@@ -55,9 +55,9 @@
   - `windows.zig` + `webview2_com.zig`: `CapturePreview` + `SHCreateMemStream` +
     `ICoreWebView2CapturePreviewCompletedHandler`
   - `c_api.zig` + `include/zts_webview.h` §4: `zts_webview_window_capture` /
-    `zts_webview_capture_take` / `zts_webview_capture_free`、`tests/webview/verify_c_abi.c` に往復検証
+    `zts_webview_capture_take` / `zts_webview_capture_free`、`tests/integration/verify_c_abi.c` に往復検証
   - `examples/gallery/`（独立パッケージ・8 パターン・`manifest.json`・`--require-native`）
-  - `scripts/verify-screenshots.mjs`（依存ゼロの PNG デコーダ + コンタクトシート）
+  - `scripts/ci/verify-screenshots.mjs`（依存ゼロの PNG デコーダ + コンタクトシート）
   - `.github/workflows/ci.yml`: 3 OS に gallery / マーカーゲート / artifact、Linux にブラウザ撮影
   - ドキュメント: `docs/decisions/0009-*.md`、`docs/architecture/zts-webview-backends.md`、
     `docs/environment/github-actions.md`、`docs/INDEX.md`、本ファイル、`examples/gallery/README.md`

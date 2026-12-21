@@ -38,7 +38,7 @@
     4. `src/docsite/assets/site.js`: `safeNavHref` で `/\` / `\/` および `file://` 下の非空 `resolved.hostname` を拒否。
   - 検証結果:
     - `bash scripts/gate.sh`: `ALL GATES PASSED`（`[1/8]`〜`[8/8]` 全通過、全変更ファイル <= 800 行、`runtime.zig` 781 行）
-    - `python3 scripts/check-os-boundary.py --strict`: `OK os-boundary findings=0 known=0`
+    - `python3 scripts/checks/check-os-boundary.py --strict`: `OK os-boundary findings=0 known=0`
     - `./zigw build docs`: `OK docsite pages=270 links=1493 ... errors=198`（`zig-out/docs/404.html` の `<kbd>/</kbd>` 出力確認済み）
     - `./zigw build test`: 通過（`wasm32-freestanding` ビルド、`zts_wasm_*` エクスポート確認、Node.js Tauri v2 Wasm E2E `OK wasm checks=72 streamed=8 once=1 listen=2`）
     - Node.js 動作検証: `site.js`（`safeNavHref`, `file://` UNC/ホスト拒否, `escapeHtml`）および `js_bootstrap.zig`（`convertFileSrc`, `checkedWasmSlice`, 150 KiB `getRandomValues`, 構造化 `dispatchHostScript`, 実 `origin` 伝播）通過

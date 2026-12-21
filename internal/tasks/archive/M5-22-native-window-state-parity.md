@@ -4,9 +4,9 @@
 - **Branch**: `arena/3ebd6625-z-ts`（main `f345741` = PR #20 マージ後）
 - **Scope**: `src/core/host.zig`, `src/webview/{types,mod,linux,macos,windows,mock,c_api}.zig`,
   `src/webview/macos_shim.m`, `src/webview/gtk_bindings.zig`, `src/webview_host.zig`,
-  `src/app_runtime.zig`, `src/tauri/{window,event}.zig`, `tests/tauri/*`,
+  `src/app_runtime.zig`, `src/tauri/{window,event}.zig`, `tests/e2e/tauri/*`,
   `docs/architecture/*`, `docs/learn/{ja,en}/guides/plugins.md`,
-  `docs/reference/tauri-usage{,.en}.md`, `scripts/check-docs.py`, `scripts/doc-sync.json`
+  `docs/reference/tauri-usage{,.en}.md`, `scripts/checks/check-docs.py`, `scripts/doc-sync.json`
 - **Upstream Reference**: [`M5-19-tauri-gap-implementation.md`](M5-19-tauri-gap-implementation.md)
   （P1 #8 / #10 の到達点）、[`../../architecture/zts-webview-backends.md`](../../architecture/zts-webview-backends.md)
 - **Next Step**: 完了。PR [#21](https://github.com/umiturtle/Z-Ts/pull/21) のマージ待ち。
@@ -48,7 +48,7 @@
 | ① | `zts_webview` | `types.WindowStateEvent` + `WindowStateHandler` を追加し `Engine.setWindowStateHandler()` で登録。3 OS のネイティブイベント（GTK `window-state-event` / configure、Cocoa delegate、Win32 `WM_SIZE` / `WM_ACTIVATE`）→ `Engine` → `DesktopRuntime` → `WindowRegistry.applyNativeState()`。`is_*` が実状態を返すようになり、`tauri://resize` 等もネイティブ起点で出る |
 | ② | `core.Host` | `applyWindowExtras(win, snapshot)` を 1 メソッド追加。スナップショットは所有権なしのスカラ構造体（`zts_core` 側に定義し依存方向を守る）。`applyExtras` が `t.host` を呼んでからレジストリ更新。3 OS + Mock が同じ契約で受け取り、OS で適用可能な項目を反映 |
 | ③ | `createWindow` | `WindowConfig` の未読フィールドを 3 OS の `createWindow` で適用。`maximized` / `center` / `focus` / `skipTaskbar` / `alwaysOnBottom` / `contentProtected` などをウィンドウ生成直後に `setMaximized` / `setPosition` / `setFocus` / `setAlwaysOnBottom` 等へ渡す |
-| ④ | E2E | `tests/tauri/src/e2e_suite.ts` に `minimize` / `unminimize` / `setFullscreen` / `is*` の往復を追加。`HeadlessMock` の `simulateWindowStateEvent` で ① を単体テスト |
+| ④ | E2E | `tests/e2e/tauri/src/e2e_suite.ts` に `minimize` / `unminimize` / `setFullscreen` / `is*` の往復を追加。`HeadlessMock` の `simulateWindowStateEvent` で ① を単体テスト |
 
 ## Current State / Next Step
 

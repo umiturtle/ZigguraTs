@@ -20,7 +20,7 @@
 - [x] `build.zig` の `linkWebviewNativeDeps` から未使用の `b_inner` を削除し、`zts_webview` 本体もこれを使ってリンクライブラリ一覧を 1 箇所に集約
 - [x] `./zigw quick-test` に `src/build_tools/assets.zig` を追加
 - [x] `.github/ISSUE_TEMPLATE/`（`config.yml` / `task.yml` / `bug_report.yml`）と PR テンプレートの Issue リンク・Author/Reviewer 欄
-- [x] `./zigw quick-test` / `python3 scripts/check-docs.py` / `python3 scripts/check-os-boundary.py` / `bash scripts/gitflow.sh --self-test` / `./zigw fmt --check` がパス
+- [x] `./zigw quick-test` / `python3 scripts/checks/check-docs.py` / `python3 scripts/checks/check-os-boundary.py` / `bash scripts/gitflow.sh --self-test` / `./zigw fmt --check` がパス
 - [ ] GitHub Actions（Linux Xvfb / macOS / Windows）でのグリーン確認
 
 ---

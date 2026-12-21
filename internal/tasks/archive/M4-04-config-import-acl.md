@@ -3,7 +3,7 @@
 - **Status**: `done`
 - **Branch**: `arena/16ce0c2f-z-ts`
 - **Scope**: `src/tauri/config_import.zig`, `src/tauri/acl.zig`, `src/tauri/mod.zig`,
-  `tests/tauri/`, `docs/architecture/tauri-config-import-acl.md`,
+  `tests/e2e/tauri/`, `docs/architecture/tauri-config-import-acl.md`,
   `docs/decisions/0014-config-import-and-acl.md`, `docs/INDEX.md`,
   `docs/roadmap/m2-m5-platform-and-ecosystem.md`, 本ファイル
 - **Upstream Reference**: `tauri` v2.12.4 `crates/tauri-utils/src/config.rs`（`Config` / `AppConfig` /

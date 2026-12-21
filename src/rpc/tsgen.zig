@@ -860,7 +860,7 @@ test "tsgen passes real `tsc --noEmit --strict --exactOptionalPropertyTypes --er
 
     const verify_src = try std.Io.Dir.cwd().readFileAlloc(
         testing.io,
-        "tests/tsgen/verify_client.ts",
+        "tests/e2e/tsgen/verify_client.ts",
         testing.allocator,
         .unlimited,
     );

@@ -15,7 +15,7 @@
 
 - [ ] 設計メモ / API 仕様の整理
 - [ ] 単体テスト（正常系・異常系・境界値・リーク検査 `std.testing.allocator`）の作成とパス
-- [ ] `./zigw build test` および `python3 scripts/check-docs.py` のパス
+- [ ] `./zigw build test` および `python3 scripts/checks/check-docs.py` のパス
 - [ ] 必要な場合 GitHub Actions（Linux Xvfb / macOS / Windows）でのグリーン確認
 
 ---

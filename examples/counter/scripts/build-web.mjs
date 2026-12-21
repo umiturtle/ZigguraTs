@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Z-Ts Counter ショーケース (`M2-02`) のフロントエンドビルダー。
 //
-// 1. `tests/tauri/node_modules/@tauri-apps/api` が無ければ `npm ci --prefix tests/tauri`
+// 1. `tests/e2e/tauri/node_modules/@tauri-apps/api` が無ければ `npm ci --prefix tests/e2e/tauri`
 //    （既存 E2E スイートと同じ依存を共有し、追加インストールを発生させない）。
 // 2. `web/main.ts` を `tsc --noEmit`（strict）で型検査。
 // 3. esbuild で `@tauri-apps/api` v2 ごと IIFE バンドルし、`index.html` / `styles.css` と共に
@@ -17,7 +17,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const exampleDir = path.resolve(scriptDir, "..");
 const repoRoot = path.resolve(exampleDir, "..", "..");
-const tauriDir = path.join(repoRoot, "tests", "tauri");
+const tauriDir = path.join(repoRoot, "tests", "e2e", "tauri");
 
 if (process.argv[2] === undefined) {
   console.error("Usage: node scripts/build-web.mjs <out_dir>");
@@ -26,7 +26,7 @@ if (process.argv[2] === undefined) {
 const outDir = path.resolve(process.argv[2]);
 const nodeModules = path.join(tauriDir, "node_modules");
 
-// 1. 依存（`tests/tauri` と共有）
+// 1. 依存（`tests/e2e/tauri` と共有）
 const apiPkgJson = path.join(nodeModules, "@tauri-apps", "api", "package.json");
 if (!fs.existsSync(apiPkgJson)) {
   const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";

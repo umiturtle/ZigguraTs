@@ -42,7 +42,7 @@ invoke("setStep", {step:5}) →       Counter.set_step(&state, .{ .step = 5 })
 ### 動く最小例（このブロックは CI がコンパイルします）
 
 上の図の `…` を埋めた完全版です。情報文字列に `zig check` を持つコードブロックは
-[`scripts/doc-tests.py`](../../../../scripts/doc-tests.py) が実際に `zig build-obj` に通すので、
+[`scripts/checks/doc-tests.py`](../../../../scripts/checks/doc-tests.py) が実際に `zig build-obj` に通すので、
 API の名前が変わればこのページが赤くなります。
 
 ```zig check

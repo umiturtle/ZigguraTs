@@ -31,7 +31,7 @@
 - [x] 主要 API の `///` カバレッジを引き上げ、生成ページに「未文書宣言」の一覧を出す
       （公開宣言 **455 件 = 100%**、型メンバ **1,477/1,477 = 100%**。ページ上に未文書表示はゼロ。
       ネイティブ FFI は内部扱いのため分母から除外）
-- [x] `./zigw quick-test` / `./zigw build docs` / `python3 scripts/check-docs.py` が通る
+- [x] `./zigw quick-test` / `./zigw build docs` / `python3 scripts/checks/check-docs.py` が通る
 - [x] **追加**: 読者向け / 内部向けの層分け（`docs/learn/ja/guides/index.md`）と API の公開・内部分離
       （`Audience`）— 学習中に FFI 宣言へ暴露されない
 

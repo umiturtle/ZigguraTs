@@ -50,7 +50,7 @@ Pure Zig で再実装する：
 
 ### 2.2 COM vtable はビルド時生成ではなく「生成スクリプト + コミット済み `.zig`」
 
-`scripts/gen-webview2-com.py` が `WebView2.h` の宣言順を正規表現で読み、
+`scripts/gen/gen-webview2-com.py` が `WebView2.h` の宣言順を正規表現で読み、
 `src/webview/webview2_com.zig`（16 インターフェース、505 行）を出力する。
 
 - **生成物はコミットする**（ビルド時に Python も SDK も要求しない＝コールドスタート 0 秒）。

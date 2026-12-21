@@ -3,7 +3,7 @@
 - **Status**: `done`（2026-10-29 / CI run [`40841158959`](https://github.com/umiturtle/Z-Ts/actions/runs/40841158959) 4/4 green）
 - **Branch**: `arena/16ce0c2f-z-ts`
 - **Scope**: `src/build_tools/`（新規）, `build.zig`, `examples/counter/{build.zig,src/bindings_schema.zig,web/bindings.gen.ts}`,
-  `tests/ssg/embedded_consumer.zig`, `.github/workflows/ci.yml`,
+  `tests/e2e/ssg/embedded_consumer.zig`, `.github/workflows/ci.yml`,
   `docs/architecture/build-tools.md`（新規）, `docs/decisions/0017-build-tools.md`（新規）,
   `docs/roadmap/m2-m5-platform-and-ecosystem.md`, `docs/INDEX.md`, 本ファイル
 - **Upstream Reference**: `vendor/tauri/crates/tauri-build/src/lib.rs`（`tauri_build::build()` /
@@ -130,8 +130,8 @@ test_step.dependOn(check.step);
 | `./zigw build test -Dgtk=false` | **48/48**（`src/build_tools/assets.zig` 7 テスト含む） |
 | `./zigw build test -Dgtk=true` | **50/50** |
 | `./zigw fmt --check src/ tests/ examples/ build.zig` | exit 0 |
-| `python3 scripts/check-docs.py` | `OK (60)` |
-| エンベッダ単体実行（`tests/ssg/fixtures/site`） | `OK build-tools embed files=3 raw=451 gzip=2 csp=0 gz=328` |
+| `python3 scripts/checks/check-docs.py` | `OK (60)` |
+| エンベッダ単体実行（`tests/e2e/ssg/fixtures/site`） | `OK build-tools embed files=3 raw=451 gzip=2 csp=0 gz=328` |
 | `examples/counter` の埋め込み | `OK build-tools embed files=3 raw=17717 gzip=3 csp=0 gz=5461` |
 
 **CI**（run `40841158959` @ `cc9ca18`）: Linux / macOS / Windows / Cross-OS parity の **4/4 green**。

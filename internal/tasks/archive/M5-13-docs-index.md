@@ -2,7 +2,7 @@
 
 - **Status**: `done`
 - **Branch**: `arena/a52b9ce6-z-ts`
-- **Scope**: `docs/INDEX.md`, `docs/contributing/repository-map.md`（新規）, `README.md`, `docs/learn/{ja,en}/{index,concepts/index,tutorials/index}.md`, `docs/glossary.md`, `scripts/check-docs.py`, `src/docsite/{main,learn_path}.zig`
+- **Scope**: `docs/INDEX.md`, `docs/contributing/repository-map.md`（新規）, `README.md`, `docs/learn/{ja,en}/{index,concepts/index,tutorials/index}.md`, `docs/glossary.md`, `scripts/checks/check-docs.py`, `src/docsite/{main,learn_path}.zig`
 - **Upstream Reference**: Kubernetes の索引ページ（用途別ブロック + 全量は別ページ）／ [docs-as-a-product.md](../../architecture/docs-as-a-product.md) P23（道順は 1 本）
 - **Next Step**: なし（完了）。新しいページを足すときは `docs/INDEX.md` の該当グループに 1 行
   （規約 11 が忘れを落とす）。

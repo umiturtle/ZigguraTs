@@ -7,7 +7,7 @@
 ## M2：4 モード同型実証 & 双方向 SSG / WebAssembly パイプライン（Wave 3）
 
 ### `M2-01`：双方向 SSG パイプライン（`zts_ssg` / `embedFrontendDir`）& `WasmHost` 4 モード同型実証
-- **専有スコープ**: `src/wasm/`, `src/ssg/`, `src/root.zig`, `build.zig`, `tests/ssg/`, `docs/decisions/0005-isomorphic-ssg-and-wasm-pipeline.md`
+- **専有スコープ**: `src/wasm/`, `src/ssg/`, `src/root.zig`, `build.zig`, `tests/e2e/ssg/`, `docs/decisions/0005-isomorphic-ssg-and-wasm-pipeline.md`
 - **内容**:
   1. **Inbound SSG（フロントエンド静的ビルド成果物の自動取り込み）**:
      - `build.zig` 公開ヘルパー `embedFrontendDir` と Pure Zig スキャナ `src/ssg/embed_dir_main.zig` により、Astro / Next.js（`output: 'export'`）/ Vite 等の出力ディレクトリ（`out/`・`dist/`）を再帰走査し、OS 非依存の決定論的ソート済み `@embedFile` `zts_web.Assets` モジュールを自動生成する。
@@ -55,8 +55,8 @@
 - **実装**: [`../decisions/0007-windows-win32-webview2.md`](../decisions/0007-windows-win32-webview2.md) /
   [`../tasks/archive/M3-02-windows-webview2.md`](../tasks/archive/M3-02-windows-webview2.md)
   （`WebView2Loader.dll` 非同梱・レジストリから `EmbeddedBrowserWebView.dll` を直接ロード。COM vtable は
-  `scripts/gen-webview2-com.py` が `WebView2.h` から生成し 17 IF / 217 スロットを `@sizeOf` で断言。
-  E2E は **standalone exe** `tests/webview/windows_e2e.zig` で、WebView2 `155.0.4283.62` 上
+  `scripts/gen/gen-webview2-com.py` が `WebView2.h` から生成し 17 IF / 217 スロットを `@sizeOf` で断言。
+  E2E は **standalone exe** `tests/e2e/webview/windows_e2e.zig` で、WebView2 `155.0.4283.62` 上
   `OK windows-wv2 checks=19 runtime=155.0.4283.62 preflights=1 dpr=1.00 single-exe=1`。）
 
 ### `M3-03`：既存親ウィンドウ埋め込み（Overlay Mode）& C ABI 他言語実証
@@ -133,13 +133,13 @@
      - ⑥ IPC レイテンシ（小 JSON 10,000 往復）& バイナリスループット（64MB Raw 転送）
 
 ### `M5-04`（追加タスク）：CI テスト項目の拡張 & 3-OS スクリーンショット回帰ギャラリー
-- **専有スコープ**: `src/webview/{types,mod,mock,linux,macos,macos_shim.m,windows,webview2_com,c_api,png}.zig`, `include/zts_webview.h`, `examples/gallery/`, `scripts/verify-screenshots.mjs`, `.github/workflows/ci.yml`
+- **専有スコープ**: `src/webview/{types,mod,mock,linux,macos,macos_shim.m,windows,webview2_com,c_api,png}.zig`, `include/zts_webview.h`, `examples/gallery/`, `scripts/ci/verify-screenshots.mjs`, `.github/workflows/ci.yml`
 - **タスクファイル**: [`../tasks/archive/M5-04-ci-screenshot-matrix.md`](../tasks/archive/M5-04-ci-screenshot-matrix.md) / **設計判断**: [`../decisions/0009-screenshot-capture-and-ci-gallery.md`](../decisions/0009-screenshot-capture-and-ci-gallery.md)
 - **内容**:
   1. `zts_webview` に poll 駆動のスクリーンショット API（`captureWindow` / `takeCapture`、PNG 固定）を追加。GTK は `webkit_web_view_get_snapshot`、Cocoa は `takeSnapshotWithConfiguration:`、WebView2 は `CapturePreview`、Mock は決定的な合成 PNG。
   2. C ABI に `zts_webview_window_capture` / `zts_webview_capture_take` / `zts_webview_capture_free` と `zts_capture_t` を追加（所有権は呼び出し側へ移動）。
   3. `examples/gallery` が 8 パターン（light / dark / CJK / scroll / JS 往復 / HiDPI / wide / compact）を撮り、`manifest.json`（実ビューポート・バイト数・メッセージ数・SHA-256）を書く。
-  4. `scripts/verify-screenshots.mjs` が依存ゼロで PNG を展開し、寸法・非空白（ユニーク色数 / 輝度レンジ）・テーマ別平均輝度・中心画素・manifest 整合を検証。`index.html` のコンタクトシートも生成。
+  4. `scripts/ci/verify-screenshots.mjs` が依存ゼロで PNG を展開し、寸法・非空白（ユニーク色数 / 輝度レンジ）・テーマ別平均輝度・中心画素・manifest 整合を検証。`index.html` のコンタクトシートも生成。
   5. CI 3 OS に「gallery 実行 → マーカーゲート → artifact 保存（`screenshots-<os>`）」を追加。Linux はさらに Live Preview（`counter-live`）と SSG `dist/` を headless Chrome で撮影。
 - **完了条件（DoD）**: 3 OS の CI で `OK gallery host=<gtk3|cocoa|win32> patterns=8 captured=8` と `OK screenshots …` が出ること。`--require-native` により mock フォールバックは失敗扱い。
 

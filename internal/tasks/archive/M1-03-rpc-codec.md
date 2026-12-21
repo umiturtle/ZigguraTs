@@ -24,7 +24,7 @@
   - `f32`/`f64` の `isFinite` 検査（`NaN`/`Inf`・指数オーバーフロー `1e500` 混入防止）
   - `union(enum)` の 4 表現モード（デフォルト `.internal` = `{ "kind": "tag", ... }`, `.adjacent` = `{ "kind": "tag", "value": ... }`, `.external` = `{ "tag": ... }`, `.untagged`）
 - [x] [`docs/architecture/web-zig-boundary.md`](../../architecture/web-zig-boundary.md) の境界ケース（片割れサロゲート、非 UTF-8 パス往復、`Patch(T)` 3 状態、53-bit 境界、`NaN` 拒否、Discriminated Union、ハイフン識別子、ゼロコピー文字列、HTML-Safe JSON、`checkAllAllocationFailures`）のラウンドトリップ単体テスト通過（全 29 テスト通過、リーク 0 バイト）
-- [x] `python3 scripts/check-docs.py` および `./zigw fmt --check` パス
+- [x] `python3 scripts/checks/check-docs.py` および `./zigw fmt --check` パス
 
 ---
 

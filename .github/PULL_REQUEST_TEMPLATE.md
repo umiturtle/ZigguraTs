@@ -33,9 +33,9 @@ Branch names, bases, issue links, and release/hotfix versions are validated by `
 ## Checks
 
 - [ ] `./zigw quick-test`
-- [ ] `python3 scripts/check-docs.py`
-- [ ] `python3 scripts/check-file-sizes.py`
-- [ ] `python3 scripts/check-os-boundary.py --strict`
-- [ ] `./zigw fmt --check src/ tests/ examples/ build.zig build.zig.zon examples/counter/build.zig.zon`
+- [ ] `python3 scripts/checks/check-docs.py`
+- [ ] `python3 scripts/checks/check-file-sizes.py`
+- [ ] `python3 scripts/checks/check-os-boundary.py --strict`
+- [ ] `./zigw fmt --check src/ build/ tests/ examples/ build.zig build.zig.zon examples/counter/build.zig.zon`
 - [ ] `bash scripts/gitflow.sh --self-test && bash scripts/release.sh --self-test`
 - [ ] 3 OS CI green

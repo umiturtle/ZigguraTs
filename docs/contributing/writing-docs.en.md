@@ -3,7 +3,7 @@
 > **Audience**: anyone adding or editing a documentation page.
 > **Time**: 10 minutes once, then just the rule you tripped.
 
-The rules below are cheap regex checks in [`../../scripts/check-docs.py`](../../scripts/check-docs.py),
+The rules below are cheap regex checks in [`../../scripts/checks/check-docs.py`](../../scripts/checks/check-docs.py),
 run in CI on every push and locally by `./zigw docs-check`. They exist because prose drifts: a flag
 gets renamed, a page is added in one language, an example stops compiling. Each rule is a guard
 against one specific kind of drift.
@@ -114,7 +114,7 @@ two step tables, and checks that `GroupKey.order()` has not become language-depe
 examples plus plain JavaScript) live in `src/docsite/frameworks.json` and nowhere else. A page with
 `<!-- framework-picker -->` gets the bilingual chooser table; `src/docsite/assets/site.js` upgrades
 that table to a `<select>` when JavaScript is on (with it off, the ten links still work).
-`python3 scripts/gen-framework-tutorials.py` writes the nine per-library tutorials from the real
+`python3 scripts/gen/gen-framework-tutorials.py` writes the nine per-library tutorials from the real
 example sources — never copy framework code into prose by hand. Rule 15 verifies
 catalog ↔ example directory ↔ both translations ↔ embedded snippet ↔ generated page freshness, so
 editing an example without regenerating turns CI red. A branch is an **alternative route, not an
@@ -149,8 +149,8 @@ changes, the hash check tells you to update its rewrite date. The two languages 
 one cannot be silently left behind.
 
 ```bash
-python3 scripts/check-docs.py             # check (fails on drift)
-python3 scripts/check-docs.py --sync      # re-verify: refresh hashes, dates and the ledger view
+python3 scripts/checks/check-docs.py             # check (fails on drift)
+python3 scripts/checks/check-docs.py --sync      # re-verify: refresh hashes, dates and the ledger view
 ```
 
 **Internal documents (ADRs, design notes, task sheets, environment notes) are Japanese-only** — they
@@ -188,7 +188,7 @@ be regenerated together with the generator when the repository is renamed.
 | `GroupKey.order() takes a language` | the menu was split again | one `order()` for both languages |
 | `missing English counterpart` / `hash mismatch` | half a pair edited, or implementation changed | add the mirror and run `check-docs.py --sync` (rule 13) |
 | `legacy project name … in prose` | the old name survived, or was capitalised | write `ziggurats` (lowercase); only URLs and checkout paths are exempt (rule 14) |
-| `embedded excerpt is not verbatim` / `generated tutorial pages are stale` | an example changed but its branch was not regenerated | run `python3 scripts/gen-framework-tutorials.py` (rule 15) |
+| `embedded excerpt is not verbatim` / `generated tutorial pages are stale` | an example changed but its branch was not regenerated | run `python3 scripts/gen/gen-framework-tutorials.py` (rule 15) |
 | `missing tutorial branch for 'react'` / `missing '<!-- framework-picker -->'` | a library or tutorial was added without its branch | regenerate, add one row to each index (rules 11, 15) |
 | `doc-tests: 1 of 2 blocks failed` | example is stale | fix the example — or question the API change |
 

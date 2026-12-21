@@ -14,7 +14,7 @@
 bash scripts/status.sh          # ブランチ・並列エージェント・直近 CI を一望
 ./zigw quick-test               # 単体テスト（ツールチェーン確認を兼ねる）
 ./zigw fmt --check src/ tests/ build.zig
-python3 scripts/check-docs.py   # ドキュメント構造・リンク
+python3 scripts/checks/check-docs.py   # ドキュメント構造・リンク
 ```
 
 3 つとも通れば、少なくとも「壊れているのは自分の変更」です。
@@ -39,7 +39,7 @@ export HTTPS_PROXY=http://…   # 必要なら
 ### `quick-test` / `doctest` が `agora_core` を見つけられない
 
 `zts_foundation` は Agora v0.2.0（`build.zig.zon` で固定）を再エクスポートしています。`./zigw quick-test`
-と `scripts/doc-tests.py` は `$AGORA_ROOT` → 隣接チェックアウト `../Agora` → Zig パッケージキャッシュ
+と `scripts/checks/doc-tests.py` は `$AGORA_ROOT` → 隣接チェックアウト `../Agora` → Zig パッケージキャッシュ
 （無ければ `zig fetch`）の順で探します。オフライン環境では `AGORA_ROOT` に Agora v0.2.0 のチェックアウトを指定してください。
 
 ### `zig build` が異様に遅い（コールドで 90 秒以上）
@@ -119,7 +119,7 @@ use this value: 0xe244585b08949903
 ### Linux で文字が豆腐になる / OS ごとに表示が違う
 
 同梱フォント（`ZTS Sans` / `ZTS Mono`）を使っているか確認してください。システムフォントを
-参照すると Linux だけ字形が変わります。`node scripts/check-font-coverage.mjs` が
+参照すると Linux だけ字形が変わります。`node scripts/checks/check-font-coverage.mjs` が
 「使っている文字が全部フォントに入っているか」を検証します。
 
 ### スクリーンショットが真っ黒 / 取得できない
@@ -164,7 +164,7 @@ blob URL に差し替わります。
 
 規約 11・13 です。前者は英語版 `*.en.md` の書き忘れ（日英両方の索引にも 1 行必要）、
 後者は本文か実装を変えたのに[同期台帳](doc-sync.md)を更新していないことを意味します。
-差分を読み直してから `python3 scripts/check-docs.py --sync` を実行してください。台帳は
+差分を読み直してから `python3 scripts/checks/check-docs.py --sync` を実行してください。台帳は
 「いつ最終書き換えか」「どのバージョンまで実装と無矛盾を確認したか」を記録しています。
 
 ### 検索が 0 件になる
@@ -211,7 +211,7 @@ Settings → Pages → Build and deployment → Source を **GitHub Actions** �
 ログは外部ホストへリダイレクトされます。代わりに:
 
 ```bash
-bash scripts/ci-logs.sh <run_id>     # Check Run API 経由で Step Summary を取得
+bash scripts/ci/ci-logs.sh <run_id>     # Check Run API 経由で Step Summary を取得
 ```
 
 ### Windows だけ `error.Unexpected NTSTATUS=0xc000000d` でテストが落ちる
@@ -242,4 +242,4 @@ Winsock が「そのソケットには無効な操作」と判断した、とい
 - リポジトリの操作全般: [`README.md`](README.md)
 - アプリ作者向けのトラブル: [`../learn/ja/guides/troubleshooting.md`](../learn/ja/guides/troubleshooting.md)
 - 使い方の全体像: [チュートリアル（3 本）](../learn/ja/tutorials/index.md)
-- ログの取得: [`../../scripts/ci-logs.sh`](../../scripts/ci-logs.sh) / [`../../AGENTS.md`](../../AGENTS.md)
+- ログの取得: [`../../scripts/ci/ci-logs.sh`](../../scripts/ci/ci-logs.sh) / [`../../AGENTS.md`](../../AGENTS.md)

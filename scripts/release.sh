@@ -144,7 +144,7 @@ for path, content in json.loads(sys.stdin.read()).items():
     open(path, "w", encoding="utf-8").write(content)
 ' <<<"$staged_json"
 
-    python3 scripts/check-docs.py --sync
+    python3 scripts/checks/check-docs.py --sync
     verify_version "$ver"
     echo "OK prepared $branch (run ./zigw quick-test, review diff, commit, and open PR to main)"
 }

@@ -16,7 +16,7 @@
 - [x] Linux の文字化けを根絶する
   - システムフォント（Hiragino / Yu Gothic / Noto CJK / Ubuntu は皆無）に依存しない
   - `ZTS Sans` / `ZTS Serif` / `ZTS Mono` を **同梱 woff2** としてギャラリーが配信し、3 OS のブラウザが同一ファイルを描画する
-  - `node scripts/check-font-coverage.mjs` で「同梱フォントに無い文字」を CI で検出（= 豆腐の再発防止）
+  - `node scripts/checks/check-font-coverage.mjs` で「同梱フォントに無い文字」を CI で検出（= 豆腐の再発防止）
 - [x] 同一解像度で同一表示にする
   - スクロールバー幅（GTK オーバーレイ / Windows クラシック / macOS 自動非表示）の差を `::-webkit-scrollbar{width:0}` で消す
   - `font-synthesis:none` / `text-size-adjust:100%` / `font-display:block` で合成・再折り返しの差を消す
@@ -25,9 +25,9 @@
   - Angular / Solid / Svelte / SolidStart / Next.js / Nuxt / Astro / SvelteKit / React
   - 同一 DOM・同一 CSS・同一文言（違うのはフレームワーク名とバージョンのみ。それらは同一文字数にそろえる）
   - `examples/gallery/src/web/fw/<name>/` に静的出力を置き、ギャラリーが `tauri://localhost/fw/<name>/` から配信
-- [x] `scripts/compare-screenshots.mjs`（依存ゼロ）で 3 OS の成果物を突き合わせ、`OK parity hosts=… patterns=17 …` を出す
+- [x] `scripts/ci/compare-screenshots.mjs`（依存ゼロ）で 3 OS の成果物を突き合わせ、`OK parity hosts=… patterns=17 …` を出す
 - [x] CI に `ci-parity` ジョブ（`needs: [ci-linux, ci-macos, ci-windows]`）を追加し、3 artifact を 1 か所で比較
-- [x] `./zigw fmt --check` / `./zigw quick-test` / `./zigw build test` / `python3 scripts/check-docs.py` のパス
+- [x] `./zigw fmt --check` / `./zigw quick-test` / `./zigw build test` / `python3 scripts/checks/check-docs.py` のパス
 - [x] 3 OS + parity の 4 ジョブがグリーン
 
 ---
@@ -35,13 +35,13 @@
 ## 2. 現在の進捗チェックポイント（Context Reset 復元用）
 
 - **完了したこと**:
-  - フォント同梱パイプライン `scripts/build-fonts.py`（Noto Sans JP 400/700・Noto Serif JP 400・JetBrains Mono 400 を、デモで使う文字だけにサブセット化。合計 ~382 KB）
+  - フォント同梱パイプライン `scripts/gen/build-fonts.py`（Noto Sans JP 400/700・Noto Serif JP 400・JetBrains Mono 400 を、デモで使う文字だけにサブセット化。合計 ~382 KB）
   - ギャラリーのスキームハンドラが `/zts/fonts/*.woff2` を配信。`DOCUMENT_START` 注入スクリプトで `@font-face`（4 本）+ スクロールバー無効化を全ページに適用
   - 8 つの既存パターンの `font-family` をすべて `ZTS Sans` / `ZTS Serif` / `ZTS Mono` に置換（システムフォント 0 参照）
   - レイアウト指紋（`{"app":"layout", boxes:[…], doc_w, doc_h, font_ok}`）を `manifest.json` の `layout` に記録
   - 9 フレームワークのデモを実ビルドして `examples/gallery/src/web/fw/<name>/` に配置（55 ファイル・2.4 MB、`src/fw_assets.zig` は自動生成）
-  - `scripts/compare-screenshots.mjs` + `scripts/lib/png.mjs`（PNG デコーダの共有化）
-  - `scripts/check-font-coverage.mjs`（豆腐ゲート）
+  - `scripts/ci/compare-screenshots.mjs` + `scripts/lib/png.mjs`（PNG デコーダの共有化）
+  - `scripts/checks/check-font-coverage.mjs`（豆腐ゲート）
   - `ci-parity` ジョブ追加（3 artifact → 検証 → 比較 → `OK parity` マーカー必須 → artifact 保存）
 - **最終状態**: 3 OS ネイティブ撮影 + parity 比較 + フォントカバレッジがすべて CI で緑。
 - **根因（当日発見）**: `@font-face` を宣言する `parity_script` が `init_scripts` に入っておらず、
@@ -72,6 +72,6 @@
   `.logo` にも当たり、ロゴが 300px に広がってバッジが画面外へ押し出された（`:not(.logo)` で解決）。
 - **`check-font-coverage.mjs` はコメントも検査する**: `examples/gallery/src/web/**` の
   HTML/CSS/JS に新しい漢字（例: 目盛・座標）を書くと CI が落ちる。英語で書くか
-  `python3 scripts/build-fonts.py` でサブセットを作り直す。
+  `python3 scripts/gen/build-fonts.py` でサブセットを作り直す。
 - **インライン化は失敗した**: フレームワークの出力は複数チャンクの ES モジュールに分かれることがあり、`import "./chunk.js"` はインライン `<script type="module">` から解決できない（SvelteKit の `bundleStrategy:'single'` でも動的 import が残る）。→ 実際の `dist/` を埋め込んでスキームで配信する方式に変更（本物のアプリと同じ経路）。
 - **Nuxt の `/_payload.json`**: 静的生成物が payload を fetch する。カスタムスキームでは 404 になるが、SSR 済み HTML はそのまま描画される（hydration の警告のみ）。

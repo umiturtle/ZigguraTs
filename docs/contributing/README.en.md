@@ -34,7 +34,7 @@ seconds (0.02 s once cached).
 ```bash
 bash scripts/status.sh    # branch, task sheets, other agents, toolchain/cache health
 ./zigw quick-test
-python3 scripts/check-docs.py && ./zigw fmt --check src/ build.zig build.zig.zon
+python3 scripts/checks/check-docs.py && ./zigw fmt --check src/ build.zig build.zig.zon
 ```
 
 `status.sh` prints the sharded task sheets and the parallel-agent radar. Never put progress logs in
@@ -49,8 +49,8 @@ python3 scripts/check-docs.py && ./zigw fmt --check src/ build.zig build.zig.zon
 | `./zigw quick-test` | the module graph via `src/root.zig` (fast, cold-start friendly) |
 | `./zigw test -Mroot=src/docsite/mod.zig` | docsite renderer tests |
 | `zig build test` | the full `std.Build` runner, as CI does it |
-| `./zigw doctest` / `python3 scripts/doc-tests.py` | compiles every `zig check` fence |
-| `python3 scripts/check-docs.py` | the documentation structure & sync rules |
+| `./zigw doctest` / `python3 scripts/checks/doc-tests.py` | compiles every `zig check` fence |
+| `python3 scripts/checks/check-docs.py` | the documentation structure & sync rules |
 
 ### 3.2 Builds
 
@@ -70,8 +70,8 @@ The English READMEs sit beside the Japanese ones as `README.en.md`.
 
 ### 3.4 Scripts
 
-`scripts/status.sh`, `scripts/check-docs.py`, `scripts/doc-tests.py`, `scripts/ci-logs.sh`,
-`scripts/setup-toolchains.sh`, `scripts/verify-screenshots.mjs`, `scripts/compare-screenshots.mjs`.
+`scripts/status.sh`, `scripts/checks/check-docs.py`, `scripts/checks/doc-tests.py`, `scripts/ci/ci-logs.sh`,
+`scripts/setup-toolchains.sh`, `scripts/ci/verify-screenshots.mjs`, `scripts/ci/compare-screenshots.mjs`.
 
 ## 4. Repository map
 

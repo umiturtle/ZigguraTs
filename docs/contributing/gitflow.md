@@ -103,7 +103,7 @@ PR_BODY="Closes #74" bash scripts/gitflow.sh --check-pr-issue feature/window-sta
 
 バージョンの正本は `build.zig.zon` の `.version` です。`src/root.zig`、`src/cli/args.zig`、
 `CHANGELOG.md`、配布 URL・アーカイブ名、および同期台帳がすべて同じ値であることは
-`scripts/gitflow.sh` と `scripts/check-docs.py` が検査します。自動化スクリプト
+`scripts/gitflow.sh` と `scripts/checks/check-docs.py` が検査します。自動化スクリプト
 [`scripts/release.sh`](../../scripts/release.sh) が一連の手順を担います：
 
 ```bash
@@ -120,7 +120,7 @@ bash scripts/release.sh --self-test             # CI (ci-static) が実行する
 
    `--prepare` はクリーンな作業ツリーを確認し、ブランチ作成やファイル書き込みの前にメモリ上で更新内容を検証したうえで
    `build.zig.zon`、`src/root.zig`（＋テスト）、`src/cli/args.zig`（＋テスト）、`CHANGELOG.md`
-   （`## [<x.y.z>] - YYYY-MM-DD` 挿入）を更新し、`python3 scripts/check-docs.py --sync` を実行します。
+   （`## [<x.y.z>] - YYYY-MM-DD` 挿入）を更新し、`python3 scripts/checks/check-docs.py --sync` を実行します。
 2. **`main` への PR マージ（merge-only）**: `release/<x.y.z>`（または `hotfix/<x.y.z>`）→ `main` の PR を開き、
    3 OS CI と `gitflow-pr-base`（`--check-release-version` ＋ `origin/main` 祖先検査）が緑のうえで **merge commit** でマージします（`protect-main`）。
 3. **署名・注釈付きタグの作成と push**:

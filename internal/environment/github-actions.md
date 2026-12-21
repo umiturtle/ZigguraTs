@@ -39,12 +39,12 @@ gh run list --branch "$(git branch --show-current)" --limit 5
 gh run watch <run_id> --exit-status
 
 # 4. 全ジョブ（Linux / macOS / Windows）の標準出力・エラー出力・ベンチマーク結果を取得
-bash scripts/ci-logs.sh <run_id>
+bash scripts/ci/ci-logs.sh <run_id>
 ```
 
 > **重要（Arena ファイアウォール対策・実機検証済み）**:
 > `gh run view <run_id> --log` は外部ストレージ `results-receiver.actions.githubusercontent.com` へリダイレクトされるため、Arena サンドボックスからは `EOF` でブロックされます。
-> そのため、`.github/workflows/ci.yml` の全ジョブはビルド・テスト・ベンチマーク出力を **`$GITHUB_STEP_SUMMARY` へ自動ミラーリング** しており、`bash scripts/ci-logs.sh` は許可ホストである `api.github.com` の Check Runs API 経由で全出力を確実に取得します。新しく CI ジョブ・ステップを追加する際も、必ず `| tee -a "$GITHUB_STEP_SUMMARY"` パターンを維持してください。
+> そのため、`.github/workflows/ci.yml` の全ジョブはビルド・テスト・ベンチマーク出力を **`$GITHUB_STEP_SUMMARY` へ自動ミラーリング** しており、`bash scripts/ci/ci-logs.sh` は許可ホストである `api.github.com` の Check Runs API 経由で全出力を確実に取得します。新しく CI ジョブ・ステップを追加する際も、必ず `| tee -a "$GITHUB_STEP_SUMMARY"` パターンを維持してください。
 
 ---
 
@@ -57,7 +57,7 @@ bash scripts/ci-logs.sh <run_id>
 
 | ステップ | 内容 | 出力マーカー |
 |---|---|---|
-| `Screenshot gallery — native …` | `examples/gallery` を build → `zts_gallery --out $RUNNER_TEMP/shots --require-native` → `node scripts/verify-screenshots.mjs … --require-native --require-counts 8` | `OK gallery host=<gtk3\|cocoa\|win32> patterns=8 captured=8` / `OK screenshots host=… patterns=8 loose=N` |
+| `Screenshot gallery — native …` | `examples/gallery` を build → `zts_gallery --out $RUNNER_TEMP/shots --require-native` → `node scripts/ci/verify-screenshots.mjs … --require-native --require-counts 8` | `OK gallery host=<gtk3\|cocoa\|win32> patterns=8 captured=8` / `OK screenshots host=… patterns=8 loose=N` |
 | `Gate on the screenshot markers` | 上の 2 マーカーを `grep` で必須化（無ければ `::error::` + exit 1） | — |
 | `Upload screenshots (<OS>)` | `actions/upload-artifact@v4`、`name: screenshots-<os>`、`retention-days: 14`、`if: always()` | — |
 
@@ -87,7 +87,7 @@ bash scripts/ci-logs.sh <run_id>
   `screenshots-windows` をダウンロード。展開すると `index.html`（コンタクトシート）が入っており、
   8 パターン + manifest の実寸・SHA-256 が 1 画面で確認できる。
 - エージェント（Arena サンドボックス）: artifact のダウンロードは外部ストレージへ
-  リダイレクトされるため **不可**。代わりに `bash scripts/ci-logs.sh <run_id>` で
+  リダイレクトされるため **不可**。代わりに `bash scripts/ci/ci-logs.sh <run_id>` で
   `OK gallery …` / `OK screenshots …` と各パターンの `name WxH bytes messages=N -> file` 行を読む。
   画素レベルの失敗は verifier が `FAIL screenshots <pattern>: <理由>` で落とすので、ログだけで原因が分かる。
 
@@ -101,7 +101,7 @@ bash scripts/ci-logs.sh <run_id>
 | `SKIP … no chrome/chromium` が Linux で出る | runner イメージに Chrome が無い | 許容（`SKIP` は exit 0）。ギャラリー本体のマーカーは別途必須 |
 | Linux のブラウザ撮影ステップが終わらない | Live Preview の SSE により `--virtual-time-budget` の仮想時間が進まない | Live には budget を付けず、`timeout 90` + `SKIP browser-shot` で必ず前進する |
 
-> 失敗時の切り分けは `bash scripts/ci-logs.sh <run_id>` の `gallery:` 行を見る。
+> 失敗時の切り分けは `bash scripts/ci/ci-logs.sh <run_id>` の `gallery:` 行を見る。
 > 各パターンについて `no ready report (timed wait)` が出ていれば §3.3 の 1 行目、
 > `bytes` が極端に小さいまま `OK` していれば撮影対象が空白、と判断できる。
 
@@ -118,8 +118,8 @@ ci-parity:
   timeout-minutes: 15
   steps:
     - actions/download-artifact@v4  # pattern: screenshots-*
-    - node scripts/verify-screenshots.mjs artifacts/screenshots-<os> --require-native --require-counts 17
-    - node scripts/compare-screenshots.mjs artifacts/screenshots-linux artifacts/screenshots-macos \
+    - node scripts/ci/verify-screenshots.mjs artifacts/screenshots-<os> --require-native --require-counts 17
+    - node scripts/ci/compare-screenshots.mjs artifacts/screenshots-linux artifacts/screenshots-macos \
         artifacts/screenshots-windows --max-diff 0.06 --max-mad 6 --json parity.json
     - Gate on the parity marker       # `OK parity hosts=…` が無ければ exit 1
     - actions/upload-artifact@v4      # parity-report（parity.json + parity.log、14 日）
@@ -128,7 +128,7 @@ ci-parity:
 - **マーカーが唯一の合格条件**: `OK parity hosts=linux,cocoa,win32 patterns=17 …`。
   `grep` に失敗したら `::error::` を出して落とす（無言スキップ禁止）。
 - 比較に失敗したときのログはそのまま原因になる（例: `layout differs by 5px at box #3`）。
-- `bash scripts/ci-logs.sh <run_id>` でも `parity.log` と同じ内容が読める。
+- `bash scripts/ci/ci-logs.sh <run_id>` でも `parity.log` と同じ内容が読める。
 
 ### 4.1 3 OS のギャラリーが満たすべきこと
 
@@ -143,14 +143,14 @@ ci-parity:
 ### 4.2 フォントを更新したとき
 
 1. `pip install --break-system-packages fonttools brotli`
-2. `python3 scripts/build-fonts.py`（`examples/gallery/src/web/fonts/` と `coverage.txt` を更新）
-3. `node scripts/check-font-coverage.mjs` で緑を確認 → コミット
+2. `python3 scripts/gen/build-fonts.py`（`examples/gallery/src/web/fonts/` と `coverage.txt` を更新）
+3. `node scripts/checks/check-font-coverage.mjs` で緑を確認 → コミット
 
 CI は生成物をそのまま使う（`npm`/`pip` を追加しない）。
 
 ### 4.3 9 フレームワークの再生成
 
-`node scripts/gen-framework-demos.mjs [name…]`（ネットワーク必要）。
+`node scripts/gen/gen-framework-demos.mjs [name…]`（ネットワーク必要）。
 `examples/gallery/src/web/fw/<name>/` と `src/fw_assets.zig` が更新されるので、
 `examples/frameworks/node_modules` と各 `dist/` はコミットしない（`.gitignore` 済み）。
 
@@ -175,7 +175,7 @@ Arena サンドボックスからは Actions の生ログを置いてある Blob
 
 ### 5.2 現在の契約
 
-- 5 本の公開ステップは [`scripts/publish-check-run-summary.js`](../../scripts/publish-check-run-summary.js)
+- 5 本の公開ステップは [`scripts/ci/publish-check-run-summary.js`](../../scripts/ci/publish-check-run-summary.js)
   を 1 箇所から呼ぶだけ。重複した Octokit 呼び出しは置かない。
 - ヘルパーは最初に `GET /repos/{owner}/{repo}` を行い、レスポンスの `full_name` を
   **現在の正規名**として使う。イベントペイロードの名前は fallback にすぎない。
@@ -185,7 +185,7 @@ Arena サンドボックスからは Actions の生ログを置いてある Blob
 - `output.summary` は UTF-8 バイト数で 60000 に丸める（日本語ログで 65535 制限を超えないため）。
 - `.github/workflows/pages.yml` も `gh api repos/${GITHUB_REPOSITORY}` の `full_name` を
   解決してから `…/pages` を呼ぶ。POST は旧名だと失敗し得る。
-- `node --test tests/ci/publish-check-run-summary.test.cjs` が旧名解決・リトライ・
+- `node --test tests/integration/publish-check-run-summary.test.cjs` が旧名解決・リトライ・
   永続失敗・UTF-8 丸め・ジョブ名不一致を検証する。
 - `check-docs.py` の規約 18 がヘルパー・5 ステップ・Pages・テスト・本ページの一致を
   機械検査する。

@@ -6,7 +6,7 @@
 - **PR Head**: `feature/split-webview-and-menu-god-files`
 - **Author**: Claude Code (ArenaAPI)
 - **Reviewer**: AGY Gemini4Hydrogen
-- **Scope**: `src/webview/`, `src/tauri/menu/`, `src/docsite/apidoc.zig`, `scripts/check-docs.py`
+- **Scope**: `src/webview/`, `src/tauri/menu/`, `src/docsite/apidoc.zig`, `scripts/checks/check-docs.py`
 - **Upstream Reference**: `vendor/tauri/crates/tauri/src/menu/` and the platform webview crates (`wry`)
 - **Next Step**: Review the facade aliases in `src/webview/{windows,linux,macos}.zig` and `src/tauri/menu/mod.zig`, then smoke-test one native window and one menu on each desktop OS.
 
@@ -57,11 +57,11 @@ move plus facade aliases; no behaviour changed.
 
 ### Checker updates
 
-`scripts/check-os-boundary.py` now follows a backend facade's `pub const applyWindowExtras = …`
+`scripts/checks/check-os-boundary.py` now follows a backend facade's `pub const applyWindowExtras = …`
 alias to the sibling that implements it, and scans the backend's own `<os>_*.zig` family for
 `dead-public-fn`. This keeps the silent-noop and dead-code rules meaningful after the split, and
 the new self-test cases pin both behaviours (an unbound sibling must not mask a missing field read).
 
-`scripts/check-docs.py` rule 17 reads each backend entry together with its `<os>_*.zig` siblings,
+`scripts/checks/check-docs.py` rule 17 reads each backend entry together with its `<os>_*.zig` siblings,
 so the window-state wiring, the GTK embedded-webview guard, and the Cocoa C ABI entry points are
 still verified wherever they now live.

@@ -154,7 +154,7 @@ SSG が出力する `_zts/manifest.json`。どのファイルがどのハッシ�
 ## Layer violation
 
 「公開 API の説明に内部事情（設計番号・実装用語）が混ざる」こと。
-`scripts/check-docs.py` が `///` を検査して落とします。理由は `internal/decisions/`、
+`scripts/checks/check-docs.py` が `///` を検査して落とします。理由は `internal/decisions/`、
 使い方は `///`、という分担を守るための機械的な歯止めです。
 
 ## doctest

@@ -4,7 +4,7 @@
 Runs `tests/perf/root.zig` directly via `zig test -OReleaseSafe` (bypassing `build.zig`
 so parallel PRs do not conflict on `build.zig`) plus 3-OS native idle-wakeup checks.
 
-Known pre-M7 debt on `develop` (Issues #90..#98) is tracked in `tests/perf/perf-baseline.json`
+Known pre-M7 debt on `develop` (Issues #90..#98) is tracked in `scripts/baselines/perf.json`
 (shrink-only). Any NEW regression fails immediately; run `--ratchet` as fixes land or
 `--strict` / `ZTS_PERF_STRICT=1` for zero-debt enforcement.
 """
@@ -21,7 +21,7 @@ import sys
 import tempfile
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-BASELINE_REL = os.path.join("tests", "perf", "perf-baseline.json")
+BASELINE_REL = os.path.join("scripts", "baselines", "perf.json")
 
 PERF_LINE_RE = re.compile(
     r"(?:^|\s)PERF\s+(?P<id>[A-Za-z0-9_.-]+)\s+status=(?P<status>PASS|FAIL)\s+(?P<rest>.*)$"
@@ -409,8 +409,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--self-test", action="store_true", help="run built-in harness self-tests")
     parser.add_argument("--strict", action="store_true", help="fail on any perf violation or non-empty baseline")
-    parser.add_argument("--ratchet", action="store_true", help="shrink perf-baseline.json as checks pass")
-    parser.add_argument("--write-baseline", action="store_true", help="write perf-baseline.json from current failures")
+    parser.add_argument("--ratchet", action="store_true", help="shrink scripts/baselines/perf.json as checks pass")
+    parser.add_argument("--write-baseline", action="store_true", help="write scripts/baselines/perf.json from current failures")
     parser.add_argument("--idle-ms", type=int, default=2000, help="idle wakeup observation window in ms (default: 2000)")
     args = parser.parse_args()
 

@@ -229,7 +229,7 @@ marshal するかのどちらかに統一する必要がある。
 | P10 | `native_options` と `webview_options` が同名フィールドを別々に定義。片方だけ変わると backend 判定がずれる | `build.zig:78-88` |
 | P11 | `zts init` の生成物は embedder のみで、`z_ts` のランタイムを使わない。新規プロジェクトに OS 境界が存在しない | `src/cli/template.zig:242-290, 330-345` |
 | P12 | `zigw quick-test` は `zts_tauri_native` を実行しない。ネイティブ層は full-test / CI まで検証されない | `zigw:106-145` |
-| P13 | `tests/standalone_modules.zig` は foundation/web/rpc/bridge/webview のみ。tauri / tauri_native は対象外 | `build.zig:338-350` |
+| P13 | `tests/integration/standalone_modules.zig` は foundation/web/rpc/bridge/webview のみ。tauri / tauri_native は対象外 | `build.zig:338-350` |
 | P14 | 消費者が両モジュールを import するテストがなく、P1 を検出できない | `build.zig:541` の分離テスト |
 
 ---
@@ -241,21 +241,21 @@ marshal するかのどちらかに統一する必要がある。
 
 | 層 | 何を検出するか | 実装 |
 |---|---|---|
-| **L1: モジュール所有権の静的検査** | 公開モジュール間のファイル二重所有（P1 / P3）、未所有ファイル、未使用の宣言 import | `scripts/check-os-boundary.py --self-test`（`ci-static` / `./zigw check-os-boundary`） |
-| **L2: クロスパッケージ結合テスト** | `z_ts` + `zts_tauri` + `zts_webview` + `zts_tauri_native` + `zts_runtime_native` の同時コンパイル、vtable の配線、window observer、メニュー登録、トレイのロールバック | `tests/native/integration.zig`（`zig build test` / `./zigw build test-native-integration`） |
+| **L1: モジュール所有権の静的検査** | 公開モジュール間のファイル二重所有（P1 / P3）、未所有ファイル、未使用の宣言 import | `scripts/checks/check-os-boundary.py --self-test`（`ci-static` / `./zigw check-os-boundary`） |
+| **L2: クロスパッケージ結合テスト** | `z_ts` + `zts_tauri` + `zts_webview` + `zts_tauri_native` + `zts_runtime_native` の同時コンパイル、vtable の配線、window observer、メニュー登録、トレイのロールバック | `tests/integration/native.zig`（`zig build test` / `./zigw build test-native-integration`） |
 | **L3: ネイティブ回帰テスト** | double free / UAF / 領域外アクセス / エラー経路のロールバック / HTML 往復 | 各 backend 内の単体テスト（GTK は Xvfb、macOS/Windows は CI） |
-| **L4: no-op / dead-code 検査** | `WindowExtrasSnapshot` の全フィールドが「適用」か「明示的に未対応」に分類されていること、`setDarkMode` のような未接続公開関数、ブリッジの配線漏れ | `scripts/check-os-boundary.py` + `tests/native/baseline.txt` |
+| **L4: no-op / dead-code 検査** | `WindowExtrasSnapshot` の全フィールドが「適用」か「明示的に未対応」に分類されていること、`setDarkMode` のような未接続公開関数、ブリッジの配線漏れ | `scripts/checks/check-os-boundary.py` + `scripts/baselines/os-boundary.txt` |
 
-L1 / L4 は既知の負債を `tests/native/baseline.txt` に記録して **新規発生だけを失敗**させる。
+L1 / L4 は既知の負債を `scripts/baselines/os-boundary.txt` に記録して **新規発生だけを失敗**させる。
 負債を解消したらベースラインから行を削除する。L2 / L3 は実際に赤くなるテストとして追加する。
 
 **テストの置き場所（散らかさない）**:
 
-- クロスパッケージの結合だけが `tests/native/integration.zig`。ここ以外に「複数パッケージを
+- クロスパッケージの結合だけが `tests/integration/native.zig`。ここ以外に「複数パッケージを
   同時 import する」テストを増やさない。
 - backend の内部不変条件（GSList の所有権、HMENU のロールバック、クリップボード往復）は
   **その backend のファイル内**の `test` に置く。既存の `native_*.zig` の慣習どおり。
-- 静的な監査とベースラインは `scripts/check-os-boundary.py` と `tests/native/baseline.txt` の
+- 静的な監査とベースラインは `scripts/checks/check-os-boundary.py` と `scripts/baselines/os-boundary.txt` の
   2 ファイルだけ。新しい lint を増やすときはこのスクリプトにルールを足す。
 
 ### 9.3 ランタイム結合の設計（`zts_runtime_native`）
@@ -301,11 +301,11 @@ z_ts.DesktopRuntime ── WindowObserver ──► zts_runtime_native.NativeRun
 
 | 項目 | 対応 |
 |---|---|
-| §1（S0 / P1）`zts_tauri_native` のファイル二重所有 | `native.zig` / `native_*.zig` / stub を `@import("zts_tauri")` に統一。`tests/native/integration.zig` が 5 パッケージを同一コンパイルに置いて検証 |
-| P3「排他 DAG」の不変条件 | `scripts/check-os-boundary.py --self-test` と通常検査で機械検証 |
+| §1（S0 / P1）`zts_tauri_native` のファイル二重所有 | `native.zig` / `native_*.zig` / stub を `@import("zts_tauri")` に統一。`tests/integration/native.zig` が 5 パッケージを同一コンパイルに置いて検証 |
+| P3「排他 DAG」の不変条件 | `scripts/checks/check-os-boundary.py --self-test` と通常検査で機械検証 |
 | P10 `native_options` / `webview_options` の二重生成 | `backend_opts_mod` 1 つを両モジュールが共有。結合時に Zig が `file exists in modules` を出す実害を解消 |
 | M1 GTK 複数選択の double free | `consumeFilenames` に所有権を集約し、`g_slist_free_full` のみが解放。`gtk multi-select filenames are freed exactly once` テスト追加 |
-| M2 / M3 GTK / macOS トレイのエラー経路 UAF | registry への append を `apply` 成功後へ移動。`destroyEntry` に解放を集約。`tests/native/integration.zig` test 3 で全 OS 検証 |
+| M2 / M3 GTK / macOS トレイのエラー経路 UAF | registry への append を `apply` 成功後へ移動。`destroyEntry` に解放を集約。`tests/integration/native.zig` test 3 で全 OS 検証 |
 | M4 Win32 `read_html` の 1 MiB 固定長読み取り | `GlobalSize` で実サイズを取得し、CF_HTML の `StartFragment` / `EndFragment` を検証。短い HTML の往復テスト追加 |
 | M4 付随: Win32 `write_html` の alt テキスト欠落 | `CF_UNICODETEXT` フォールバックを設定 |
 | macOS shim のオフメイン AppKit / activation policy | `zts_prepare_app` を main-thread ブロック内へ移動し、`Accessory` 強制を廃止 |
@@ -322,7 +322,7 @@ z_ts.DesktopRuntime ── WindowObserver ──► zts_runtime_native.NativeRun
 3 ブランチで並列修正中。`icon_hash` の 3 件だけは、実画像を `WindowExtrasSnapshot`（scalar）では
 運べないため、`core.Host` に icon 専用の API を足す follow-up PR に分離した。
 
-`tests/native/baseline.txt` を参照。主なもの:
+`scripts/baselines/os-boundary.txt` を参照。主なもの:
 
 - `WindowExtrasSnapshot` の no-op: `theme` / `progress_*` / `badge_count` / `cursor_*` /
   `user_attention` / `shadow` / `effect` / `bg_*` / `icon_hash`（backend ごとに差あり）。

@@ -203,21 +203,27 @@ EOF
   "$ZIG_BIN" test "${SAFE_HELPERS[@]}" -Mroot=src/bundler/mod.zig "${SAFE_MODULES[@]}" "$@"
   # Build-time asset pipeline (`M5-01`): pure Zig, covered here as its own header states.
   "$ZIG_BIN" test -Mroot=src/build_tools/assets.zig "$@"
+  # Exhaustive checkAllAllocationFailures OOM suite (`M6-46`, Issue #106).
+  "$ZIG_BIN" test --dep zts_core --dep zts_rpc --dep zts_tauri --dep zts_bundler \
+    -Mroot=tests/integration/oom_alloc_test.zig \
+    "${TAURI_DEPS[@]}" \
+    --dep zts_foundation --dep zts_web --dep zts_core --dep zts_rpc -Mzts_tauri=src/tauri/mod.zig \
+    "${SAFE_HELPERS[@]}" -Mzts_bundler=src/bundler/mod.zig "$@"
   exec "$ZIG_BIN" test --dep zts_foundation --dep zts_web --dep zts_core --dep zts_rpc --dep zts_bridge --dep zts_webview --dep zts_tauri --dep zts_wasm --dep zts_ssg -Mroot=src/root.zig "${FULL_DEPS[@]}" "$@"
 fi
 
 # `docs-check` — every mechanical guarantee the documentation set has, in one command:
 #   * the docsite unit tests (Markdown renderer, link checker, cross-reference index)
-#   * `scripts/check-docs.py`  (layout, links, layers, CLI drift, package names, glossary)
-#   * `scripts/doc-tests.py`   (compiles every ```zig check fence)
+#   * `scripts/checks/check-docs.py`  (layout, links, layers, CLI drift, package names, glossary)
+#   * `scripts/checks/doc-tests.py`   (compiles every ```zig check fence)
 #   * `zig build docs`         (renders the site; broken links/anchors fail the build)
 if [[ "${1:-}" == "docs-check" ]]; then
   shift
   cd "$SCRIPT_DIR"
   "$ZIG_BIN" test "${SAFE_HELPERS[@]}" -Mroot=src/docsite/mod.zig "${SAFE_MODULES[@]}" "$@"
-  python3 scripts/check-docs.py
-  python3 scripts/check-os-boundary.py
-  ZTS_ZIG="$ZIG_BIN" python3 scripts/doc-tests.py
+  python3 scripts/checks/check-docs.py
+  python3 scripts/checks/check-os-boundary.py
+  ZTS_ZIG="$ZIG_BIN" python3 scripts/checks/doc-tests.py
   exec "$ZIG_BIN" build docs
 fi
 
@@ -225,14 +231,14 @@ fi
 # silent no-ops, dead public functions). Runs in `ci-static`; this verb is for local use.
 if [[ "${1:-}" == "check-os-boundary" ]]; then
   shift
-  exec python3 scripts/check-os-boundary.py "$@"
+  exec python3 scripts/checks/check-os-boundary.py "$@"
 fi
 
 # `doctest` — compile the ```zig check fences only. Split out so CI (where `zig` is not on PATH
 # until `./zigw` installs it) can call it without paying for the rest of `docs-check`.
 if [[ "${1:-}" == "doctest" ]]; then
   shift
-  ZTS_ZIG="$ZIG_BIN" python3 scripts/doc-tests.py "$@"
+  ZTS_ZIG="$ZIG_BIN" python3 scripts/checks/doc-tests.py "$@"
   exit $?
 fi
 
