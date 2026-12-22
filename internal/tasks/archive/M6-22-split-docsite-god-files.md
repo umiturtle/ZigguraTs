@@ -28,10 +28,10 @@ Line counts are from `wc -l`; the baseline is the branch base (`6adeb4f`).
 
 Local review gates:
 
-- `python3 scripts/check-docs.py --sync`
+- `python3 scripts/checks/check-docs.py --sync`
 - `./zigw quick-test`
-- `python3 scripts/check-docs.py`
-- `python3 scripts/check-os-boundary.py`
+- `python3 scripts/checks/check-docs.py`
+- `python3 scripts/checks/check-os-boundary.py`
 - `bash scripts/gitflow.sh --self-test`
 - `./zigw fmt --check src/ tests/ examples/ build.zig build.zig.zon`
 - `./zigw build docs --summary all` (must report `api_undoc=0`)

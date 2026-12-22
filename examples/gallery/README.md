@@ -2,7 +2,7 @@
 
 1 つの実行ファイルが **17 パターンのウィンドウを順に作り、それぞれを PNG に落として
 `manifest.json` を書く** 検証用ギャラリーです（8 つの手書きパターン + 9 フレームワーク）。CI（Linux / macOS / Windows）がこれを実行し、
-`scripts/verify-screenshots.mjs` が画素を機械検証したうえで artifact に保存します。
+`scripts/ci/verify-screenshots.mjs` が画素を機械検証したうえで artifact に保存します。
 設計判断は [`../../internal/decisions/0009-screenshot-capture-and-ci-gallery.md`](../../internal/decisions/0009-screenshot-capture-and-ci-gallery.md)。
 
 ## 使い方
@@ -14,8 +14,8 @@ zig build screenshots                    # zig-out/screenshots/ に 17 枚 + man
 zig build install
 ./zig-out/bin/zts_gallery --out /tmp/shots --require-native
 ./zig-out/bin/zts_gallery --out /tmp/shots --only js-roundtrip
-cd ../.. && node scripts/verify-screenshots.mjs /tmp/shots --require-native --require-counts 17 --require-zig
-node scripts/check-font-coverage.mjs      # 同梱フォントに無い文字（= 豆腐）を検出
+cd ../.. && node scripts/ci/verify-screenshots.mjs /tmp/shots --require-native --require-counts 17 --require-zig
+node scripts/checks/check-font-coverage.mjs      # 同梱フォントに無い文字（= 豆腐）を検出
 ```
 
 | フラグ | 効果 |
@@ -52,14 +52,14 @@ node scripts/check-font-coverage.mjs      # 同梱フォントに無い文字（
 同一ファイルを描画するので字形・字幅が一致します）。`DOCUMENT_START` で `@font-face` 4 本と
 「スクロールバーを隠す」CSS を注入します。
 
-- 再生成: `python3 scripts/build-fonts.py`（使う文字だけにサブセット化）
-- カバレッジ検査: `node scripts/check-font-coverage.mjs`（収録外の文字があれば CI が落ちる）
+- 再生成: `python3 scripts/gen/build-fonts.py`（使う文字だけにサブセット化）
+- カバレッジ検査: `node scripts/checks/check-font-coverage.mjs`（収録外の文字があれば CI が落ちる）
 
 ## レイアウト指紋
 
 `load` と `document.fonts.ready` の後、要素の矩形（最大 40 個・1px 丸め）と
 `font_ok` を `{"app":"layout", …}` として投稿し、`manifest.json` の `layout` に保存します。
-`scripts/compare-screenshots.mjs` が 3 OS でこれを突き合わせ、**1px を超える差があれば失敗** にします。
+`scripts/ci/compare-screenshots.mjs` が 3 OS でこれを突き合わせ、**1px を超える差があれば失敗** にします。
 
 ### 決定論的な組版のための CSS 不変条件
 
@@ -71,7 +71,7 @@ node scripts/check-font-coverage.mjs      # 同梱フォントに無い文字（
 - `font-family` に**システムフォントを混ぜない**（`ZTSSans` / `ZTSSerif` / `ZTSMono` のみ）
 - HTML/CSS/JS の**コメントも** `check-font-coverage.mjs` の対象（同梱フォントの文字集合で
   書く）。新しい漢字を含む日本語コメントを足すと CI が落ちるので、英語で書くか
-  `python3 scripts/build-fonts.py` でサブセットを作り直す
+  `python3 scripts/gen/build-fonts.py` でサブセットを作り直す
 - ギャラリーは `parity_script` で `text-rendering: geometricPrecision` を全要素に強制する
   （これが無いと WebKitGTK が送り幅を整数に丸め、44 文字で 5px ずれる）
 

@@ -20,7 +20,7 @@
 - [x] Pure Zig コア（`link_libc = false`）＋ native シム分離（`zts_tauri` は OS API を一切呼ばない）
 - [x] 未使用時 0 バイト（`Backend` vtable を差し替えなければ native 層はリンクされない）
 - [x] 3 OS（Linux GTK3 / macOS AppKit / Windows COM）で同一 wire 挙動
-- [x] `./zigw quick-test` / `./zigw build test` / `./zigw build test -Dgtk=true` / `./zigw fmt --check` / `python3 scripts/check-docs.py` のパス
+- [x] `./zigw quick-test` / `./zigw build test` / `./zigw build test -Dgtk=true` / `./zigw fmt --check` / `python3 scripts/checks/check-docs.py` のパス
 - [x] 3 OS CI グリーン（`40691812369`: Linux / macOS / Windows / parity すべて success）
 
 ---
@@ -95,7 +95,7 @@ git status --short                       # 未コミットの M4-01 変更を確
 ./zigw quick-test                        # 40 passed; 2 skipped
 ./zigw build test -Dgtk=true             # GTK バックエンドのコンパイル検証
 ./zigw fmt --check src/ build.zig
-python3 scripts/check-docs.py
+python3 scripts/checks/check-docs.py
 gh run list --branch arena/16ce0c2f-z-ts --limit 3
 ```
 

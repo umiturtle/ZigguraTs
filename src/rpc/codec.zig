@@ -94,6 +94,5 @@ test {
     _ = codec_decode;
     _ = codec_free;
     _ = @import("codec_decode_object.zig");
-    _ = @import("codec_boundary_test.zig");
-    _ = @import("codec_regression_test.zig");
+    _ = @import("codec_test.zig");
 }

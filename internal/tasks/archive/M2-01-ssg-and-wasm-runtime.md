@@ -2,7 +2,7 @@
 
 - **Status**: `done`
 - **Branch**: `arena/2a8b6e65-z-ts`
-- **Scope**: `src/wasm/`, `src/ssg/`, `src/root.zig`, `build.zig`, `zigw`, `tests/ssg/`, `docs/decisions/0005-isomorphic-ssg-and-wasm-pipeline.md`, `docs/architecture/ssg-and-wasm.md`, `docs/roadmap/`, `docs/architecture/00-overview.md`, `docs/tasks/M2-01-ssg-and-wasm-runtime.md`
+- **Scope**: `src/wasm/`, `src/ssg/`, `src/root.zig`, `build.zig`, `zigw`, `tests/e2e/ssg/`, `docs/decisions/0005-isomorphic-ssg-and-wasm-pipeline.md`, `docs/architecture/ssg-and-wasm.md`, `docs/roadmap/`, `docs/architecture/00-overview.md`, `docs/tasks/M2-01-ssg-and-wasm-runtime.md`
 - **Upstream Reference**: [`docs/decisions/0005-isomorphic-ssg-and-wasm-pipeline.md`](../../decisions/0005-isomorphic-ssg-and-wasm-pipeline.md), [`docs/architecture/ssg-and-wasm.md`](../../architecture/ssg-and-wasm.md), [`docs/roadmap/m2-m5-platform-and-ecosystem.md`](../../roadmap/m2-m5-platform-and-ecosystem.md)
 - **Next Step**: `M2-02`（`examples/` ショーケースサンプル）または `M3-01`（macOS `WKWebView` ネイティブ）へ進む。
 
@@ -19,9 +19,9 @@
 - [x] **`zts_ssg` (`src/ssg/{mod,manifest_gen,exporter,embed_dir_main}.zig`) & `build.zig` `embedFrontendDir`**:
   - **Inbound SSG**: `buildEmbeddedFrontendDir` が `@embedFile` マニフェスト（`entries` / `sha256_digests` / `assets`）を決定論的辞書順で生成。`build.zig` 公開ヘルパー `embedFrontendDir(b, web_mod, .{ .src_dir = ... })`
   - **Outbound SSG**: `exportStaticSite` がプリレンダリング（`<title>` / OGP / XSS 安全な `__ZTS_SSG_DATA__` / `body_html` 注入）、階層相対 URL、スコープ検査付き `_zts/assets/` コピー、`.nojekyll` / `_headers` / `404.html` を生成
-- [x] **4 モード完全同型 E2E 実証 (`tests/ssg/`) & ローカル全テストグリーン**:
-  - `tests/ssg/wasm_app.zig`（`DemoCommands`: `openPack` / `streamFrames` / `invertBytes` / `emitFromBackend` / `dragCount` / `reportSuiteResult`）を実際に `wasm32-freestanding` へコンパイルし、`dist/` 静的サイトとして出力
-  - `tests/ssg/node_wasm_runner.mjs` が静的ファイルホスト（`206` Range 対応）上で、**WebKit2GTK / Bridge と同一の `@tauri-apps/api` v2 スイート**を実行 → `OK wasm checks=45 streamed=8 once=1 listen=2`
+- [x] **4 モード完全同型 E2E 実証 (`tests/e2e/ssg/`) & ローカル全テストグリーン**:
+  - `tests/e2e/ssg/wasm_app.zig`（`DemoCommands`: `openPack` / `streamFrames` / `invertBytes` / `emitFromBackend` / `dragCount` / `reportSuiteResult`）を実際に `wasm32-freestanding` へコンパイルし、`dist/` 静的サイトとして出力
+  - `tests/e2e/ssg/node_wasm_runner.mjs` が静的ファイルホスト（`206` Range 対応）上で、**WebKit2GTK / Bridge と同一の `@tauri-apps/api` v2 スイート**を実行 → `OK wasm checks=45 streamed=8 once=1 listen=2`
   - 3-OS GitHub Actions CI で `41/41` ステップ成功（本コミットで確認）
 
 ---

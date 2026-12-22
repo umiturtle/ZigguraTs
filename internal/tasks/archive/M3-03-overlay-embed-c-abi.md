@@ -5,7 +5,7 @@
 - **Scope**: `examples/c_embed/`, `src/webview/embed_test.zig`, `src/webview/{mod,c_api,types,mock,linux,macos,windows}.zig`, `include/zts_webview.h`, `build.zig`, `.github/workflows/ci.yml`, `docs/tasks/M3-03-overlay-embed-c-abi.md`, `docs/decisions/0008-*.md`, `docs/architecture/zts-webview-backends.md`
 - **Upstream Reference**: `vendor/tao/src/platform_impl/{linux,macos,windows}/`（既存 `GtkWidget*` / `NSView*` / `HWND` を親として受け取る埋め込み経路）、`vendor/wry/src/webview2/mod.rs`（`put_ParentWindow` 相当）
 - **Next Step**: `M4-02`（Scoped FS）または `M4-01`（Dialog / Clipboard）へ。`M3-03` の成果物を触る場合は
-  ①`./zigw build test --summary all` で `OK c-embed`（ローカルは SKIP 可）②`python3 scripts/check-docs.py`
+  ①`./zigw build test --summary all` で `OK c-embed`（ローカルは SKIP 可）②`python3 scripts/checks/check-docs.py`
   ③CI の 3 ゲート（`OK c-embed host=gtk3|win32|cocoa` と `OK embed-gtk structural=1`）を確認する。
 
 ---
@@ -29,7 +29,7 @@
       （`zig build test` の `run` ステップに接続済み）
 - [x] `.github/workflows/ci.yml`: 3 OS で `zts_c_embed` を**実行**し、`OK c-embed …` マーカーをゲート化
       （Linux は `OK embed-gtk structural=1` もゲート）
-- [x] `./zigw quick-test` / `./zigw build test` / `python3 scripts/check-docs.py` がパス
+- [x] `./zigw quick-test` / `./zigw build test` / `python3 scripts/checks/check-docs.py` がパス
 - [x] GitHub Actions 3/3 GREEN（Run `#40503143705`）
 
 ---

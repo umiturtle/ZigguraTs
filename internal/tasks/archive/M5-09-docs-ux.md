@@ -4,7 +4,7 @@
 - **Branch**: `arena/30af0dbd-z-ts`
 - **Scope**: `docs/learn/`（新規）, `docs/errors/`（新規）, `docs/reference/`, `docs/guides/`,
   `src/docsite/{main,site,apidoc,markdown}.zig`, `src/docsite/assets/{site.css,site.js}`,
-  `src/**.zig`（`///` の規約修正のみ）, `scripts/check-docs.py`, `build.zig`, `zigw`,
+  `src/**.zig`（`///` の規約修正のみ）, `scripts/checks/check-docs.py`, `build.zig`, `zigw`,
   `docs/INDEX.md`, `docs/tasks/M5-09-docs-ux.md`, 本ファイル
 - **Upstream Reference**: 調査記録 [`../architecture/docs-as-a-product.md`](../../architecture/docs-as-a-product.md)
   （Angular / Tauri / Rust の第 1 ラウンド、React / K8s / Go / Python / Deno / TypeScript の
@@ -239,9 +239,9 @@
 ### U15. 層違反 lint（`///` に内部事情を書かない）
 
 - **ねらい**: 公開 API の `///` に `ADR-` / `M\d-\d\d` が 37 箇所（C1）。
-- **実装**: `scripts/check-docs.py` に「`src/**.zig` の `///` に `ADR-\d+` と `M\d-\d\d` が
+- **実装**: `scripts/checks/check-docs.py` に「`src/**.zig` の `///` に `ADR-\d+` と `M\d-\d\d` が
   現れたら失敗」を追加し、**まずは警告 → 0 件にしてから失敗**に切り替える。
-- **受け入れ条件**: `python3 scripts/check-docs.py` が 0 件で通る（既存 37 箇所を修正した後）。
+- **受け入れ条件**: `python3 scripts/checks/check-docs.py` が 0 件で通る（既存 37 箇所を修正した後）。
 - **コスト**: M（37 箇所の書き直しが本体）/ **原則**: P3, C1
 
 ### U16. 指標をマーカーに足す
@@ -289,7 +289,7 @@
 | U10 | ✅ | [`../glossary.md`](../../../docs/glossary.md) 31 項目（相互参照つき） | 用語集ページ |
 | U11 | ✅ | [`../reference/errors.html`](../../../docs/reference/errors.html) 118 項目（生成） | `renderErrorsBody` |
 | U13 | ◐ | API ページに「関連」（署名一致の兄弟を最大 6 件）＋ 各ページ末尾の「関連 API」最大 24 件 | `apidoc.renderDecl` / `main.renderRelatedApi` |
-| U14 | ✅ | `scripts/doc-tests.py` — `zig check` を `zig test --test-no-exec` でコンパイル | `./zigw docs-check` の第 3 段 |
+| U14 | ✅ | `scripts/checks/doc-tests.py` — `zig check` を `zig test --test-no-exec` でコンパイル | `./zigw docs-check` の第 3 段 |
 | U15 | ✅ | `check-docs.py` 規約 3（`///`・`//!` の `ADR-####` / `M#-##` 禁止、公開ツリー限定） | 54 行を実際に除去 |
 | U16 | ◐ | `OK docsite` マーカーに `xref_targets` / `xrefs` / `errors` を追加 | CI ログ |
 | U17 | ✗ | 検索の重みづけ（前方一致の優先）は未実装 | — |
@@ -345,7 +345,7 @@ CI ゲートは `OK docsite` マーカーの拡張（U16）で行い、**数値�
 - **検証済み（2026-11-06）**:
   - `./zigw docs-check` → `All 52 tests passed` / `Documentation check OK (86 markdown files verified)` /
     `OK doctest blocks=2` / `OK docsite pages=197 links=463 xrefs=985 errors=118 api_undoc=0`
-  - `python3 scripts/check-docs.py` → 0 件（かつて 671 件だった）
+  - `python3 scripts/checks/check-docs.py` → 0 件（かつて 671 件だった）
 - **再開するとき**: Wave 2（U8 概念 → U9 チュートリアル → U12 ACL → U13 API の例）から。
   各ページは `docs/contributing/writing-docs.md` の骨格（`# 見出し` + 対象読者 + 所要時間）で書き、
   例には `zig check` を付ける。1 ページ書いたら `./zigw docs-check` を回す。

@@ -6,7 +6,7 @@
 - **PR Head**: `feature/tauri-channel-binary-ipc`
 - **Author**: Claude Code (ArenaAPI)
 - **Reviewer**: AGY Gemini4Hydrogen
-- **Scope**: `src/rpc/ctx.zig`, `src/rpc/mod.zig`, `src/tauri/channel.zig`, `src/tauri/protocol.zig`, `src/tauri/acl.zig`, `src/tauri/js_bootstrap.zig`, `src/tauri/mod.zig`, `src/bridge/server.zig`, `src/app_runtime.zig`, `src/wasm/runtime.zig`, `examples/counter/src/app.zig`, `tests/ssg/wasm_app.zig`, `tests/tauri/e2e_live.zig`
+- **Scope**: `src/rpc/ctx.zig`, `src/rpc/mod.zig`, `src/tauri/channel.zig`, `src/tauri/protocol.zig`, `src/tauri/acl.zig`, `src/tauri/js_bootstrap.zig`, `src/tauri/mod.zig`, `src/bridge/server.zig`, `src/app_runtime.zig`, `src/wasm/runtime.zig`, `examples/counter/src/app.zig`, `tests/e2e/ssg/wasm_app.zig`, `tests/e2e/tauri/e2e_live.zig`
 - **Upstream Reference**: `vendor/tauri/crates/tauri/src/ipc/channel.rs`, `vendor/tauri/packages/api/src/core.ts`
 - **Next Step**: AGY Gemini4Hydrogen による独立クロスレビュー。
 
@@ -40,8 +40,8 @@
 ## 5. 検証
 
 - `./zigw quick-test`
-- `python3 scripts/check-docs.py`
-- `python3 scripts/check-os-boundary.py`
+- `python3 scripts/checks/check-docs.py`
+- `python3 scripts/checks/check-os-boundary.py`
 - `bash scripts/gitflow.sh --self-test`
 - `./zigw fmt --check src/ tests/ examples/ build.zig build.zig.zon`
 - `./zigw build docs --summary all`（`api_undoc=0`）

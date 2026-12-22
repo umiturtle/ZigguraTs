@@ -5,7 +5,7 @@
 - **Scope**: `scripts/{check-docs.py,doc-sync.json}`, `src/docsite/{main,i18n}.zig`, `docs/INDEX{,.en}.md`, `README{,.en}.md`, `docs/glossary{,.en}.md`, `docs/reference/*.en.md`, `docs/contributing/*.en.md`, `examples/*/README.en.md`, `docs/tasks/M5-15-*.md`
 - **Upstream Reference**: [`../../contributing/writing-docs.md`](../../../docs/contributing/writing-docs.md) 規約 11〜13 / [`../../architecture/docs-as-a-product.md`](../../architecture/docs-as-a-product.md)
 - **Next Step**: なし（完了）。本文か `SYNC_IMPL` のファイルを変えたら
-  `python3 scripts/check-docs.py --sync` → 差分を確認 → コミット。
+  `python3 scripts/checks/check-docs.py --sync` → 差分を確認 → コミット。
 
 ---
 
@@ -74,7 +74,7 @@ URL は `docs/INDEX.en.html` のように `.en.html` になる。相対リンク
   "verified": {
     "date": "2026-10-21", "commit": "6613147",
     "zts_version": "0.1.0", "zig_version": "0.17.0",
-    "checks": ["python3 scripts/check-docs.py", "./zigw docs-check", ...],
+    "checks": ["python3 scripts/checks/check-docs.py", "./zigw docs-check", ...],
     "implementation": ["src/cli/args.zig", "src/docsite/main.zig", ...],
     "implementation_sha256": "…"
   },
@@ -116,8 +116,8 @@ Git 履歴に依存しない（sha256 のみ）ので、`actions/checkout` の s
 ## 4. 検証
 
 ```
-python3 scripts/check-docs.py            → OK（144 Markdown / 24 pages × 2 / 39 pairs）
-python3 scripts/check-docs.py --sync     → 39 bilingual pairs（2 回連続でも出力不変）
+python3 scripts/checks/check-docs.py            → OK（144 Markdown / 24 pages × 2 / 39 pairs）
+python3 scripts/checks/check-docs.py --sync     → 39 bilingual pairs（2 回連続でも出力不変）
 ./zigw test -Mroot=src/docsite/mod.zig  → 82 tests
 ./zigw quick-test / cli                  → 7 / 43 tests
 ./zigw doctest                           → 20 blocks

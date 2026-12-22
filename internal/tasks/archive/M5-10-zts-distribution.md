@@ -81,7 +81,7 @@
 | `docs/INDEX.md` / `docs/reference/cli.md` | リポジトリ操作の表記を `zig build` に。`zts` リファレンスからは `zigw` の語を削除 |
 | `examples/{c_embed,gallery}/README.md` | `./zigw build` / `../../zigw build …` → `zig build …` |
 
-**再発防止（規約 10）**: `scripts/check-docs.py` に、読者向けページ（`README.md`・
+**再発防止（規約 10）**: `scripts/checks/check-docs.py` に、読者向けページ（`README.md`・
 `docs/INDEX.md`・`docs/learn/`・`docs/reference/`・`examples/*/README.md`）を走査して `zigw` が
 1 語でもあれば落とす規則を追加しました。`zigw` の説明は `docs/contributing/` と
 `docs/architecture/`・`docs/decisions/`・`docs/environment/` にだけ残ります（開発者向け）。

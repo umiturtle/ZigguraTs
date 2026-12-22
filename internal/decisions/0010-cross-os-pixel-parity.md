@@ -36,17 +36,17 @@
 `examples/gallery/src/web/fonts/` に置き、ギャラリーのスキームハンドラが
 `/zts/fonts/*.woff2` として **3 OS に同一バイト列** を配信する。
 
-- サブセットは `scripts/build-fonts.py`（`fonttools` + `brotli`）で生成。デモに出る文字だけに絞るので合計 ~382 KB。
+- サブセットは `scripts/gen/build-fonts.py`（`fonttools` + `brotli`）で生成。デモに出る文字だけに絞るので合計 ~382 KB。
 - 生成物と `coverage.txt`（収録文字一覧）は **コミットする**。CI は再生成しない（毎チャットの
   コールドスタートを守る）。
 - ページ側の `font-family` は `ZTS Sans` / `ZTS Serif` / `ZTS Mono` のみ。`DOCUMENT_START` で
   `@font-face` を 4 本注入するので、ページに宣言が無くても効く。
 - `font-display: block`（フォールバック字形を撮らない）+ `font-synthesis: none`（擬似ボールド禁止）。
 
-**豆腐の再発防止はゲートで行う**: `node scripts/check-font-coverage.mjs` が
+**豆腐の再発防止はゲートで行う**: `node scripts/checks/check-font-coverage.mjs` が
 `examples/gallery/src/web/**/*.html` の全文字を `coverage.txt` と突き合わせ、1 文字でも
 収録外なら `FAIL font-coverage …` で CI を落とす。文言を足したら
-`python3 scripts/build-fonts.py` を再実行する、という運用を機械的に強制する。
+`python3 scripts/gen/build-fonts.py` を再実行する、という運用を機械的に強制する。
 
 ### 2.2 スクロールバーを全ページで消す
 
@@ -78,7 +78,7 @@ Angular / Solid / Svelte / SolidStart / Next.js / Nuxt / Astro / SvelteKit / Rea
 **それぞれの CLI で実際にビルド**し、静的出力を `examples/gallery/src/web/fw/<name>/` に置く。
 ギャラリーは `tauri://localhost/fw/<name>/` から配信する（本物のアプリが `dist/` を配信するのと同じ形）。
 
-- 生成は `node scripts/gen-framework-demos.mjs`（ネットワーク必要・開発時のみ）。生成物は **コミット** する
+- 生成は `node scripts/gen/gen-framework-demos.mjs`（ネットワーク必要・開発時のみ）。生成物は **コミット** する
   ので CI は `npm install` をしない。
 - 埋め込み表 `examples/gallery/src/fw_assets.zig` も同スクリプトが自動生成（55 ファイル・2.4 MB）。
 - 9 デモは **同じ DOM・同じ CSS・同じ文言** で、違うのはフレームワーク名とバージョンだけ。

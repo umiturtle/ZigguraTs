@@ -5,7 +5,7 @@
 - **Branch**: `feature/m6-34-bridge-security-concurrency`
 - **Author**: M6-34 Builder
 - **Reviewer**: M6-34 Cross-Reviewer
-- **Scope**: `src/bridge/*`, `src/bridge_host.zig`, `internal/tasks/M6-34-bridge-security-concurrency.md`, `scripts/file-size-baseline.json`, `scripts/static-hygiene-baseline.json`, `tests/perf/perf-baseline.json`
+- **Scope**: `src/bridge/*`, `src/bridge_host.zig`, `internal/tasks/M6-34-bridge-security-concurrency.md`, `scripts/baselines/file-size.json`, `scripts/baselines/static-hygiene.json`, `scripts/baselines/perf.json`
 - **Upstream Reference**: `src/bridge/auth.zig`, `src/bridge/server.zig`, `src/bridge/sse.zig`, `src/bridge_host.zig`, `tests/perf/steady_state.zig`
 - **Next Step**: Independent Cross-Review (`Author != Reviewer`) of `git diff` + `bash scripts/gate.sh`, then commit/push and open PR `--base develop` with `Closes #91`.
 
@@ -40,7 +40,7 @@
 
 ## 3. 設計判断・技術メモ・ハマりどころ
 
-- `examples/counter/src/live.zig` と `tests/tauri/e2e_live.zig` は `BridgeServer.start()` 後に `srv.setEnv(&call_ctx)` を呼ぶため、`runtime_mu: Io.Mutex` で `(rpc_handler, env_ptr, env_type_id)` をスナップショット保護。
-- `tests/tauri/e2e_live.zig:258` は `bh.backing.windows.get(main_win).?.title` を参照しているため、`BridgeHost.backing` を軽量 `WindowStore`（`eval_log` / `extras_log` なし）として互換維持。
+- `examples/counter/src/live.zig` と `tests/e2e/tauri/e2e_live.zig` は `BridgeServer.start()` 後に `srv.setEnv(&call_ctx)` を呼ぶため、`runtime_mu: Io.Mutex` で `(rpc_handler, env_ptr, env_type_id)` をスナップショット保護。
+- `tests/e2e/tauri/e2e_live.zig:258` は `bh.backing.windows.get(main_win).?.title` を参照しているため、`BridgeHost.backing` を軽量 `WindowStore`（`eval_log` / `extras_log` なし）として互換維持。
 - `ArenaAllocator.reset(.{ .retain_with_limit = N })` は `@sizeOf(Node) + N` を確保するため `60 * 1024` とし、実測 `retained_bytes=61656 <= 65536`（旧 `1,339,396`）を達成。
 - `steady-eval-js-bridge-host` は `live_delta_bytes=0 <= 4096`（旧 `43,384`）を達成。

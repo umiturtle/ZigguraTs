@@ -2,7 +2,7 @@
 
 - **Status**: `done`
 - **Branch**: `arena/a52b9ce6-z-ts`（PR #16 に追加コミット。PR は増やさない）
-- **Scope**: 全 `*.md`、`src/docsite/**`、`src/cli/*.zig`、`build.zig`、`zigw`、`.github/workflows/*.yml`、`scripts/*.sh|py`、`scripts/check-docs.py`（規約 14 を追加）、`scripts/doc-sync.json`（再同期）
+- **Scope**: 全 `*.md`、`src/docsite/**`、`src/cli/*.zig`、`build.zig`、`zigw`、`.github/workflows/*.yml`、`scripts/*.sh|py`、`scripts/checks/check-docs.py`（規約 14 を追加）、`scripts/doc-sync.json`（再同期）
 - **Upstream Reference**: [`../../contributing/writing-docs.md`](../../../docs/contributing/writing-docs.md) 規約 14 / [`../../contributing/doc-sync.md`](../../../docs/contributing/doc-sync.md)（規約 13）
 - **Next Step**: なし（完了）。リポジトリ名を変更するときは、URL / チェックアウトパスに残した旧称と、
   デモの可視テキスト（生成器 + 生成物）をまとめて更新する。
@@ -44,7 +44,7 @@ URL は残ります。
 
 ## 3. 規約 14（再発防止）
 
-`scripts/check-docs.py` に追加。
+`scripts/checks/check-docs.py` に追加。
 
 - 走査: 全 `*.md` + `src/docsite/**/*.zig|css|js` + `src/cli/*.zig` + `build.zig` + `zigw`
   + `.github/workflows/*.yml` + `scripts/*.sh`
@@ -52,7 +52,7 @@ URL は残ります。
 - 頭文字を大文字にした表記・全部大文字の表記もエラー（小文字 `ziggurats` に統一）
 - `README.md` / `README.en.md` / 両索引 / `src/docsite/{site,i18n,main}.zig` /
   `src/cli/template.zig` に `ziggurats` が実際に出ることも検査
-- `scripts/check-docs.py` 自身は走査対象外（規約が旧称を字面で持つ必要があるため）
+- `scripts/checks/check-docs.py` 自身は走査対象外（規約が旧称を字面で持つ必要があるため）
 - 発火テスト: `docs/glossary.md` に旧称を 1 行足す → `legacy project name … in prose` で落ちる
   → 復元済み
 
@@ -72,8 +72,8 @@ ziggurats 0 → 380
 ./zigw test -Mroot=src/cli/mod.zig              → 43 tests
 ./zigw quick-test                                → 7 tests
 ./zigw doctest                                   → 20 blocks
-python3 scripts/check-docs.py                    → OK（規約 14 含む）
-python3 scripts/check-docs.py --sync             → 39 pairs を再同期
+python3 scripts/checks/check-docs.py                    → OK（規約 14 含む）
+python3 scripts/checks/check-docs.py --sync             → 39 pairs を再同期
 ./zigw build test                                → EXIT=0（3 OS CI と同じビルドグラフ）
 ./zigw docs-check                                → OK / pages=259 links=1173 api_undoc=0
 ```

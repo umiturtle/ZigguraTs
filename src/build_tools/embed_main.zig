@@ -642,13 +642,13 @@ fn formatDepFile(allocator: Allocator, dep_paths: []const []const u8) ![]u8 {
 
 test "joinDepPath normalizes slashes and avoids double slash" {
     const testing = std.testing;
-    const p1 = try joinDepPath(testing.allocator, "tests/ssg/fixtures/site", "index.html");
+    const p1 = try joinDepPath(testing.allocator, "tests/e2e/ssg/fixtures/site", "index.html");
     defer testing.allocator.free(p1);
-    try testing.expectEqualStrings("tests/ssg/fixtures/site/index.html", p1);
+    try testing.expectEqualStrings("tests/e2e/ssg/fixtures/site/index.html", p1);
 
-    const p2 = try joinDepPath(testing.allocator, "tests/ssg/fixtures/site/", "assets/app.js");
+    const p2 = try joinDepPath(testing.allocator, "tests/e2e/ssg/fixtures/site/", "assets/app.js");
     defer testing.allocator.free(p2);
-    try testing.expectEqualStrings("tests/ssg/fixtures/site/assets/app.js", p2);
+    try testing.expectEqualStrings("tests/e2e/ssg/fixtures/site/assets/app.js", p2);
 
     const p3 = try joinDepPath(testing.allocator, "dist\\\\", "sub/a.css");
     defer testing.allocator.free(p3);

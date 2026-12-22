@@ -42,7 +42,7 @@ invoke("setStep", {step:5}) →       Counter.set_step(&state, .{ .step = 5 })
 ### A minimal example that compiles (CI checks it)
 
 This is the diagram above with the `…` filled in. Blocks tagged `zig check` are compiled by
-[`scripts/doc-tests.py`](../../../../scripts/doc-tests.py), so a renamed API turns this page red.
+[`scripts/checks/doc-tests.py`](../../../../scripts/checks/doc-tests.py), so a renamed API turns this page red.
 
 ```zig check
 const std = @import("std");

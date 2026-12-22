@@ -196,7 +196,7 @@ Go の例は `_test.go` の中の関数で、`// Output:` コメントが付い�
 
 > 実行可能なドキュメントは、API の変化で古くならない。
 
-ziggurats の `scripts/doc-tests.py`（§3 P5 / P18）は、この仕組みの**前半（コンパイル）**を実装しました。
+ziggurats の `scripts/checks/doc-tests.py`（§3 P5 / P18）は、この仕組みの**前半（コンパイル）**を実装しました。
 後半（出力の一致）は未実装で、理由は「例の多くがウィンドウとイベントループを要する」からです。
 
 #### 2.5.4 Python — 用語集は「辞書」ではなく「ハブ」
@@ -466,9 +466,9 @@ API ページに至っては目次すら生成していない（`toc` を Markdo
 
 **ziggurats への含意**: すべての例を実行するのは無理（ウィンドウ・イベントループが要る）。
 だが**コンパイルは全例でできる**ので、そこを最低線にする。`zig check` を付けたブロックだけ
-が対象で、`scripts/doc-tests.py` が `zig test --test-no-exec` に通す。出力の一致は将来の拡張。
+が対象で、`scripts/checks/doc-tests.py` が `zig test --test-no-exec` に通す。出力の一致は将来の拡張。
 
-**判定基準**: `python3 scripts/doc-tests.py` が緑で、`zig check` ブロックが 2 本以上あること。
+**判定基準**: `python3 scripts/checks/doc-tests.py` が緑で、`zig check` ブロックが 2 本以上あること。
 **未達**: 出力一致（`// Output:`）は未実装。
 
 ---
@@ -606,7 +606,7 @@ OK docsite pages=221 links=731 assets=16158 words=495012 bytes=6757466 demos=60
 | `llms.txt` / `llms-full.txt` | なし | **あり** | サイドバーと同じ並びから生成 |
 | `sitemap.xml` / `404.html` | なし | **あり** | 行き止まりから戻れる |
 | 注記（`> [!NOTE]`） | なし | **4 種対応** | GitHub とサイトの両方で読める |
-| `zig check` ブロック | 0 | **2 本** | `scripts/doc-tests.py` が CI でコンパイル |
+| `zig check` ブロック | 0 | **2 本** | `scripts/checks/doc-tests.py` が CI でコンパイル |
 | `///` 内の内部参照 | **37 箇所** | **0**（公開ツリー） | `check-docs.py` の規約 3 が再発を止める |
 
 ### 4.2 できていること（他サイトと比べても強い部分）
@@ -654,7 +654,7 @@ OK docsite pages=221 links=731 assets=16158 words=495012 bytes=6757466 demos=60
 
 | 項目 | 状態 | 実装 |
 |---|---|---|
-| G4 例の検証（コンパイル） | **達成** | `scripts/doc-tests.py` + `zig check` 規約。`./zigw docs-check` と CI で実行 |
+| G4 例の検証（コンパイル） | **達成** | `scripts/checks/doc-tests.py` + `zig check` 規約。`./zigw docs-check` と CI で実行 |
 | G6 エラー索引 | **達成** | `docs/reference/errors.html`（118 項目、`error{…}` から生成） |
 | G7 用語集 | **達成** | [`../glossary.md`](../../docs/glossary.md)（31 項目、相互参照） |
 | G8 パンくず・種別・前後送り | **達成** | `site.zig` の `Crumb` / `kindLabel` / `NavLink` |

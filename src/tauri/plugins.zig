@@ -166,15 +166,16 @@ pub const PluginState = struct {
     }
 
     fn setRaw(self: *PluginState, key: []const u8, raw: []const u8) PluginError!void {
-        const key_copy = try self.allocator.dupe(u8, key);
-        errdefer self.allocator.free(key_copy);
         const value_copy = try self.allocator.dupe(u8, raw);
         errdefer self.allocator.free(value_copy);
-        const old = try self.store.fetchPut(self.allocator, key_copy, value_copy);
-        if (old) |entry| {
-            self.allocator.free(entry.key);
-            self.allocator.free(entry.value);
+        if (self.store.getPtr(key)) |existing| {
+            self.allocator.free(existing.*);
+            existing.* = value_copy;
+            return;
         }
+        const key_copy = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(key_copy);
+        try self.store.putNoClobber(self.allocator, key_copy, value_copy);
     }
 
     fn appendLog(self: *PluginState, level: []const u8, message: []const u8) PluginError!void {

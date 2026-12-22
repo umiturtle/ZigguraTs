@@ -83,7 +83,7 @@ Zig 0.17.0 の Debug は自前バックエンドを使う。同一モジュー�
 
 ### 3.4 検証を成果物にする
 
-`scripts/bench-dev-loop.py` を追加した。`bench` は編集→`v` 加算の実時間を測り、
+`scripts/ci/bench-dev-loop.py` を追加した。`bench` は編集→`v` 加算の実時間を測り、
 `--old-zts` で変更前リビジョンのバイナリとの真の A/B も取れる。`--min-speedup` を下回ると
 失敗する回帰ゲート。`verify` は型エラーと回復・dirty flag・到達不能ファイル・CSS 差し替え・
 `build.zig` 変更・デバウンの 8 不変条件を実プロセスで検査し、CI の CLI ジョブから常時実行する。

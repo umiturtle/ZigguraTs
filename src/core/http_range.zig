@@ -162,3 +162,14 @@ test "HTTP Range parser handles bounded, open-ended, suffix, clamped, 416, and m
     try testing.expect(evaluate("bytes=-", sample.len) == .ignore);
     try testing.expect(evaluate("bytes=abc-def", sample.len) == .ignore);
 }
+
+test "reversed ranges are ignored while out-of-bounds ranges remain unsatisfiable" {
+    const allocator = testing.allocator;
+    const reversed = try allocator.dupe(u8, "bytes=9-2");
+    defer allocator.free(reversed);
+    try testing.expect(evaluate(reversed, 10) == .ignore);
+    try testing.expect(evaluate("bytes=10-12", 10) == .unsatisfiable);
+    try testing.expect(evaluate("bytes=18446744073709551615-", 10) == .unsatisfiable);
+    try testing.expect(evaluate("bytes=0-18446744073709551615", 10) == .partial);
+    try testing.expect(evaluate("bytes=18446744073709551616-", 10) == .ignore);
+}

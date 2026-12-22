@@ -5,7 +5,7 @@
 - **Branch**: `feature/tauri-plugin-image-and-icon`
 - **Author**: Claude Code (ArenaAPI)
 - **Reviewer**: AGY
-- **Scope**: `src/tauri/`, `src/core/`, `src/webview/`, runtime bindings, and `tests/native/baseline.txt`
+- **Scope**: `src/tauri/`, `src/core/`, `src/webview/`, runtime bindings, and `scripts/baselines/os-boundary.txt`
 - **Upstream Reference**: Tauri v2 `packages/api/src/image.ts` and `packages/api/src/window.ts`
 - **Next Step**: Review the image wire contract and smoke-test a transparent rectangular icon on each desktop OS.
 

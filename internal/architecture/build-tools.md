@@ -101,6 +101,6 @@ const gen = tsgenBindings(b, .{
 | gzip（往復・決定論・空入力） | `src/build_tools/assets.zig` の単体テスト（全 OS） |
 | CSP 抽出（外部 script 除外・引用符内 `>`・大文字・重複・空要素） | 同上 |
 | マニフェスト（ソート・エスケープ・重複パス拒否・gzip/CSP の on/off） | 同上 |
-| 生成モジュールが実際に使えるか | `tests/ssg/embedded_consumer.zig`（実 `@embedFile` + `zts_web.Assets`） |
+| 生成モジュールが実際に使えるか | `tests/e2e/ssg/embedded_consumer.zig`（実 `@embedFile` + `zts_web.Assets`） |
 | `bindings.gen.ts` の鮮度 | `zig build check-bindings`（`zig build test` に組み込み済み） |
 | エンベッダが実際に走ったか | CI の `OK build-tools embed files=… raw=… gzip=… csp=… gz=…` マーカー |

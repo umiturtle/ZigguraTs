@@ -35,7 +35,7 @@ node bench/run.mjs --ipc-iterations 100 --out /tmp/bench-out
   Rust 側の起動・RSS・IPC は実ウィンドウ（表示サーバ）が必要なので、ヘッドレス CI では
   意図的に計測しません。
 * **RSS**: Linux の `/proc` 限定。他 OS では `skipped`。
-* **IPC / RSS**: `counter-live` がビルドできない環境（`tests/tauri/node_modules` 未導入など）。
+* **IPC / RSS**: `counter-live` がビルドできない環境（`tests/e2e/tauri/node_modules` 未導入など）。
 
 ## ファイル
 

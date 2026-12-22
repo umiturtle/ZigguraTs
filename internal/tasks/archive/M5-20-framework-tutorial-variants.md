@@ -20,13 +20,13 @@
 - `src/docsite/frameworks.zig`（JSON を `@embedFile` → picker の Markdown 表を生成。 existence テスト付き）
 - `src/docsite/main.zig`（`<!-- framework-picker -->` directive、日英）
 - `src/docsite/assets/site.js` / `site.css`（表を `<select>` に progressive enhance。JS 無しでも表が残る）
-- `scripts/gen-framework-tutorials.py`（カタログから 18 バリアント + 2 選択ページを生成）
+- `scripts/gen/gen-framework-tutorials.py`（カタログから 18 バリアント + 2 選択ページを生成）
 - `docs/learn/{ja,en}/tutorials/frameworks.md`（選択ハブ）
 - `docs/learn/{ja,en}/tutorials/counter-<id>.md` × 9（実 example のソースを埋め込む）
 - `docs/learn/{ja,en}/tutorials/{index,counter,todo,ui}.md`（picker と導線を追加）
 - `docs/INDEX{,.en}.md`（規約 11）、`docs/contributing/writing-docs.md`（規約 15 の説明）
 - `examples/frameworks/README{,.en}.md`（チュートリアルへの導線）
-- `scripts/check-docs.py`（規約 15: カタログ ↔ example ディレクトリ ↔ バリアント ↔ 埋め込みコードの一致）
+- `scripts/checks/check-docs.py`（規約 15: カタログ ↔ example ディレクトリ ↔ バリアント ↔ 埋め込みコードの一致）
 - `scripts/doc-sync.json`（規約 13）
 
 ## 設計の理由
@@ -56,7 +56,7 @@
     を `expandDirectives` に追加。4 本の既存チュートリアル × 2 言語すべてに picker を設置
   - `site.js` が表を `<select>` へ progressive enhance（JS 無しでも 10 個の実リンク）、
     `site.css` にライト／ダーク両対応のスタイル
-  - `scripts/gen-framework-tutorials.py` が 9 ライブラリ × 日英 = 18 バリアントと
+  - `scripts/gen/gen-framework-tutorials.py` が 9 ライブラリ × 日英 = 18 バリアントと
     日英の選択ハブを生成。各ページに**コミット済み example の実コード抜粋**を埋め込み
   - 規約 15: カタログ ↔ example ディレクトリ ↔ バリアント ↔ 埋め込みコード片 ↔
     生成ページの鮮度 ↔ サイト UI 资产 を機械検査

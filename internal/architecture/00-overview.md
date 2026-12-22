@@ -69,10 +69,10 @@ ziggurats の下位レイヤは、デスクトップ WebView フレームワー�
 | **`zts_build`**（ビルド時のみ） | `src/build_tools/{mod,assets,embed_main,tsgen_main}.zig` | `std` / `std.Build` のみ | アプリの `build.zig` から呼ぶ統合ヘルパー。`dist/` の決定論的 gzip・CSP ハッシュ・マニフェスト生成（`embedFrontend`）と、スキーマ → `bindings.gen.ts` の生成/検証（`tsgenBindings`）。**ランタイムには含まれない**（[`build-tools.md`](build-tools.md)）。 |
 | **`zts_docsite`**（ビルド時のみ） | `src/docsite/{mod,markdown,site,demos,main}.zig` | `std` のみ | ドキュメントサイト生成器。Markdown → HTML（GFM 相当）、サイドバー・検索インデックス、リンク/アセット検査、サンプルの公開（[`documentation-site.md`](documentation-site.md)）。 |
 
-> **CI 自動強制ガード**: `tests/standalone_modules.zig` と `tests/webview/verify_c_abi.c` に加え、
-> `scripts/check-os-boundary.py`（`ci-static`）が **公開モジュール間のファイル二重所有**・
+> **CI 自動強制ガード**: `tests/integration/standalone_modules.zig` と `tests/integration/verify_c_abi.c` に加え、
+> `scripts/checks/check-os-boundary.py`（`ci-static`）が **公開モジュール間のファイル二重所有**・
 > 未使用の宣言 import・native 配線漏れ・`WindowExtrasSnapshot` の no-op を検査します。
-> `tests/native/integration.zig` は `z_ts` + `zts_tauri` + `zts_webview` + `zts_tauri_native` +
+> `tests/integration/native.zig` は `z_ts` + `zts_tauri` + `zts_webview` + `zts_tauri_native` +
 > `zts_runtime_native` を**同一コンパイル**に置き、消費者が実際に行う結合を検証します。
 
 ---

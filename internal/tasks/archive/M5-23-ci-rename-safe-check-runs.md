@@ -3,7 +3,7 @@
 - **Status**: `done`
 - **Branch**: `arena/55f07ace-z-ts`（main `b5b8f6b` = PR #21 マージ後）
 - **Scope**: `.github/workflows/ci.yml`, `.github/workflows/pages.yml`,
-  `scripts/publish-check-run-summary.js`（新規）, `tests/ci/publish-check-run-summary.test.cjs`（新規）,
+  `scripts/ci/publish-check-run-summary.js`（新規）, `tests/integration/publish-check-run-summary.test.cjs`（新規）,
   `docs/environment/github-actions.md`, `docs/environment/github-actions.en.md`（存在する場合）,
   `scripts/doc-sync.json`, 本ファイル
 - **Upstream Reference**: [`../environment/github-actions.md`](../../environment/github-actions.md)
@@ -58,11 +58,11 @@
 
 ## Current State / Next Step
 
-- **現在**: 実装・ローカル検証まで完了。`scripts/publish-check-run-summary.js`、
-  `tests/ci/publish-check-run-summary.test.cjs`（7/7 pass）、`ci.yml` の 5 ステップ差し替え＋
+- **現在**: 実装・ローカル検証まで完了。`scripts/ci/publish-check-run-summary.js`、
+  `tests/integration/publish-check-run-summary.test.cjs`（7/7 pass）、`ci.yml` の 5 ステップ差し替え＋
   `node --test` の CI 実行、`pages.yml` の正規名解決、規約 18、環境 Doc、同期台帳
   （`--sync --date 2026-10-21`）まで反映済み。
-- **ローカル緑**: `node --test`（7/7）、`python3 scripts/check-docs.py`（176 md / 34 読者ページ × 2 言語）、
+- **ローカル緑**: `node --test`（7/7）、`python3 scripts/checks/check-docs.py`（176 md / 34 読者ページ × 2 言語）、
   `./zigw quick-test`（37 / 10 tests）、`./zigw fmt --check`、5 個の inline JS `node --check`、
   `pages.yml` の run ブロック `bash -n`。
 - **旧 CI run**: [`42810958509`](https://github.com/umiturtle/ZigguraTs/actions/runs/42810958509)

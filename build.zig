@@ -1,11 +1,13 @@
 const std = @import("std");
 const zts_build = @import("src/build_tools/mod.zig");
+const support = @import("build/support.zig");
+const steps = @import("build/steps.zig");
 
-fn detectSystemGtkWebkit(b: *std.Build) bool {
-    var code: u8 = 0;
-    _ = b.runAllowFail(&.{ "pkg-config", "--exists", "webkit2gtk-4.1", "gtk+-3.0" }, &code, .ignore) catch return false;
-    return code == 0;
-}
+const detectSystemGtkWebkit = support.detectSystemGtkWebkit;
+const withImport = support.withImport;
+const NativeBackends = support.NativeBackends;
+const WasmModules = support.WasmModules;
+const linkWebviewNativeDeps = support.linkWebviewNativeDeps;
 
 /// Inputs to the public `embedFrontendDir` build helper.
 pub const EmbedFrontendDirOptions = struct {
@@ -29,17 +31,11 @@ pub const EmbeddedFrontendDir = struct {
 
 /// Scans `opts.src_dir` at build time and generates a deterministic `zts_web.Assets` module
 /// backed by `@embedFile`, ready for `embedFrontendDir`-based static serving / SSG export.
-///
-/// ```zig
-/// const embedded = embedFrontendDir(b, web_mod, .{ .src_dir = b.path("frontend/dist") });
-/// // -> `embedded.module` is importable as `@import("embedded_frontend")`
-/// ```
 pub fn embedFrontendDir(
     b: *std.Build,
     web_mod: *std.Build.Module,
     opts: EmbedFrontendDirOptions,
 ) EmbeddedFrontendDir {
-    // `M5-01`: the scanner, the gzip twins and the CSP hashes all live in `src/build_tools/`.
     const embedded = zts_build.embedFrontend(b, .{
         .src_dir = opts.src_dir,
         .web_mod = web_mod,
@@ -49,79 +45,6 @@ pub fn embedFrontendDir(
     });
     return .{ .run = embedded.run, .module = embedded.module };
 }
-
-// Private variants reuse the public module's settings and read-only link inputs (including the
-// macOS shim), but have their own import table. Each artifact uses only one variant of a source.
-fn withImport(b: *std.Build, base: *const std.Build.Module, name: []const u8, replacement: *std.Build.Module) *std.Build.Module {
-    const variant = b.createModule(.{});
-    variant.init(b, .{ .existing = base });
-    variant.cached_graph = .{ .modules = &.{}, .names = &.{} };
-    variant.import_table = .empty;
-    for (base.import_table.keys(), base.import_table.values()) |key, mod| {
-        variant.addImport(key, if (std.mem.eql(u8, key, name)) replacement else mod);
-    }
-    return variant;
-}
-
-const NativeBackends = struct {
-    gtk: bool,
-    macos: bool,
-    windows: bool,
-
-    fn addOptions(self: NativeBackends, opts: *std.Build.Step.Options) void {
-        opts.addOption(bool, "enable_gtk", self.gtk);
-        opts.addOption(bool, "enable_macos", self.macos);
-        opts.addOption(bool, "enable_windows", self.windows);
-    }
-};
-
-const WasmModules = struct {
-    core: *std.Build.Module,
-    rpc: *std.Build.Module,
-    tauri: *std.Build.Module,
-    wasm: *std.Build.Module,
-
-    fn create(
-        b: *std.Build,
-        target: std.Build.ResolvedTarget,
-        optimize: std.builtin.Optimize,
-        strip: ?bool,
-        unwind_tables: ?std.builtin.UnwindTables,
-    ) WasmModules {
-        const agora_core_mod = b.dependency("agora", .{ .target = target, .optimize = optimize }).module("agora_core");
-        // Zig 0.17.1 crashes with SIGSEGV when a submodule explicitly passes `-fno-strip`
-        // (`strip = false`) inside a `wasm32-freestanding` `-Osmall` compilation.
-        if (agora_core_mod.strip == false) agora_core_mod.strip = null;
-        const Ctx = struct {
-            b: *std.Build,
-            target: std.Build.ResolvedTarget,
-            optimize: std.builtin.Optimize,
-            strip: ?bool,
-            unwind_tables: ?std.builtin.UnwindTables,
-            fn mod(self: @This(), root: []const u8, imports: []const std.Build.Module.Import) *std.Build.Module {
-                return self.b.createModule(.{
-                    .root_source_file = self.b.path(root),
-                    .target = self.target,
-                    .optimize = self.optimize,
-                    .strip = self.strip,
-                    .unwind_tables = self.unwind_tables,
-                    .link_libc = false,
-                    .imports = imports,
-                });
-            }
-        };
-        const ctx: Ctx = .{ .b = b, .target = target, .optimize = optimize, .strip = strip, .unwind_tables = unwind_tables };
-        const cast_import: std.Build.Module.Import = .{ .name = "zts_safe_cast", .module = ctx.mod("src/core/safe_cast.zig", &.{}) };
-        const escape_import: std.Build.Module.Import = .{ .name = "zts_escape", .module = ctx.mod("src/core/escape.zig", &.{}) };
-        const foundation = ctx.mod("src/core/foundation.zig", &.{ cast_import, escape_import, .{ .name = "agora_core", .module = agora_core_mod } });
-        const web = ctx.mod("src/core/web.zig", &.{.{ .name = "zts_foundation", .module = foundation }});
-        const rpc = ctx.mod("src/rpc/mod.zig", &.{ cast_import, escape_import, .{ .name = "zts_foundation", .module = foundation } });
-        const core = ctx.mod("src/core/mod.zig", &.{ .{ .name = "zts_foundation", .module = foundation }, .{ .name = "zts_web", .module = web } });
-        const tauri = ctx.mod("src/tauri/mod.zig", &.{ .{ .name = "zts_foundation", .module = foundation }, .{ .name = "zts_web", .module = web }, .{ .name = "zts_core", .module = core }, .{ .name = "zts_rpc", .module = rpc } });
-        const wasm = ctx.mod("src/wasm/mod.zig", &.{ cast_import, escape_import, .{ .name = "zts_foundation", .module = foundation }, .{ .name = "zts_core", .module = core }, .{ .name = "zts_rpc", .module = rpc }, .{ .name = "zts_tauri", .module = tauri } });
-        return .{ .core = core, .rpc = rpc, .tauri = tauri, .wasm = wasm };
-    }
-};
 
 /// Configures the public modules, executables, and repository test steps.
 pub fn build(b: *std.Build) void {
@@ -247,23 +170,6 @@ pub fn build(b: *std.Build) void {
     // `use_pkg_config = .no` is mandatory: the GitHub-hosted Windows runners have no `pkg-config`
     // executable, and Zig's default (`.yes`) turns every `kernel32` lookup into a hard configure
     // error before the linker ever runs.
-    const linkWebviewNativeDeps = struct {
-        fn apply(mod: *std.Build.Module, native: NativeBackends) void {
-            if (native.gtk) {
-                for ([_][]const u8{ "gtk+-3.0", "webkit2gtk-4.1", "libsoup-3.0", "javascriptcoregtk-4.1" }) |lib|
-                    mod.linkSystemLibrary(lib, .{});
-            }
-            if (native.macos) {
-                mod.linkFramework("Cocoa", .{});
-                mod.linkFramework("WebKit", .{});
-                mod.linkFramework("Foundation", .{});
-            }
-            if (native.windows) {
-                for ([_][]const u8{ "user32", "kernel32", "ole32", "oleaut32", "shlwapi", "dwmapi", "advapi32", "gdi32", "shell32", "comdlg32" }) |lib|
-                    mod.linkSystemLibrary(lib, .{ .use_pkg_config = .no });
-            }
-        }
-    }.apply;
     linkWebviewNativeDeps(webview_mod, backends);
     if (backends.macos) {
         // Pure C ABI Objective-C shim: no `@cImport`, no `addTranslateC`, ~2s cold link.
@@ -423,7 +329,7 @@ pub fn build(b: *std.Build) void {
     // Standalone external-consumer simulation: links ONLY standalone foundation modules
     // WITHOUT `zts_core` or `z_ts`!
     const standalone_consumer_mod = b.createModule(.{
-        .root_source_file = b.path("tests/standalone_modules.zig"),
+        .root_source_file = b.path("tests/integration/standalone_modules.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
@@ -456,7 +362,7 @@ pub fn build(b: *std.Build) void {
     const wasm_deps = WasmModules.create(b, wasm_target, wasm_optimize, wasm_strip, wasm_unwind);
 
     const wasm_app_mod = b.createModule(.{
-        .root_source_file = b.path("tests/ssg/wasm_app.zig"),
+        .root_source_file = b.path("tests/e2e/ssg/wasm_app.zig"),
         .target = wasm_target,
         .optimize = wasm_optimize,
         .strip = wasm_strip,
@@ -472,7 +378,7 @@ pub fn build(b: *std.Build) void {
 
     // Native copy of the very same spec (`std.testing.allocator` zero-leak lifecycle proof).
     const wasm_app_native_mod = b.createModule(.{
-        .root_source_file = b.path("tests/ssg/wasm_app.zig"),
+        .root_source_file = b.path("tests/e2e/ssg/wasm_app.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
@@ -483,9 +389,9 @@ pub fn build(b: *std.Build) void {
     const wasm_app_native_tests = b.addTest(.{ .root_module = wasm_app_native_mod });
 
     // Inbound SSG: generate an `zts_web.Assets` module from a multi-page frontend build tree.
-    const embedded_frontend = embedFrontendDir(b, web_mod, .{ .src_dir = b.path("tests/ssg/fixtures/site"), .module_name = "embedded_frontend" });
+    const embedded_frontend = embedFrontendDir(b, web_mod, .{ .src_dir = b.path("tests/e2e/ssg/fixtures/site"), .module_name = "embedded_frontend" });
     const embedded_consumer_mod = b.createModule(.{
-        .root_source_file = b.path("tests/ssg/embedded_consumer.zig"),
+        .root_source_file = b.path("tests/e2e/ssg/embedded_consumer.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
@@ -497,7 +403,7 @@ pub fn build(b: *std.Build) void {
 
     // Native SSG exporter CLI (reads the compiled `.wasm`, writes `dist/`).
     const export_demo_mod = b.createModule(.{
-        .root_source_file = b.path("tests/ssg/export_demo.zig"),
+        .root_source_file = b.path("tests/e2e/ssg/export_demo.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
@@ -511,7 +417,7 @@ pub fn build(b: *std.Build) void {
     run_export.addArg("--wasm");
     run_export.addFileArg(wasm_app_exe.getEmittedBin());
     run_export.addArg("--assets");
-    run_export.addArg("tests/ssg/fixtures/assets");
+    run_export.addArg("tests/e2e/ssg/fixtures/assets");
     run_export.addArg("--out");
     const dist_dir = run_export.addOutputDirectoryArg("dist");
 
@@ -525,7 +431,7 @@ pub fn build(b: *std.Build) void {
     });
     c_abi_mod.addIncludePath(b.path("include"));
     c_abi_mod.addCSourceFile(.{
-        .file = b.path("tests/webview/verify_c_abi.c"),
+        .file = b.path("tests/integration/verify_c_abi.c"),
         .flags = &.{ "-std=c99", "-Wall", "-Wextra", "-Werror" },
     });
     // The static archive is the only production artifact that forces the flat C entry points.
@@ -579,7 +485,7 @@ pub fn build(b: *std.Build) void {
     // installed so `ci-windows` can execute the exact shipped binary.
     if (backends.windows) {
         const smoke_mod = b.createModule(.{
-            .root_source_file = b.path("tests/webview/windows_smoke.zig"),
+            .root_source_file = b.path("tests/e2e/webview/windows_smoke.zig"),
             .target = target,
             .optimize = optimize,
             .strip = strip,
@@ -599,7 +505,7 @@ pub fn build(b: *std.Build) void {
         // browser callback must surface as plain stderr in the CI log (and not as an opaque
         // "1 crash" in the test runner's accounting). `zig build test` depends on it below.
         const e2e_mod = b.createModule(.{
-            .root_source_file = b.path("tests/webview/windows_e2e.zig"),
+            .root_source_file = b.path("tests/e2e/webview/windows_e2e.zig"),
             .target = target,
             .optimize = optimize,
             .strip = strip,
@@ -627,7 +533,7 @@ pub fn build(b: *std.Build) void {
     const tauri_native_tests = b.addTest(.{ .root_module = tauri_native_mod });
     const runtime_native_tests = b.addTest(.{ .root_module = test_runtime_native_mod });
     const native_integration_mod = b.createModule(.{
-        .root_source_file = b.path("tests/native/integration.zig"),
+        .root_source_file = b.path("tests/integration/native.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
@@ -652,15 +558,15 @@ pub fn build(b: *std.Build) void {
 
     // Bundle unmodified upstream `@tauri-apps/api` v2 (`tsc --noEmit --strict` + `esbuild`) and
     // run full live E2E tests against BOTH `BridgeServer`+Node22 (all 3 OSes) AND `WebKit2GTK 4.1`!
-    const prepare_tauri_js = b.addSystemCommand(&.{ "node", "scripts/prepare-tauri-e2e.mjs" });
+    const prepare_tauri_js = b.addSystemCommand(&.{ "node", "scripts/ci/prepare-tauri-e2e.mjs" });
     const bundled_tauri_js = prepare_tauri_js.addOutputFileArg("e2e_suite.bundle.js");
     // Invalidate bundle whenever TS sources or lockfile change
-    prepare_tauri_js.addFileInput(b.path("tests/tauri/src/e2e_suite.ts"));
-    prepare_tauri_js.addFileInput(b.path("tests/tauri/src/generated_api.ts"));
-    prepare_tauri_js.addFileInput(b.path("tests/tauri/package.json"));
+    prepare_tauri_js.addFileInput(b.path("tests/e2e/tauri/src/e2e_suite.ts"));
+    prepare_tauri_js.addFileInput(b.path("tests/e2e/tauri/src/generated_api.ts"));
+    prepare_tauri_js.addFileInput(b.path("tests/e2e/tauri/package.json"));
 
     const tauri_e2e_mod = b.createModule(.{
-        .root_source_file = b.path("tests/tauri/e2e_live.zig"),
+        .root_source_file = b.path("tests/e2e/tauri/e2e_live.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
@@ -672,7 +578,7 @@ pub fn build(b: *std.Build) void {
     });
     // 4-mode isomorphism gate: run the SAME `@tauri-apps/api` v2 bundle against the
     // serverless `wasm32-freestanding` build over a static-file host (static CDN semantics).
-    const run_wasm_e2e = b.addSystemCommand(&.{ "node", "tests/ssg/node_wasm_runner.mjs" });
+    const run_wasm_e2e = b.addSystemCommand(&.{ "node", "tests/e2e/ssg/node_wasm_runner.mjs" });
     run_wasm_e2e.addDirectoryArg(dist_dir);
     run_wasm_e2e.addFileArg(bundled_tauri_js);
 
@@ -803,43 +709,18 @@ pub fn build(b: *std.Build) void {
     if (c_embed_run) |run_embed| test_step.dependOn(&run_embed.step);
     b.step("test-native-integration", "Run the OS boundary integration tests").dependOn(&b.addRunArtifact(native_integration_tests).step);
 
-    // M6-32 adversarial security, concurrency/teardown stress & durability suites (#89).
-    const guardrails_strict = b.option(bool, "guardrails-strict", "Fail on known-debt probes tracked in open issues (#96)") orelse false;
-    const probe_exe = b.addExecutable(.{
-        .name = "zts_adversarial_probe",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/adversarial/panic_probe.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = false,
-            .imports = &.{ .{ .name = "zts_core", .module = core_mod }, .{ .name = "zts_tauri", .module = tauri_mod } },
-        }),
+    steps.addGuardrailSteps(b, .{
+        .target = target,
+        .optimize = optimize,
+        .test_root_mod = test_root_mod,
+        .core_mod = core_mod,
+        .rpc_mod = rpc_mod,
+        .bridge_mod = bridge_mod,
+        .test_webview_mod = test_webview_mod,
+        .tauri_mod = tauri_mod,
+        .bundler_mod = bundler_mod,
+        .test_step = test_step,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
     });
-    const guardrails_opts = b.addOptions();
-    guardrails_opts.addOption(bool, "strict", guardrails_strict);
-    guardrails_opts.addOptionPath("probe_bin", probe_exe.getEmittedBin());
-    const stress_opts = b.addOptions();
-    stress_opts.addOption(bool, "strict", guardrails_strict);
-    stress_opts.addOption([]const u8, "probe_bin", "");
-    const adv_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("tests/adversarial/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = false,
-        .imports = &.{ .{ .name = "z_ts", .module = test_root_mod }, .{ .name = "zts_core", .module = core_mod }, .{ .name = "zts_rpc", .module = rpc_mod }, .{ .name = "zts_bridge", .module = bridge_mod }, .{ .name = "zts_webview", .module = test_webview_mod }, .{ .name = "zts_tauri", .module = tauri_mod }, .{ .name = "guardrails_options", .module = guardrails_opts.createModule() } },
-    }) });
-    const run_adv = b.addRunArtifact(adv_tests);
-    run_adv.has_side_effects = true;
-    b.step("adversarial-test", "Run M6-32 adversarial security & parser DoS suite").dependOn(&run_adv.step);
-
-    const stress_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("tests/stress/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = false,
-        .imports = &.{ .{ .name = "z_ts", .module = test_root_mod }, .{ .name = "zts_core", .module = core_mod }, .{ .name = "zts_rpc", .module = rpc_mod }, .{ .name = "zts_bridge", .module = bridge_mod }, .{ .name = "zts_webview", .module = test_webview_mod }, .{ .name = "zts_tauri", .module = tauri_mod }, .{ .name = "guardrails_options", .module = stress_opts.createModule() } },
-    }) });
-    const run_stress = b.addRunArtifact(stress_tests);
-    run_stress.has_side_effects = true;
-    b.step("stress-test", "Run M6-32 concurrency, teardown & durability stress suite").dependOn(&run_stress.step);
 }

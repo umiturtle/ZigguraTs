@@ -6,19 +6,19 @@
 - **PR Head**: `feature/anti-bloat-ratchet-and-split-core`
 - **Author**: Claude Code (ArenaAPI)
 - **Reviewer**: AGY Gemini4Hydrogen
-- **Scope**: `src/rpc/codec*.zig`, `src/tauri/window*.zig`, `scripts/check-file-sizes.py`, `scripts/file-size-baseline.json`, `scripts/status.sh`, `scripts/check-docs.py`, `.github/workflows/ci.yml`, `AGENTS.md`, `docs/tasks/archive/`
+- **Scope**: `src/rpc/codec*.zig`, `src/tauri/window*.zig`, `scripts/checks/check-file-sizes.py`, `scripts/baselines/file-size.json`, `scripts/status.sh`, `scripts/checks/check-docs.py`, `.github/workflows/ci.yml`, `AGENTS.md`, `docs/tasks/archive/`
 - **Upstream Reference**: none (repository hygiene)
-- **Next Step**: Review the PR; after merge, every PR that shrinks a legacy file should run `python3 scripts/check-file-sizes.py --ratchet`.
+- **Next Step**: Review the PR; after merge, every PR that shrinks a legacy file should run `python3 scripts/checks/check-file-sizes.py --ratchet`.
 
 ## 1. Definition of Done
 
 - [x] Every `done` task shard moved to `docs/tasks/archive/` (37 shards); relative links inside and pointing at them fixed.
 - [x] `scripts/status.sh` `[3]` lists only active shards and prints one `(+ N done shard(s) archived …)` line.
-- [x] `scripts/check-docs.py` still link-checks `docs/tasks/archive/*.md` (recursive `docs/**/*.md`) and now requires archived shards to be `done` and active shards to not be `done`.
+- [x] `scripts/checks/check-docs.py` still link-checks `docs/tasks/archive/*.md` (recursive `docs/**/*.md`) and now requires archived shards to be `done` and active shards to not be `done`.
 - [x] `src/rpc/codec.zig` (2,037 lines) split into a 99-line facade + `codec_{options,check,encode,decode,decode_object,free}.zig` + `codec_{boundary,regression}_test.zig`.
 - [x] `src/tauri/window.zig` (1,917 lines) split into a 249-line facade + `window_{types,options,registry,support}.zig` + `window_commands_{query,lifecycle,extras,test}.zig`.
 - [x] Public API identical (23 / 30 `pub` decls re-exported with `///` docs); test counts identical (16 / 7); all wired via `test { _ = …; }`.
-- [x] `scripts/check-file-sizes.py` (+ `--ratchet`, `--self-test`) and `scripts/file-size-baseline.json` (23 legacy files), wired into `ci-static`; rule documented in `AGENTS.md` §2.3-5.
+- [x] `scripts/checks/check-file-sizes.py` (+ `--ratchet`, `--self-test`) and `scripts/baselines/file-size.json` (23 legacy files), wired into `ci-static`; rule documented in `AGENTS.md` §2.3-5.
 
 ## 2. Checkpoint
 

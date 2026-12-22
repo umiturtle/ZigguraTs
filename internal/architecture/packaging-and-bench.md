@@ -184,7 +184,7 @@ Rust 側は `cargo` と `vendor/tauri` の helloworld crate が無い環境で�
 Rust ツールチェーンは `scripts/setup-toolchains.sh --rust` でしか入らないため CI（`ci-cli` の
 Linux マトリクス）では ziggurats 側だけを実測し、Check Run Summary とアーティファクト
 `bench-results-linux` に出します。ローカルでは `--skip-rust` で同じ実行ができます。
-`npm ci --prefix tests/tauri` は Live Preview の `invoke` 往復にだけ必要です（生成アプリの
+`npm ci --prefix tests/e2e/tauri` は Live Preview の `invoke` 往復にだけ必要です（生成アプリの
 ビルド・起動・サイズはそれに依存しません）。
 
 数値を README に手で書かないこと。ベンチは必ず CI の Check Summary を正とします（手で書いた

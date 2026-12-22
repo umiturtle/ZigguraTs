@@ -75,7 +75,7 @@
 ## 4. 結果
 
 - `examples/counter` の `embedFrontendDir` 写し（約 40 行）が消え、共通実装 1 つになった。
-- 生成物に gzip 双子と CSP ハッシュが入り、`tests/ssg/embedded_consumer.zig` が実物を検証する。
+- 生成物に gzip 双子と CSP ハッシュが入り、`tests/e2e/ssg/embedded_consumer.zig` が実物を検証する。
 - `examples/counter/web/bindings.gen.ts` は **コミット済み**で、`zig build check-bindings` が
   鮮度を保証する。CI の Linux ジョブは `OK build-tools embed …` マーカーを必須にしている。
 - **解消済み（M5-19 / P0-4）**: 生成された `assets: web.Assets` が `gzip_entries` を保持し、

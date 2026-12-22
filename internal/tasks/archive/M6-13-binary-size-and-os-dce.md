@@ -34,7 +34,7 @@ The generated frontend differs by 57 raw bytes (14 gzip bytes) from longer esbui
 
 ## Local verification
 
-- `./zigw quick-test`, `python3 scripts/check-docs.py` (including `--sync`), `python3 scripts/check-os-boundary.py`, `bash scripts/gitflow.sh --self-test`, and `./zigw fmt --check src/ tests/ examples/ build.zig build.zig.zon` passed.
+- `./zigw quick-test`, `python3 scripts/checks/check-docs.py` (including `--sync`), `python3 scripts/checks/check-os-boundary.py`, `bash scripts/gitflow.sh --self-test`, and `./zigw fmt --check src/ tests/ examples/ build.zig build.zig.zon` passed.
 - `./zigw build docs --summary all`: 3/3 steps passed, `api_undoc=0`.
 - `./zigw build -Dtarget=x86_64-windows-gnu --summary all`: 12/12 steps passed. The Windows executables were cross-built, not run.
 - Counter ReleaseSmall `build test`: 16/16 steps and 13/13 tests passed, including the mock desktop self-test and the Live Preview and WASM probes.

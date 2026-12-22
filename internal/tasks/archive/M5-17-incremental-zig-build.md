@@ -2,7 +2,7 @@
 
 - **Status**: `done`
 - **Branch**: `arena/e32503eb-z-ts`（main `aa2a054` 起点）
-- **Scope**: `src/cli/{devserver,main,template,mod,incremental,check_server}.zig`, `scripts/bench-dev-loop.py`（新規）, `docs/reference/cli{,.en}.md`, `docs/learn/{ja,en}/{start,tutorials/counter,guides/troubleshooting}.md`, `docs/architecture/incremental-dev-build.md`（新規）, `docs/decisions/0020-incremental-dev-build.md`（新規）, `scripts/doc-sync.json`
+- **Scope**: `src/cli/{devserver,main,template,mod,incremental,check_server}.zig`, `scripts/ci/bench-dev-loop.py`（新規）, `docs/reference/cli{,.en}.md`, `docs/learn/{ja,en}/{start,tutorials/counter,guides/troubleshooting}.md`, `docs/architecture/incremental-dev-build.md`（新規）, `docs/decisions/0020-incremental-dev-build.md`（新規）, `scripts/doc-sync.json`
 - **Upstream Reference**: [`../../architecture/00-overview.md`](../../architecture/00-overview.md) / `AGENTS.md` §2（キャッシュ揮発）
 - **Next Step**: なし（完了）。次のボトルネックはポーリング（50 ms）＋まとめ（60 ms）。
   [`../../architecture/incremental-dev-build.md`](../../architecture/incremental-dev-build.md) §5 を参照。
@@ -68,7 +68,7 @@
 
 ## 3. 検証（実施済み）
 
-### 3.1 ベンチ（`scripts/bench-dev-loop.py bench --old-zts …`）
+### 3.1 ベンチ（`scripts/ci/bench-dev-loop.py bench --old-zts …`）
 
 変更前リビジョン `aa2a054` を `git archive` で別ディレクトリに展開して `zts` をビルドし、
 そのバイナリで生成したプロジェクトを baseline にした**真の A/B**。
@@ -113,7 +113,7 @@ Persistent compiler server: first update 440 ms -> 3 ms, type error 11 ms
 ./zigw quick-test                    → 7 tests
 ./zigw build test                    → EXIT=0
 ./zigw fmt --check src/ build.zig build.zig.zon → OK
-python3 scripts/check-docs.py        → OK（--sync で台帳再同期）
+python3 scripts/checks/check-docs.py        → OK（--sync で台帳再同期）
 ./zigw docs-check                    → OK
 ```
 

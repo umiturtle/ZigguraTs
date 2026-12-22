@@ -17,7 +17,7 @@
 - [x] **`HttpState.readBody` vs `closeBody` 並行 UAF (`src/tauri/http/mod.zig`, `src/tauri/http/tests.zig`)**: `BodyEntry` (`in_flight` / `closing`) + `Io.Condition` により読み取りと解放を排他・遅延解放化し、決定的バリアテストと多スレッド並行テストを追加。
 - [x] **`pe.injectAlloc` OOM パニック (`src/bundler/pe.zig`)**: `allocator.dupe(u8, bytes) catch unreachable` を `try` に変更し、空リソース・フルリソース双方の OOM テストを追加。
 - [x] **`notification|notify` / `appendLog` OOM リーク (`src/tauri/plugins.zig`)**: スコープ分割・`errdefer`・`ensureUnusedCapacity`/`appendAssumeCapacity` により OOM リークと早期 eviction 破壊を防ぎ、ベースライン行数（`<= 906`）を維持して `checkAllAllocationFailures` テストを追加。
-- [x] `AGORA_ROOT=/home/antigravity/umiturtle/Agora bash scripts/gate.sh`, `python3 scripts/check-os-boundary.py --strict`, および Windows/macOS cross-target `--test-no-exec` がすべて通過（0 leaks）。
+- [x] `AGORA_ROOT=/home/antigravity/umiturtle/Agora bash scripts/gate.sh`, `python3 scripts/checks/check-os-boundary.py --strict`, および Windows/macOS cross-target `--test-no-exec` がすべて通過（0 leaks）。
 - [x] 独立クロスレビュー (`zts-reviewer`, `Author != Reviewer`) で `VERDICT: PASS` を取得。
 - [ ] 3-OS GitHub Actions CI green.
 
@@ -30,7 +30,7 @@
   - `src/tauri/plugins.zig` (890行、ベースライン906行以下): `NotificationCommands.notify` と `PluginState.appendLog` にブロックスコープ内の `dupe` + `errdefer` + `ensureUnusedCapacity` / `appendAssumeCapacity` を導入し、OOM 時のリーク・早期ドロップおよび `evalJs` 用 `scratch` 失敗時の `errdefer` 誤爆を解消（`t`/`b` の `defer scratch.free` 追記・`toOwnedSlice` 削除）。`expectBody` テストヘルパ化と `checkAllAllocationFailures` を追加（7/7 pass）。
   - `src/tauri/http/mod.zig` (508行) & `src/tauri/http/tests.zig` (506行): `BodyEntry` に `in_flight` / `closing`、`HttpState` に `Io.Condition` を導入し、`readBody` の直列化および進行中 `closeBody` 時の遅延 `release` + `body.close()` 化、飽和加算 `read_total` を実装。決定的バリアテスト・3スレッド50ボディ競合テストを追加（188/188 `zts_tauri` pass）。
   - `src/bundler/pe.zig` (537行): 空リソース時の `allocator.dupe(u8, bytes) catch unreachable` を `try allocator.dupe(u8, bytes)` に変更し、`testing.failing_allocator` および `checkAllAllocationFailures` テストを追加（38/38 `bundler` pass）。
-  - `AGORA_ROOT=/home/antigravity/umiturtle/Agora bash scripts/gate.sh` (`ALL GATES PASSED`)、`python3 scripts/check-os-boundary.py --strict` (`OK os-boundary findings=0 known=0`)、`x86_64-windows-gnu` / `aarch64-macos` cross-target `--test-no-exec` 通過確認済み。
+  - `AGORA_ROOT=/home/antigravity/umiturtle/Agora bash scripts/gate.sh` (`ALL GATES PASSED`)、`python3 scripts/checks/check-os-boundary.py --strict` (`OK os-boundary findings=0 known=0`)、`x86_64-windows-gnu` / `aarch64-macos` cross-target `--test-no-exec` 通過確認済み。
   - 独立クロスレビュー (`zts-reviewer`, `e6786cd1`) がコミット `82f319d` の全差分・行数上限・ゲート・クロスコンパイルを再検証し `VERDICT: PASS`。
 - **作業中・直前の状態**:
   - Push して PR (`--base develop`, `Closes #104`) を作成し、3 OS CI 完了を確認する。

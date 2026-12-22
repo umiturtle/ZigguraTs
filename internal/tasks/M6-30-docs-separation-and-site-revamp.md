@@ -16,7 +16,7 @@
 - [x] AI エージェント向け内部資料（`tasks/`, `architecture/`, `decisions/`, `environment/`, `roadmap/`, `tauri-internals*`）を `internal/` へ分離し、完了済み 21 シャードを `internal/tasks/archive/` へ整理
 - [x] [`AGENTS.md`](../../AGENTS.md) を `internal/` パスと純粋 gitflow・ツール非依存のマルチエージェント並列実行プレイブックへ更新
 - [x] [`src/docsite/`](../../src/docsite/main.zig) から `AGENTS.md` / `internal/` / `docs/internals/` を完全除外し、人間向けサイトのデザイン（Topnav・折りたたみサイドバー・Stone/Amber テーマ・Hero + 3 成果物 Bento）を刷新
-- [ ] `python3 scripts/check-docs.py --sync`、`./zigw quick-test`、`./zigw build docs`、静的検査・フォーマット検査・3 OS CI の全通過
+- [ ] `python3 scripts/checks/check-docs.py --sync`、`./zigw quick-test`、`./zigw build docs`、静的検査・フォーマット検査・3 OS CI の全通過
 
 ---
 

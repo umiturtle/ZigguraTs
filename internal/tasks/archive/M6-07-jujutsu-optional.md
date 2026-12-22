@@ -55,4 +55,4 @@ git のまま維持する。
 - `jj --version` → `jj 0.47.1-d16ee1fc88a72c54142241b079a34bbf3b033bc0`
 - `jj bookmark list` → `main` / `develop` / `feature/gitflow-adoption` / `arena/*` を確認
 - `bash scripts/status.sh` → `jujutsu: READY (0.47.1…), colocated`
-- `python3 scripts/check-docs.py` → `Documentation check OK (182 markdown files verified)`
+- `python3 scripts/checks/check-docs.py` → `Documentation check OK (182 markdown files verified)`

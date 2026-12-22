@@ -15,8 +15,8 @@ examples/gallery/src/fw_assets.zig   上記を @embedFile する表（自動生�
 
 ```bash
 # 依存の導入とビルドはこのスクリプトだけ（ネットワークが必要）
-node scripts/gen-framework-demos.mjs            # 9 つ全部
-node scripts/gen-framework-demos.mjs react      # 1 つだけ（他はそのまま残る）
+node scripts/gen/gen-framework-demos.mjs            # 9 つ全部
+node scripts/gen/gen-framework-demos.mjs react      # 1 つだけ（他はそのまま残る）
 ```
 
 生成物は **コミットする** ので、CI は `npm install` をしません（毎チャットのコールドスタート対策）。
@@ -88,7 +88,7 @@ Zig 側のカウンタを増減し、押すたびに seal が変わります。�
 3 コマンド）、[`examples/gallery/src/web/zig-bridge.js`](../gallery/src/web/zig-bridge.js)
 （`DOCUMENT_START` で注入するブリッジ）です。無改造の `js_bootstrap` が作る
 `window.__TAURI_INTERNALS__.invoke` をそのまま使います。CI は manifest の `zig_online` / `zig_invoked` が
-9 件すべて `true` でないと赤くなります（`scripts/verify-screenshots.mjs --require-zig`）。
+9 件すべて `true` でないと赤くなります（`scripts/ci/verify-screenshots.mjs --require-zig`）。
 
 ## 各フレームワークのビルド方法と注意点
 

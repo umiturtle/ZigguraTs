@@ -160,7 +160,7 @@ zig build-exe ... -Mroot=src/main.zig ... -fno-emit-bin ... --listen=-
 
 ## 4. 検証
 
-### 4.1 ベンチ（[`scripts/bench-dev-loop.py`](../../scripts/bench-dev-loop.py)）
+### 4.1 ベンチ（[`scripts/ci/bench-dev-loop.py`](../../scripts/ci/bench-dev-loop.py)）
 
 * `bench`: `zts dev` を実プロセスで起動し、`src/main.zig` を編集して `/__zts_dev__/state` の
   `v` が進むまでの**実時間**を計測。`ZTS_DEV_BUILD=full`（同一バイナリで旧コストを再現）と
@@ -214,7 +214,7 @@ Persistent compiler server (direct protocol probe)
                                         生成テンプレートの check step、argv パーサ）
 ./zigw quick-test / build test        → 7 / EXIT=0
 ./zigw fmt --check src/ build.zig build.zig.zon → OK
-python3 scripts/check-docs.py → OK（--sync で台帳を更新）
+python3 scripts/checks/check-docs.py → OK（--sync で台帳を更新）
 ```
 
 ## 5. 制約と今後

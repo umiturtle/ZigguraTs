@@ -1,0 +1,5 @@
+{
+  "idle-wakeup-macos-cocoa": "wakeups=2 limit=1 detail=Cocoa zts_macos_step polls via dateWithTimeIntervalSinceNow (Issue #93)",
+  "idle-wakeup-windows-win32": "wakeups=2 limit=1 detail=Win32 MsgWaitForMultipleObjectsEx uses finite 1000ms timeout (Issue #93)",
+  "steady-tray-set-tooltip": "live_delta_bytes=52384 limit=1024 detail=1000 plugin:tray|set_tooltip calls (Issue #95)"
+}

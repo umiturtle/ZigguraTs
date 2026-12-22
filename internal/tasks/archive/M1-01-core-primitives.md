@@ -17,7 +17,7 @@
 - [x] `src/core/geometry.zig`: `LogicalPx` / `PhysicalPx` 型安全分離、DPI スケール変換、macOS Y軸反転、Straight RGBA ⇔ Premultiplied BGRA / CSS Hex パーサ
 - [x] `src/core/host.zig`: OS 非依存 `Host` Fat-Pointer VTable 契約 & インメモリスライステスト用 `RecordingHost`
 - [x] `src/core/mod.zig` & `src/root.zig`: Debug / `ReleaseFast` 全 11 テスト通過（リーク 0B）および Windows / macOS クロスコンパイル検証通過
-- [x] `python3 scripts/check-docs.py`・`./zigw fmt --check`・GitHub Actions 3-OS CI グリーン確認
+- [x] `python3 scripts/checks/check-docs.py`・`./zigw fmt --check`・GitHub Actions 3-OS CI グリーン確認
 
 ---
 

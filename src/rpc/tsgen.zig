@@ -849,7 +849,7 @@ test "tsgen passes real `tsc --noEmit --strict --exactOptionalPropertyTypes --er
         .window = WindowPlugin,
     });
 
-    // Write generated `bindings.gen.ts` + copy `tests/tsgen/verify_client.ts` into an isolated temp directory
+    // Write generated `bindings.gen.ts` + copy `tests/e2e/tsgen/verify_client.ts` into an isolated temp directory
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -860,7 +860,7 @@ test "tsgen passes real `tsc --noEmit --strict --exactOptionalPropertyTypes --er
 
     const verify_src = try std.Io.Dir.cwd().readFileAlloc(
         testing.io,
-        "tests/tsgen/verify_client.ts",
+        "tests/e2e/tsgen/verify_client.ts",
         testing.allocator,
         .unlimited,
     );

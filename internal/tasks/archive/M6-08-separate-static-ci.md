@@ -52,4 +52,4 @@ docs の同期漏れ（`check-docs.py --sync` 忘れ）が Linux ネイティブ
 ## 4. 検証ログ
 
 - `ruby -e "YAML.load_file('.github/workflows/ci.yml')"` → ok（jobs: ci-static, ci-linux, ci-macos, ci-windows, ci-cli, ci-parity, gitflow-pr-base）
-- `python3 scripts/check-docs.py` → OK（規約 18/19 の count も不変）
+- `python3 scripts/checks/check-docs.py` → OK（規約 18/19 の count も不変）

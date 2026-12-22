@@ -88,7 +88,7 @@ WebView 自身のスナップショット API は「Web コンテンツの CSS �
 1. **ギャラリー自身**が `manifest.json`（名前・実ビューポート・バイト数・メッセージ数・
    SHA-256・`expect_center_rgb`）を書き、`OK gallery host=<gtk3|cocoa|win32> patterns=8 captured=8`
    を出力する。`--require-native` を付けると `mock` フォールバック時に **exit 1**。
-2. **`scripts/verify-screenshots.mjs`**（Node 22・依存ゼロ）が PNG を `zlib` で展開し、
+2. **`scripts/ci/verify-screenshots.mjs`**（Node 22・依存ゼロ）が PNG を `zlib` で展開し、
    寸法・ユニーク色数・輝度レンジ・テーマ別平均輝度・中心画素・マニフェスト整合・
    manifest 未登録 PNG（= ブラウザ撮影分）の非空白を検証して `OK screenshots …` を出す。
 

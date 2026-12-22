@@ -17,8 +17,8 @@ bash scripts/status.sh
 ./zigw quick-test
 
 # Step 3: コミット・Push 前の必須チェック（ドキュメント構造検査 + Zig フォーマット検査）
-python3 scripts/check-docs.py && ./zigw fmt --check src/ build.zig build.zig.zon
-python3 scripts/check-file-sizes.py   # 1 ファイル 800 行上限（§2.3-5）
+python3 scripts/checks/check-docs.py && ./zigw fmt --check src/ build.zig build.zig.zon
+python3 scripts/checks/check-file-sizes.py   # 1 ファイル 800 行上限（§2.3-5）
 ```
 
 ---
@@ -29,7 +29,7 @@ python3 scripts/check-file-sizes.py   # 1 ファイル 800 行上限（§2.3-5�
 
 ### 1.1 絶対禁止事項（マージコンフリクト防止）
 
-- ❌ **ルート直下に単一の `memory.md` / `PROGRESS.md` / `TODO.md` を作らない・追記しない**（`scripts/check-docs.py` と CI で機械的にブロックされます）。
+- ❌ **ルート直下に単一の `memory.md` / `PROGRESS.md` / `TODO.md` を作らない・追記しない**（`scripts/checks/check-docs.py` と CI で機械的にブロックされます）。
 - ❌ **`AGENTS.md` や `internal/roadmap/milestones.md` のチェックボックスをタスク完了のたびに書き換えない**（全並列ブランチが同じ行を編集して PR マージ時に衝突するため）。
 
 ### 1.2 分割ファイル（Sharded Files）による状態・記憶管理ルール
@@ -95,10 +95,10 @@ Arena サンドボックスでは **新しいチャット（ブランチ）ご�
 4. **Rust `staticlib` リンク時は `mod.linkSystemLibrary("gcc_s", .{})` を付与する**。
 5. **1 ファイル 800 行まで（機械ゲート）**
    - `src/` と `scripts/` 配下の `.zig` / `.m` / `.py` / `.sh`、およびルート `build.zig` は **800 行以下** に保つ。超えそうなら同ディレクトリの責務別ファイルに分割し、公開 API は元のファイルから re-export する（テストは `test { _ = @import("..."); }` で配線。例: `src/rpc/codec.zig`, `src/tauri/window.zig`）。
-   - `python3 scripts/check-file-sizes.py` が CI（`ci-static`）で検査する。800 行超の既存ファイルは [`scripts/file-size-baseline.json`](scripts/file-size-baseline.json) に記録され、**記録値より増やすと失敗**（縮小のみ許可）。縮めたら `--ratchet` で記録値を下げ、800 行以下になったエントリは削除する。新規ファイルをベースラインに追加して逃がしてはいけない。
+   - `python3 scripts/checks/check-file-sizes.py` が CI（`ci-static`）で検査する。800 行超の既存ファイルは [`scripts/baselines/file-size.json`](scripts/baselines/file-size.json) に記録され、**記録値より増やすと失敗**（縮小のみ許可）。縮めたら `--ratchet` で記録値を下げ、800 行以下になったエントリは削除する。新規ファイルをベースラインに追加して逃がしてはいけない。
 6. **M7 以降の特権プラグインは封印済み Capability トークンを受け取る（Forward Convention）**
    - `opener` / `sql` / `updater` / `autostart` / `global-shortcut` など、OS・ネットワーク sink に到達する新規プラグインは、生の `[]const u8` ではなく **`AuthorizedCall`（IPC 入口: `src/tauri/ingress.zig`）、`PinnedDir` / `PinnedTarget`（ファイル: `src/tauri/fs/pinned.zig`）、`ValidatedUrl` / `AuthorizedHttpTarget`（HTTP: `src/tauri/http/target.zig`）** を引数に取ること。
-   - トークンを `undefined` / `@ptrFromInt` で偽造しない・`src/tauri/` で生の `Io.Dir.cwd().openFile` / `readFileAlloc` を呼ばない。`python3 scripts/check-static-hygiene.py`（`capability-token-forge` / `tauri-raw-cwd-fs`、実装は `scripts/lib/capability_hygiene.py`）が機械的に拒否する。
+   - トークンを `undefined` / `@ptrFromInt` で偽造しない・`src/tauri/` で生の `Io.Dir.cwd().openFile` / `readFileAlloc` を呼ばない。`python3 scripts/checks/check-static-hygiene.py`（`capability-token-forge` / `tauri-raw-cwd-fs`、実装は `scripts/lib/capability-hygiene.py`）が機械的に拒否する。
 
 ---
 
@@ -112,10 +112,10 @@ Arena サンドボックスでは **新しいチャット（ブランチ）ご�
    - **macOS (`arm64`)**: Cocoa / `WKWebView` ネイティブコードのビルド・実行検証
    - **Windows (`x86_64`)**: Win32 / `WebView2` ネイティブコードのビルド・実行検証
 2. **CI ログ確認と Check Run Summary**:
-   - **注意**: `gh run view --log` は外部ログホストへのリダイレクトがブロックされる場合があるため、**必ず `bash scripts/ci-logs.sh <run_id>`** を使用して Check Run Summary・コンパイルエラーを取得すること：
+   - **注意**: `gh run view --log` は外部ログホストへのリダイレクトがブロックされる場合があるため、**必ず `bash scripts/ci/ci-logs.sh <run_id>`** を使用して Check Run Summary・コンパイルエラーを取得すること：
    ```bash
    gh pr checks <pr> --watch --interval 15
-   bash scripts/ci-logs.sh <run_id>
+   bash scripts/ci/ci-logs.sh <run_id>
    ```
 
 ---
@@ -168,9 +168,9 @@ Arena サンドボックスでは **新しいチャット（ブランチ）ご�
 4. **実装 & ローカル全ゲート検証（Push 前必須）**:
    ```bash
    ./zigw quick-test
-   python3 scripts/check-docs.py --sync && python3 scripts/check-docs.py   # doc/docsite 変更時
-   python3 scripts/check-file-sizes.py --self-test && python3 scripts/check-file-sizes.py
-   python3 scripts/check-os-boundary.py --self-test && python3 scripts/check-os-boundary.py --strict
+   python3 scripts/checks/check-docs.py --sync && python3 scripts/checks/check-docs.py   # doc/docsite 変更時
+   python3 scripts/checks/check-file-sizes.py --self-test && python3 scripts/checks/check-file-sizes.py
+   python3 scripts/checks/check-os-boundary.py --self-test && python3 scripts/checks/check-os-boundary.py --strict
    bash scripts/gitflow.sh --self-test && bash scripts/release.sh --self-test
    ./zigw fmt --check src/ tests/ examples/ build.zig build.zig.zon examples/counter/build.zig.zon
    ```
@@ -183,7 +183,7 @@ Arena サンドボックスでは **新しいチャット（ブランチ）ご�
    gh pr create --base develop --head feature/<slug> --title "..." --body "..."
    ```
 7. **CI 監視 → Worktree-safe マージ → クリーンアップ**:
-   - `gh pr checks <pr> --watch --interval 15` で 3 OS + 静的ゲート完了を待ち、失敗時は `bash scripts/ci-logs.sh <run_id>` で診断する。
+   - `gh pr checks <pr> --watch --interval 15` で 3 OS + 静的ゲート完了を待ち、失敗時は `bash scripts/ci/ci-logs.sh <run_id>` で診断する。
    - `mergeStateStatus == "CLEAN"` を確認し、**アクティブ worktree 上では `--delete-branch` を付けずに** `gh pr merge <pr> --merge` を実行する（リモートブランチは GitHub 側の `delete_branch_on_merge` で自動削除される）。
    - マージ後は主クローンを最新化し、ワークツリーを削除する：
    ```bash

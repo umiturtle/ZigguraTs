@@ -15,7 +15,7 @@
     "noEmit": true,
     "baseUrl": ".",
     "paths": {
-      "@tauri-apps/api/*": ["../../../tests/tauri/node_modules/@tauri-apps/api/*"]
+      "@tauri-apps/api/*": ["../../../tests/e2e/tauri/node_modules/@tauri-apps/api/*"]
     }
   },
   "include": ["main.ts"]

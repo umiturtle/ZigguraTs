@@ -2,9 +2,9 @@
 
 - **Status**: `done`
 - **Branch**: `feature/os-boundary-audit`
-- **Scope**: `scripts/check-os-boundary.py`, `tests/native/`, `src/runtime_native/`, `src/app_runtime.zig`, `build.zig`, `zigw`, `.github/workflows/ci.yml`, `src/tauri/native*.zig`, `src/tauri/{dialog,clipboard,menu,tray}/native*.zig`, `src/webview/{linux,windows,gtk_bindings}.zig`, `src/tauri/native_macos_shim.m`, `docs/architecture/os-boundary-audit.md`
+- **Scope**: `scripts/checks/check-os-boundary.py`, `tests/native/`, `src/runtime_native/`, `src/app_runtime.zig`, `build.zig`, `zigw`, `.github/workflows/ci.yml`, `src/tauri/native*.zig`, `src/tauri/{dialog,clipboard,menu,tray}/native*.zig`, `src/webview/{linux,windows,gtk_bindings}.zig`, `src/tauri/native_macos_shim.m`, `docs/architecture/os-boundary-audit.md`
 - **Upstream Reference**: `vendor/tauri`, `vendor/wry`, `vendor/tao`（ネイティブ API の意味論の確認）
-- **Next Step**: `tests/native/integration.zig` の test 2 を CI の Xvfb で実行し、`native.menuBarFor("main") != null` を確認する。ローカルの sysroot は WebKitNetworkProcess を spawn できないため `ZTS_SKIP_NATIVE_WEBKIT=1` で skip する。
+- **Next Step**: `tests/integration/native.zig` の test 2 を CI の Xvfb で実行し、`native.menuBarFor("main") != null` を確認する。ローカルの sysroot は WebKitNetworkProcess を spawn できないため `ZTS_SKIP_NATIVE_WEBKIT=1` で skip する。
 
 ---
 
@@ -25,8 +25,8 @@
 - [x] L4: `WindowExtrasSnapshot` の no-op 検出 + ベースライン
 - [x] L4: 未接続公開関数（`setDarkMode` 等）の検出 + ベースライン
 - [x] L4: native-wiring / umbrella-purity の検査
-- [x] `python3 scripts/check-os-boundary.py` / `--self-test` がローカルでパス
-- [x] `python3 scripts/check-docs.py` / `./zigw fmt --check` がパス
+- [x] `python3 scripts/checks/check-os-boundary.py` / `--self-test` がローカルでパス
+- [x] `python3 scripts/checks/check-docs.py` / `./zigw fmt --check` がパス
 - [x] `./zigw quick-test` / `zig build test -Dgtk=false` / `-Dgtk=true` がローカルでパス
 - [ ] GitHub Actions `ci-static` / `ci-linux` / `ci-macos` / `ci-windows` で新テストが実行される
 - [x] `zigw quick-test` に native を入れない代わりに `./zigw build test-native-integration` を案内する
@@ -39,9 +39,9 @@
   - S0 を再現し、`native.zig` / `native_*.zig` / stubs の相対 import をモジュール import に置換。
   - `zts_runtime_native` を新設。`DesktopRuntime.WindowObserver` で window の open/close を観測し、
     メニュー登録・解除を自動化。`z_ts` は native 非依存のまま。
-  - `scripts/check-os-boundary.py`（L1/L4、`--self-test`、`--write-baseline`）と
-    `tests/native/baseline.txt` を追加。`ci-static` / `zigw docs-check` / `zigw check-os-boundary` に接続。
-  - `tests/native/integration.zig` に 3 本の結合テスト（headless wiring / native menu attach / tray rollback）。
+  - `scripts/checks/check-os-boundary.py`（L1/L4、`--self-test`、`--write-baseline`）と
+    `scripts/baselines/os-boundary.txt` を追加。`ci-static` / `zigw docs-check` / `zigw check-os-boundary` に接続。
+  - `tests/integration/native.zig` に 3 本の結合テスト（headless wiring / native menu attach / tray rollback）。
   - GTK multi-select double free、GTK/macOS tray rollback、Win32 CF_HTML OOB、GTK startDrag、
     GTK GtkBox レイアウト、macOS shim の thread/policy、GTK write_secret を修正。
   - GTK / macOS の programmatic close でも `close_handler` を通知し、`WindowRegistry` と
@@ -55,8 +55,8 @@
   - `./zigw build test -Dgtk=true --summary all`: 59/59 steps、失敗 0（表示なしの 9 件は skip）。
   - `xvfb-run ./zigw build test-native-integration -Dgtk=true`（`ZTS_SKIP_NATIVE_WEBKIT=1`）:
     2 pass / 1 skip。test 3（トレイ rollback）と test 1（headless wiring）は実走。
-  - `python3 scripts/check-os-boundary.py`: 60 findings / 60 known（新規 0）。
-  - `python3 scripts/check-docs.py`: OK（186 files）。
+  - `python3 scripts/checks/check-os-boundary.py`: 60 findings / 60 known（新規 0）。
+  - `python3 scripts/checks/check-docs.py`: OK（186 files）。
   - `./zigw fmt --check`: OK。
 - **CI 初回（PR #32）で見つかった追加バグ**:
   - GTK: `gtk_container_add` で `GtkBox` に入れると `expand=FALSE` になり、
@@ -117,7 +117,7 @@ Zig の二重所有エラーは「消費者が両モジュールを同じコン�
 
 ## 4. 並列修正ブランチ（2026-11-18）
 
-`tests/native/baseline.txt` の 60 件のうち、バックエンド固有の **57 件**を 3 ブランチに分割して
+`scripts/baselines/os-boundary.txt` の 60 件のうち、バックエンド固有の **57 件**を 3 ブランチに分割して
 並列修正する。各ブランチは `408394f`（PR #32 + 共有 enum 化）を基点にする。
 
 | ブランチ | 担当ファイル | 対象 |
@@ -130,7 +130,7 @@ Zig の二重所有エラーは「消費者が両モジュールを同じコン�
   `src/tauri/*`, `build.zig`）は各ブランチで触らない。共有 enum は `408394f` で導入済み。
 - `icon_hash` の 3 件は、画像バイト/パスを `core.Host` 経由で運ぶ API 追加が必要なため、
   並列ブランチとは分離した follow-up PR で扱う（`WindowExtrasSnapshot` は scalar のまま）。
-- 各ブランチは自分のバックエンドの baseline 行だけを削除し、`scripts/check-os-boundary.py` と
+- 各ブランチは自分のバックエンドの baseline 行だけを削除し、`scripts/checks/check-os-boundary.py` と
   `./zigw build test` / 対象 OS のクロスコンパイルで検証する。
 
 ### 4.1 `icon_hash` follow-up（並列ブランチ完了後）
@@ -146,5 +146,5 @@ Zig の二重所有エラーは「消費者が両モジュールを同じコン�
   macOS (`NSApplication setApplicationIconImage:` 等、per-window が無ければ app icon)。
 - `tauri/window.zig` の `set_icon` を untagged デコードに変更し、`WindowExtras.icon_hash` を削除。
 - これにより baseline の `icon_hash` 3 行も消える（フィールド自体が消えるため）。
-- テスト: `tests/native/integration.zig` に path / bytes / resource の 3 系統を追加
+- テスト: `tests/integration/native.zig` に path / bytes / resource の 3 系統を追加
   （Mock/Host の記録で検証。実アイコン描画は OS CI でのみ確認）。

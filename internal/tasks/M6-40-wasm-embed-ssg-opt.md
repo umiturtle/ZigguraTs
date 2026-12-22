@@ -5,7 +5,7 @@
 - **Branch**: `feature/m6-40-wasm-embed-ssg-opt`
 - **Author**: `antigravity-workers (wasm-ssg, build-embed)`
 - **Reviewer**: `zts-reviewer (a96d8f03198c12db7fc5158e92fa6a12, APPROVE)`, `zts-reviewer (0b36e7b474f046988fa5846b065b7acf, APPROVE — PR #137 fixes)`
-- **Scope**: `build.zig`, `examples/counter/build.zig`, `src/build_tools/{assets,embed_main,mod}.zig`, `src/wasm/{host,runtime,js_bootstrap}.zig`, `src/ssg/{exporter,mod}.zig`, `tests/ssg/`, `examples/counter/tests/ssg_probe.mjs`, `scripts/doc-sync.json`, `docs/contributing/doc-sync{,.en}.md`, `internal/tasks/M6-40-wasm-embed-ssg-opt.md`
+- **Scope**: `build.zig`, `examples/counter/build.zig`, `src/build_tools/{assets,embed_main,mod}.zig`, `src/wasm/{host,runtime,js_bootstrap}.zig`, `src/ssg/{exporter,mod}.zig`, `tests/e2e/ssg/`, `examples/counter/tests/ssg_probe.mjs`, `scripts/doc-sync.json`, `docs/contributing/doc-sync{,.en}.md`, `internal/tasks/M6-40-wasm-embed-ssg-opt.md`
 - **Upstream Reference**: `N/A (ZigguraTs Build, Wasm, SSG)`
 - **Next Step**: Push PR #137 review fix commits, update PR #137 checklist/reply, and await maintainer merge.
 
@@ -38,7 +38,7 @@
     - `./zigw full-test`: `61/61 steps succeeded`、`zts_wasm` `9/9`・`embed_main` `2/2`・`OK wasm checks=72 streamed=8 once=1 listen=2`。
     - `examples/counter`: `../../zigw build test`（`15/15 steps; 13/13 tests passed`、`OK ssg checks=32 ... wasm=405952B`）＆ `../../zigw build dist`（`gzip=0 gz=0`・`_zts/bootstrap.js` 出力）。
     - `./zigw build docs`: `OK docsite pages=270 ... api_undoc=0`。
-    - `python3 scripts/check-static-hygiene.py --check-artifacts`: `.wasm` デバッグセクション 0 / `.html.gz` 埋め込み 0。
+    - `python3 scripts/checks/check-static-hygiene.py --check-artifacts`: `.wasm` デバッグセクション 0 / `.html.gz` 埋め込み 0。
 - **作業中・直前の状態**:
   - PR #137 修正を Push し、PR 本文チェックリスト更新およびコメント返信を行う。
 
@@ -47,5 +47,5 @@
 ## 3. 設計判断・技術メモ・ハマりどころ
 
 - Zig 0.17.1 の `std.builtin.Optimize` は `.debug`, `.safe`, `.fast`, `.small` のためビルドツールは `.safe` を使用。
-- `scripts/check-os-boundary.py` が `build.zig` の公開モジュール定義 `b.addModule("zts_...", ...)` を静的解析するため、ホスト側公開 6 モジュールは `b.addModule` を直接残し、`WasmModules.create`（`b.createModule` のみ）を `wasm_app_mod` 専用として分離した。
+- `scripts/checks/check-os-boundary.py` が `build.zig` の公開モジュール定義 `b.addModule("zts_...", ...)` を静的解析するため、ホスト側公開 6 モジュールは `b.addModule` を直接残し、`WasmModules.create`（`b.createModule` のみ）を `wasm_app_mod` 専用として分離した。
 - Zig 0.17.1 の `Step.Run` は `addDirectoryArg` の中身ファイルを自動ハッシュしないため、`embed_main.zig` に `--depfile` と `addDepFileOutputArg("embed.d")` を導入。`DepTokenizer` は `.prereq` で `\ ` のみアンエスケープするため、`writeEscapedDepPath` は `' '` のみを `\ ` にエスケープする。

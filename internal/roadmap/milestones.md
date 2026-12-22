@@ -75,11 +75,11 @@ Wave 5 [仕上げ] ── M5: ビルド統合・CLI・インストーラ・対�
 | **`M1-01`** | `zts_core` 基盤型・世代プール・Host 契約 | W1 | `M0-01` | `src/core/{mod,handle_pool,owned_bytes,queue,geometry,host}.zig` | `./zigw quick-test` |
 | **`M1-02`** | `zts_core` アセット・MIME・Range・CSP・Glob | W1 | `M0-01` | `src/core/{assets,mime,http_range,csp,html_escape,glob,url}.zig` | `./zigw quick-test` |
 | **`M1-03`** | `zts_rpc` 型システム & JSON コーデック | W1 | `M0-01` | `src/rpc/{types,codec,naming}.zig` | `./zigw quick-test` |
-| **`M1-04`** | `zts_rpc` Schema/bind ルーター & `tsgen` | W2 | `M1-01`, `M1-03` | `src/rpc/{mod,ctx,schema,tsgen}.zig`, `tests/tsgen/` | `quick-test` + `tsc` |
+| **`M1-04`** | `zts_rpc` Schema/bind ルーター & `tsgen` | W2 | `M1-01`, `M1-03` | `src/rpc/{mod,ctx,schema,tsgen}.zig`, `tests/e2e/tsgen/` | `quick-test` + `tsc` |
 | **`M1-05`** | `zts_bridge` セキュア HTTP+SSE ブリッジ | W2 | `M1-01`, `M1-02` | `src/bridge/` | `quick-test` + HTTP E2E |
 | **`M1-06`** | `zts_webview` C ABI・Mock・Linux WebKit2GTK | W2 | `M1-01`, `M1-02` | `src/webview/{mod,c_api,mock,linux}.zig`, `include/zts_webview.h` | `quick-test` + Actions Linux |
 | **`M1-07`** | `zts_tauri` ワイヤー層・Channel・基本コマンド | W2 | `M1-01`, `M1-04` | `src/tauri/{mod,protocol,channel,js_bootstrap,window,event,path,app}.zig` | `quick-test` |
-| **`M2-01`** | 双方向 SSG (`embedFrontendDir` / `zts_ssg`) & `zts_wasm` 4 モード同型実証 | W3 | `M1-04`..`M1-07` | `src/wasm/`, `src/ssg/`, `tests/ssg/`, `build.zig`, `src/root.zig` | 4-Mode E2E (Mock + Bridge + Xvfb + Wasm SSG) |
+| **`M2-01`** | 双方向 SSG (`embedFrontendDir` / `zts_ssg`) & `zts_wasm` 4 モード同型実証 | W3 | `M1-04`..`M1-07` | `src/wasm/`, `src/ssg/`, `tests/e2e/ssg/`, `build.zig`, `src/root.zig` | 4-Mode E2E (Mock + Bridge + Xvfb + Wasm SSG) |
 | **`M2-02`** | デスクトップ / Live Preview / SSG 出力ショーケースサンプル | W3 | `M2-01` | `examples/counter/` | 3 成果物ビルド & E2E |
 | **`M3-01`** | macOS ネイティブ (`WKWebView` + `NSWindow`) | W4 | `M1-06`, `M2-01` | `src/webview/{macos.zig,macos_shim.m}` | Actions `macos-latest` |
 | **`M3-02`** | Windows ネイティブ (`Win32` + 内蔵 WebView2) | W4 | `M1-06`, `M2-01` | `src/webview/{windows,webview2_com,webview2_loader}.zig` | Actions `windows-latest` |

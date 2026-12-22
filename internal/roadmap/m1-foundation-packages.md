@@ -70,7 +70,7 @@
 ## Wave 2：RPC ルーター/TS 型生成・トランスポート・OS WebView・Tauri 層（4 並列）
 
 ### `M1-04`：`zts_rpc` `Schema`/`bind` ルーター合成 & `tsgen`（実 `tsc` 検証付き）
-- **専有スコープ**: `src/rpc/{mod,ctx,schema,tsgen}.zig`, `tests/tsgen/`
+- **専有スコープ**: `src/rpc/{mod,ctx,schema,tsgen}.zig`, `tests/e2e/tsgen/`
 - **依存**: `M1-01`, `M1-03`
 - **実装項目**:
   1. **`Ctx`**: `io: std.Io`, `scratch: Allocator`（再利用 Arena）, `host: Host`, `window_id: WindowId`, `origin: []const u8`。

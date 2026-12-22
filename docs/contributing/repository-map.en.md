@@ -48,12 +48,12 @@ translation. Layers ①–③ are fully bilingual, verified by rule 13 in
 | `src/cli/` | the `zts` app-author CLI | medium |
 | `src/cli/incremental.zig` | dev-loop import graph, dirty flags and build-mode decisions (`plan()`) | medium when touching `zts dev` |
 | `src/cli/check_server.zig` | persistent Zig compiler (`--listen=-`) protocol, argv capture, error rendering | medium (the fast `zts dev` path) |
-| `scripts/bench-dev-loop.py` | end-to-end dev-loop benchmark + seven invariants (`verify` runs in CI) | low |
+| `scripts/ci/bench-dev-loop.py` | end-to-end dev-loop benchmark + seven invariants (`verify` runs in CI) | low |
 | `src/build_tools/` | the shared frontend embedder | low |
 | `src/docsite/` | the site generator (Markdown, link checks, API generation) | medium (`main.zig` is large) |
 | `src/docsite/learn_path.zig` | the five steps, their minutes, and **the chapter order of the left menu** (`page_order`) | medium when a tutorial is added (rule 12 cross-checks the index and the minutes) |
-| `scripts/check-docs.py` | documentation & sync rules | low, but every rule has a test |
-| `scripts/doc-tests.py` | compiles the `zig check` fences | low |
+| `scripts/checks/check-docs.py` | documentation & sync rules | low, but every rule has a test |
+| `scripts/checks/doc-tests.py` | compiles the `zig check` fences | low |
 | `examples/counter`, `examples/frameworks`, `examples/gallery`, `examples/c_embed` | the four shipped examples | split by example |
 | `.github/workflows/` | CI (3 OSes + parity) and Pages | low |
 

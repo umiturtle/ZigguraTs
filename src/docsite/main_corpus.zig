@@ -2,7 +2,7 @@
 //! sidebar group each one belongs to, and the page/`href` naming every later stage shares.
 //!
 //! [`GroupKey`] owns its canonical group order (`order()`): the left menu is the same list on every
-//! page and in both languages, and `scripts/check-docs.py` rule 12 reads that function from this
+//! page and in both languages, and `scripts/checks/check-docs.py` rule 12 reads that function from this
 //! file. Assembling the menu itself is `main_sidebar.zig`; rendering one page is `main_render.zig`.
 
 const std = @import("std");

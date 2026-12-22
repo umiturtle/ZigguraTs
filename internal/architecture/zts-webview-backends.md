@@ -158,7 +158,7 @@ WebView2 は `tauri://` を解釈できないため、Windows だけ `http://tau
 | Windows E2E（`OK windows-wv2 checks=19 …`） | Windows CI（Evergreen 導入後） |
 | C ABI 純 C ホスト（`OK c-embed host=…`） | 3 OS CI |
 | スクショ・ギャラリー 8 パターン（`OK gallery host=… patterns=8 captured=8`） | 3 OS CI（`examples/gallery`） |
-| PNG 機械検証（`OK screenshots host=… patterns=8 loose=N`） | 3 OS CI（`scripts/verify-screenshots.mjs`） |
+| PNG 機械検証（`OK screenshots host=… patterns=8 loose=N`） | 3 OS CI（`scripts/ci/verify-screenshots.mjs`） |
 | Live Preview / SSG `dist/` のブラウザ描画（`OK screenshots … loose=2`） | Linux CI（Xvfb + headless Chrome） |
 | クロスコンパイル（単一 `.exe`） | Linux CI（`-Dtarget=x86_64-windows-gnu`） |
 

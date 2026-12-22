@@ -59,7 +59,7 @@ cd examples/counter
 | デスクトップ `--selftest` | `OK desktop mode=desktop count=2 step=1 mutations=2 html=1667B` |
 | 生成物 | `counter` 27.6MB / `counter-live` 18.5MB / `counter.wasm` 184KB (ReleaseSmall) / `dist/` 233KB |
 | Live Preview 実機確認 | `counter-live --port 8788 --host 0.0.0.0` に `Host: <port>-xxx.e2b.app` + `Origin: https://<port>-xxx.e2b.app` で `increment` → `{"count":1,...}`（Arena プロキシ経由でも `same_host` 検証が通る） |
-| ルート側デグレ無し | `./zigw quick-test` 全モジュール pass、`./zigw fmt --check src/ tests/ examples/ build.zig build.zig.zon examples/counter/build.zig.zon` OK、`python3 scripts/check-docs.py` OK (29 files) |
+| ルート側デグレ無し | `./zigw quick-test` 全モジュール pass、`./zigw fmt --check src/ tests/ examples/ build.zig build.zig.zon examples/counter/build.zig.zon` OK、`python3 scripts/checks/check-docs.py` OK (29 files) |
 
 ---
 
@@ -89,4 +89,4 @@ cd examples/counter
 - `counter.wasm` は 3 OS で **187,360 バイト** と完全一致（`-Dwasm-optimize=small` の再現性）。
 - テスト数が 13 なのは、Zig のテストランナーが `live_test.zig` から到達可能な
   `app.zig` の 6 テストも同一コンパイル単位で実行するため（6 + 6 + 1 = 13）。
-- 3 OS のどこでも追加インストールは発生せず、既存の `tests/tauri/node_modules` を共有。
+- 3 OS のどこでも追加インストールは発生せず、既存の `tests/e2e/tauri/node_modules` を共有。

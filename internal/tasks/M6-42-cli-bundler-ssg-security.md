@@ -16,7 +16,7 @@
 - [x] Issue #99 の全 16 セキュリティ指摘（CRITICAL 1 / HIGH 10 / MEDIUM 5）の修正とリグレッションテスト追加
 - [x] PR #136 / #137 申し送り 5 項目（`plan.zig` 重複 `mode` 不一致エラー化、`assets.zig`/`template.zig` シンボル同期テスト、`404.html` インライン bootstrap、読み取り専用アセット再エクスポート、`manifest_gen.zig` 互換維持＆ハードニング）の対応
 - [x] PR #138 レビュー指摘 15 項目および再レビュー指摘 4 項目の対応と独立セキュリティレビューアの再監査承認（`VERDICT: APPROVE`）
-- [x] `std.testing.allocator` リークゼロ・全ファイルサイズ上限内・`bash scripts/gate.sh`（`ALL GATES PASSED`）と `python3 scripts/check-os-boundary.py --strict` の通過
+- [x] `std.testing.allocator` リークゼロ・全ファイルサイズ上限内・`bash scripts/gate.sh`（`ALL GATES PASSED`）と `python3 scripts/checks/check-os-boundary.py --strict` の通過
 - [ ] `--base develop` PR #138 の 3-OS CI グリーン確認およびマージ承認待ち
 
 ---

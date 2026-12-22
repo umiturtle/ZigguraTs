@@ -2,7 +2,7 @@
 
 - **Status**: `done`
 - **Branch**: `arena/2a8b6e65-z-ts`
-- **Scope**: `src/rpc/{mod,ctx,schema,tsgen}.zig`, `tests/tsgen/`, `build.zig`, `.github/workflows/ci.yml`, `docs/tasks/M1-04-rpc-schema-tsgen.md`
+- **Scope**: `src/rpc/{mod,ctx,schema,tsgen}.zig`, `tests/e2e/tsgen/`, `build.zig`, `.github/workflows/ci.yml`, `docs/tasks/M1-04-rpc-schema-tsgen.md`
 - **Upstream Reference**: `docs/roadmap/m1-foundation-packages.md`, `docs/architecture/00-overview.md`, `docs/architecture/web-zig-boundary.md`, `docs/decisions/0002-hybrid-architecture-proposal.md`
 - **Next Step**: 3-OS GitHub Actions CI（`ci-linux`, `ci-macos`, `ci-windows`）オールグリーン確認後、`main` へマージして Wave 3（`M1-06` `zts_tauri`, `M1-07` `zts_webview`）の統合を受け入れ可能にする。
 
@@ -25,7 +25,7 @@
   - **`ErrorSet` → 判別可能な型付き `RpcResult<T, E>`（`client.$try.<cmd>`）& `ZtsRpcError<E>` 例外送出（`client.<cmd>`）のデュアル API 生成**
   - **`Handle(Tag)` → Nominal Branded Type `Brand<number, "<Tag>">` 自動出力 & 世代 0 偽造ハンドルの実行時 `InvalidHandle` 自動拒絶**
   - **全 4 種 `TaggedUnion`（`internal`, `adjacent`, `external`, `untagged`）& `bigint` ⇔ string / `Uint8Array` ⇔ Base64 自動相互変換**
-- [x] 実 `tsc` + Live Node ⇔ Zig 双方向 IPC E2E 検証（`tests/tsgen/verify_client.ts`）:
+- [x] 実 `tsc` + Live Node ⇔ Zig 双方向 IPC E2E 検証（`tests/e2e/tsgen/verify_client.ts`）:
   - `typescript@7.0.2`（`tsgo`）で `--noEmit --strict --exactOptionalPropertyTypes --erasableSyntaxOnly --target es2022 --module nodenext --moduleResolution nodenext` が **エラー・警告 0 件**（かつ `@ts-expect-error` ネガティブ型証明 4 項目すべて発火確認！）
   - 実 `node` `v22` プロセスを起動し、生成された `createRpcClient` と Zig `Router`（`Handler`）の間で 9 往復のリアルタイム双方向 RPC ラウンドトリップ（`9007199254741000n` 64bit 超 `bigint`、`Uint8Array` バイナリ、`Patch(T)` 3 状態、世代付き `Handle` 偽造拒絶と通過、予約語 `delete`、`plugin:window|set_title`、型付きエラー網羅分岐）を実行し完全一致を検証
 - [x] ローカル Debug / `ReleaseFast`（`73/73` 全テストパス、メモリリーク 0 バイト）および 3-OS GitHub Actions CI 設定完了

@@ -42,12 +42,12 @@
 | `quick-test` | `zig test` をモジュールごとに直接実行 | `std.Build` ランナーのビルド（約 90 秒）を飛ばして TDD を回す |
 | `full-test` | `zig build test --summary all` | E2E・C ABI・バインディング鮮度まで含む全ステップ |
 | `docs-check` | docsite のテスト → `check-docs.py` → `doc-tests.py` → `zig build docs` | ドキュメントの全ゲート |
-| `doctest` | `scripts/doc-tests.py` だけ | CI など、他のゲートを省きたいとき |
+| `doctest` | `scripts/checks/doc-tests.py` だけ | CI など、他のゲートを省きたいとき |
 | `zig-path` | Zig のパスを 1 行 | `ZTS_ZIG` に渡す（`zts doctor` の `zig MISSING` 対策） |
 
 **それ以外は `zig` に丸投げ**です。`./zigw build docs` は `zig build docs`、`./zigw fmt --check src/`
 は `zig fmt --check src/`、`./zigw version` は `zig version`（`0.17.1`）。`zigw` 自身のバージョンを
-問い合わせるコマンドはありません。この対応は `scripts/check-docs.py` の 9 番目の規則が
+問い合わせるコマンドはありません。この対応は `scripts/checks/check-docs.py` の 9 番目の規則が
 **ドキュメントの記述と `zigw` 本体を突き合わせて**検証します（存在しないサブコマンドを書くと
 `docs-check` が落ちます）。
 
@@ -78,7 +78,7 @@ bash scripts/status.sh          # ブランチ・未コミット・並列エー�
 | `./zigw build test -Dgtk=false` | GTK を切って `test` ステップを実行（CI と同じ形） | キャッシュ次第 |
 | `./zigw docs-check` | ドキュメントの**全ゲート**（下記 4 段）。PR 前に必ずこれ | 約 14 秒（温） |
 | `./zigw build docs` | ドキュメントサイトを `zig-out/docs/` に生成（リンク・アンカー検査つき） | 約 8 秒 |
-| `python3 scripts/check-docs.py` | 構造・相対リンク・層違反・CLI 乖離・パッケージ名・用語集・ページ骨格・`./zigw` の記述 | 0.1 秒 |
+| `python3 scripts/checks/check-docs.py` | 構造・相対リンク・層違反・CLI 乖離・パッケージ名・用語集・ページ骨格・`./zigw` の記述 | 0.1 秒 |
 | `./zigw doctest` | `zig check` フェンスを実際にコンパイル（doctest-lite） | 2 ブロックで 1〜5 秒 |
 | `./zigw zig-path` | このチェックアウトが使う Zig のパスを 1 行で出力（`ZTS_ZIG` に渡す用） | 即時 |
 
@@ -124,10 +124,10 @@ cd examples/counter
 | `bash scripts/setup-toolchains.sh --sysroot` | GTK3 / WebKit2GTK の sysroot を導入 |
 | `bash scripts/setup-toolchains.sh --rust` | リファレンス実装（Rust）のビルド環境 |
 | `bash scripts/setup-toolchains.sh --submodules` | `vendor/{tauri,wry,tao}` を浅く展開 |
-| `bash scripts/ci-logs.sh <run_id>` | Check Run API 経由で CI の要約を取得 |
-| `node scripts/verify-screenshots.mjs <dir>` | PNG の画素比較（3 OS パリティ） |
-| `node scripts/gen-framework-demos.mjs [name]` | 9 フレームワークのデモを再生成 |
-| `node scripts/check-font-coverage.mjs` | 同梱フォントが全使用文字を網羅しているか |
+| `bash scripts/ci/ci-logs.sh <run_id>` | Check Run API 経由で CI の要約を取得 |
+| `node scripts/ci/verify-screenshots.mjs <dir>` | PNG の画素比較（3 OS パリティ） |
+| `node scripts/gen/gen-framework-demos.mjs [name]` | 9 フレームワークのデモを再生成 |
+| `node scripts/checks/check-font-coverage.mjs` | 同梱フォントが全使用文字を網羅しているか |
 
 ## 4. リポジトリの地図
 
@@ -164,7 +164,7 @@ cd examples/counter
 5. **公開宣言には必ず `///` を書く**。`zig build docs` のログに `api_undoc=N` が出て、
    **CI は 0 以外を失敗扱い**にします（[`../api/index.html`](../api/index.html)）。
 6. **コミット前に**: `./zigw fmt --check src/ tests/ examples/ build.zig` と
-   `python3 scripts/check-docs.py`。
+   `python3 scripts/checks/check-docs.py`。
 7. **ドキュメントをどこに書くか**: アプリ作者向け（手順）は `docs/learn/`、振る舞いの約束は
    `docs/reference/`、**このリポジトリの操作**は `docs/contributing/`、実装の意図・AI エージェント向け資料は
    `internal/architecture/` `internal/decisions/` `internal/tasks/`。迷ったら

@@ -49,24 +49,24 @@ jobs:
           set -o pipefail
           chmod +x ./zigw
           {
-            python3 scripts/check-docs.py
+            python3 scripts/checks/check-docs.py
             # Anti-bloat gate (800 lines per file, shrink-only legacy baseline). Two lines, not
             # `a && b`: errexit ignores a failing left-hand side of `&&` inside this group.
-            python3 scripts/check-file-sizes.py --self-test
-            python3 scripts/check-file-sizes.py
-            python3 scripts/check-os-boundary.py --self-test
-            python3 scripts/check-os-boundary.py
-            python3 scripts/check-static-hygiene.py --self-test
-            python3 scripts/check-static-hygiene.py
+            python3 scripts/checks/check-file-sizes.py --self-test
+            python3 scripts/checks/check-file-sizes.py
+            python3 scripts/checks/check-os-boundary.py --self-test
+            python3 scripts/checks/check-os-boundary.py
+            python3 scripts/checks/check-static-hygiene.py --self-test
+            python3 scripts/checks/check-static-hygiene.py
             bash scripts/gitflow.sh --self-test
             bash scripts/release.sh --self-test
-            node --test tests/ci/publish-check-run-summary.test.cjs
+            node --test tests/integration/publish-check-run-summary.test.cjs
             ./zigw doctest
             python3 tests/perf/run.py --self-test
             python3 tests/perf/run.py
-            node scripts/check-font-coverage.mjs
-            npx -y -p typescript tsc --noEmit --strict --target esnext --module esnext --moduleResolution bundler tests/bridge/verify_bridge_e2e.ts
-            ./zigw fmt --check src/ tests/ examples/ build.zig build.zig.zon examples/counter/build.zig.zon
+            node scripts/checks/check-font-coverage.mjs
+            npx -y -p typescript tsc --noEmit --strict --target esnext --module esnext --moduleResolution bundler tests/e2e/bridge/verify_bridge_e2e.ts
+            ./zigw fmt --check src/ build/ tests/ examples/ build.zig build.zig.zon examples/counter/build.zig.zon
           } 2>&1 | tee static-output.log
 
       - name: Mirror the static checks into the Step Summary
@@ -95,7 +95,7 @@ jobs:
           path: |
             ~/.cache/zig
             .zig-cache
-          key: linux-adv-zig-0.17.1-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**/*.zig', 'tests/adversarial/**/*.zig') }}
+          key: linux-adv-zig-0.17.1-${{ hashFiles('build.zig', 'build.zig.zon', 'build/**/*.zig', 'src/**/*.zig', 'tests/security/adversarial/**/*.zig') }}
           restore-keys: |
             linux-adv-zig-0.17.1-
             linux-zig-0.17.1-
@@ -132,7 +132,7 @@ jobs:
           path: |
             ~/.cache/zig
             .zig-cache
-          key: linux-stress-zig-0.17.1-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**/*.zig', 'tests/stress/**/*.zig') }}
+          key: linux-stress-zig-0.17.1-${{ hashFiles('build.zig', 'build.zig.zon', 'build/**/*.zig', 'src/**/*.zig', 'tests/integration/stress/**/*.zig') }}
           restore-keys: |
             linux-stress-zig-0.17.1-
             linux-zig-0.17.1-
@@ -177,8 +177,8 @@ jobs:
           path: |
             ~/.cache/zig
             .zig-cache
-            tests/tauri/node_modules
-          key: linux-zig-0.17.1-m107-${{ hashFiles('build.zig', 'build.zig.zon', 'tests/tauri/package-lock.json', 'src/**/*.zig', 'examples/**/*.zig', 'examples/**/*.ts', 'examples/**/*.mjs') }}
+            tests/e2e/tauri/node_modules
+          key: linux-zig-0.17.1-m107-${{ hashFiles('build.zig', 'build.zig.zon', 'build/**/*.zig', 'tests/e2e/tauri/package-lock.json', 'src/**/*.zig', 'examples/**/*.zig', 'examples/**/*.ts', 'examples/**/*.mjs') }}
           restore-keys: |
             linux-zig-0.17.1-m107-
             linux-zig-0.17.1-ts7-
@@ -235,7 +235,7 @@ jobs:
         run: |
           set -eo pipefail
           # The M5-01 embedder runs as part of `zig build test` (the generated module backs
-          # `tests/ssg/embedded_consumer.zig`). The marker only appears when the walk, the gzip
+          # `tests/e2e/ssg/embedded_consumer.zig`). The marker only appears when the walk, the gzip
           # twins, the CSP hashes and the manifest were really produced, so a silent skip fails.
           if ! grep -q "OK build-tools embed" ci-output.log; then
             echo "::error::build-tools embed marker missing - the embedder was skipped or failed."
@@ -334,7 +334,7 @@ jobs:
             WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_DISABLE_COMPOSITING_MODE=1 ZTS_WEBVIEW_SOFTWARE_RENDER=1 \
               xvfb-run -a examples/gallery/zig-out/bin/zts_gallery \
                 --out "$RUNNER_TEMP/shots" --require-native
-            node scripts/verify-screenshots.mjs "$RUNNER_TEMP/shots" --require-native --require-counts 17 --require-zig
+            node scripts/ci/verify-screenshots.mjs "$RUNNER_TEMP/shots" --require-native --require-counts 17 --require-zig
           } 2>&1 | tee -a "$GITHUB_WORKSPACE/ci-output.log"
 
       - name: Gate on the screenshot markers (M5-04)
@@ -416,7 +416,7 @@ jobs:
               echo "OK browser-shots captured=$captured/2"
             fi
             # Loose PNGs (no manifest entry) still go through structure + non-blank checks.
-            node scripts/verify-screenshots.mjs "$RUNNER_TEMP/shots"
+            node scripts/ci/verify-screenshots.mjs "$RUNNER_TEMP/shots"
           } 2>&1 | tee -a "$GITHUB_WORKSPACE/ci-output.log"
           grep -o "OK screenshots .*" ci-output.log | tail -n 1
 
@@ -438,7 +438,7 @@ jobs:
           script: |
             // `context.repo` is frozen at run start; resolve the current name inside the helper.
             const helper = require(require('path').join(
-              process.env.GITHUB_WORKSPACE, 'scripts', 'publish-check-run-summary.js'));
+              process.env.GITHUB_WORKSPACE, 'scripts', 'ci', 'publish-check-run-summary.js'));
             await helper.publishCheckRunSummary({
               github, context, core,
               title: 'Linux CI Output',
@@ -467,8 +467,8 @@ jobs:
           path: |
             ~/.cache/zig
             .zig-cache
-            tests/tauri/node_modules
-          key: macos-zig-0.17.1-m107-${{ hashFiles('build.zig', 'build.zig.zon', 'tests/tauri/package-lock.json', 'src/**/*.zig', 'examples/**/*.zig', 'examples/**/*.ts', 'examples/**/*.mjs') }}
+            tests/e2e/tauri/node_modules
+          key: macos-zig-0.17.1-m107-${{ hashFiles('build.zig', 'build.zig.zon', 'build/**/*.zig', 'tests/e2e/tauri/package-lock.json', 'src/**/*.zig', 'examples/**/*.zig', 'examples/**/*.ts', 'examples/**/*.mjs') }}
           restore-keys: |
             macos-zig-0.17.1-m107-
             macos-zig-0.17.1-ts7-
@@ -482,7 +482,7 @@ jobs:
             ./zigw build test --summary all
           } 2>&1 | tee ci-output.log
           # 同梱フォントに無い文字を書くと Linux だけ豆腐になる — 最後に必ず踏む。
-          node scripts/check-font-coverage.mjs
+          node scripts/checks/check-font-coverage.mjs
 
       - name: Verify the native Cocoa + WKWebView E2E actually ran (M3-01 gate)
         run: |
@@ -550,7 +550,7 @@ jobs:
           {
             ( cd examples/gallery && ../../zigw build install --summary all )
             examples/gallery/zig-out/bin/zts_gallery --out "$RUNNER_TEMP/shots" --require-native
-            node scripts/verify-screenshots.mjs "$RUNNER_TEMP/shots" --require-native --require-counts 17 --require-zig
+            node scripts/ci/verify-screenshots.mjs "$RUNNER_TEMP/shots" --require-native --require-counts 17 --require-zig
           } 2>&1 | tee -a "$GITHUB_WORKSPACE/ci-output.log"
 
       - name: Gate on the screenshot markers (M5-04)
@@ -587,7 +587,7 @@ jobs:
           script: |
             // `context.repo` is frozen at run start; resolve the current name inside the helper.
             const helper = require(require('path').join(
-              process.env.GITHUB_WORKSPACE, 'scripts', 'publish-check-run-summary.js'));
+              process.env.GITHUB_WORKSPACE, 'scripts', 'ci', 'publish-check-run-summary.js'));
             await helper.publishCheckRunSummary({
               github, context, core,
               title: 'macOS CI Output',
@@ -616,8 +616,8 @@ jobs:
           path: |
             ${{ env.LOCALAPPDATA }}\zig
             .zig-cache
-            tests/tauri/node_modules
-          key: windows-zig-0.17.1-m107-${{ hashFiles('build.zig', 'build.zig.zon', 'tests/tauri/package-lock.json', 'src/**/*.zig', 'examples/**/*.zig', 'examples/**/*.ts', 'examples/**/*.mjs') }}
+            tests/e2e/tauri/node_modules
+          key: windows-zig-0.17.1-m107-${{ hashFiles('build.zig', 'build.zig.zon', 'build/**/*.zig', 'tests/e2e/tauri/package-lock.json', 'src/**/*.zig', 'examples/**/*.zig', 'examples/**/*.ts', 'examples/**/*.mjs') }}
           restore-keys: |
             windows-zig-0.17.1-m107-
             windows-zig-0.17.1-ts7-
@@ -686,7 +686,7 @@ jobs:
             # inside WebView2 on a headless runner still leaves a readable trail in the log.
             ZTS_WEBVIEW_TRACE=1 zig build test --summary all
           } 2>&1 | tee -a ci-output.log
-          node scripts/check-font-coverage.mjs
+          node scripts/checks/check-font-coverage.mjs
 
       - name: Verify the native Win32 + Direct WebView2 E2E actually ran (M3-02 gate)
         shell: bash
@@ -778,7 +778,7 @@ jobs:
             ( cd examples/gallery && ../../zigw build install --summary all )
             ZTS_WEBVIEW_TRACE=1 examples/gallery/zig-out/bin/zts_gallery.exe \
               --out "$RUNNER_TEMP/shots" --require-native
-            node scripts/verify-screenshots.mjs "$RUNNER_TEMP/shots" --require-native --require-counts 17 --require-zig
+            node scripts/ci/verify-screenshots.mjs "$RUNNER_TEMP/shots" --require-native --require-counts 17 --require-zig
           } 2>&1 | tee -a "$GITHUB_WORKSPACE/ci-output.log"
 
       - name: Gate on the screenshot markers (M5-04)
@@ -817,7 +817,7 @@ jobs:
           script: |
             // `context.repo` is frozen at run start; resolve the current name inside the helper.
             const helper = require(require('path').join(
-              process.env.GITHUB_WORKSPACE, 'scripts', 'publish-check-run-summary.js'));
+              process.env.GITHUB_WORKSPACE, 'scripts', 'ci', 'publish-check-run-summary.js'));
             await helper.publishCheckRunSummary({
               github, context, core,
               title: 'Windows CI Output',
@@ -871,7 +871,7 @@ jobs:
           set -o pipefail
           # Raw Actions logs are redirected to a host the Arena sandbox cannot reach, so keep a
           # copy that the Check Run publisher below can mirror.
-          python3 scripts/bench-dev-loop.py verify 2>&1 | tee "$GITHUB_WORKSPACE/dev-loop-verify.log"
+          python3 scripts/ci/bench-dev-loop.py verify 2>&1 | tee "$GITHUB_WORKSPACE/dev-loop-verify.log"
 
       # `M5-03` slice C: the 6-metric comparison harness. Rust is intentionally skipped when the
       # toolchain is absent, and the reason is printed in the Check Run Summary.
@@ -884,7 +884,7 @@ jobs:
       - name: Install the shared Tauri JS deps used by the Live Preview benchmark
         if: matrix.os == 'ubuntu-24.04'
         shell: bash
-        run: npm ci --prefix tests/tauri
+        run: npm ci --prefix tests/e2e/tauri
 
       - name: Benchmark ziggurats (M5-03 slice C)
         if: matrix.os == 'ubuntu-24.04'
@@ -997,7 +997,7 @@ jobs:
           script: |
             // `context.repo` is frozen at run start; resolve the current name inside the helper.
             const helper = require(require('path').join(
-              process.env.GITHUB_WORKSPACE, 'scripts', 'publish-check-run-summary.js'));
+              process.env.GITHUB_WORKSPACE, 'scripts', 'ci', 'publish-check-run-summary.js'));
             await helper.publishCheckRunSummary({
               github, context, core,
               title: 'CLI smoke',
@@ -1039,10 +1039,10 @@ jobs:
             done
             # Every OS must have decoded the *bundled* fonts (see internal/environment/github-actions.md).
             for os in linux macos windows; do
-              node scripts/verify-screenshots.mjs "artifacts/screenshots-$os" --require-native --require-counts 17 --require-zig
+              node scripts/ci/verify-screenshots.mjs "artifacts/screenshots-$os" --require-native --require-counts 17 --require-zig
             done
             # Layout fingerprints must be identical (≤1px) and rasters close (≤6% of pixels differ).
-            node scripts/compare-screenshots.mjs \
+            node scripts/ci/compare-screenshots.mjs \
               artifacts/screenshots-linux artifacts/screenshots-macos artifacts/screenshots-windows \
               --max-diff 0.12 --max-mad 8 --json parity.json
           } 2>&1 | tee parity.log
@@ -1077,7 +1077,7 @@ jobs:
           script: |
             // `context.repo` is frozen at run start; resolve the current name inside the helper.
             const helper = require(require('path').join(
-              process.env.GITHUB_WORKSPACE, 'scripts', 'publish-check-run-summary.js'));
+              process.env.GITHUB_WORKSPACE, 'scripts', 'ci', 'publish-check-run-summary.js'));
             await helper.publishCheckRunSummary({
               github, context, core,
               title: 'Cross-OS parity',
