@@ -9,6 +9,7 @@ const c = @import("gtk_bindings.zig");
 
 /// Read request bodies in bounded chunks without blocking the GTK main thread.
 const body_chunk_size: usize = 64 * 1024;
+const max_body_bytes: usize = 64 * 1024 * 1024;
 
 /// A scheme handler kept alive for WebKit until its context is released.
 pub const SchemeSlot = struct {
@@ -17,21 +18,52 @@ pub const SchemeSlot = struct {
     scheme_z: [:0]u8,
 };
 
-const AsyncBodyReader = struct {
+/// In-flight asynchronous reader for a custom-scheme request body.
+pub const AsyncBodyReader = struct {
     backend: *LinuxGtkBackend,
     handler: types.SchemeHandler,
     req_id: types.RequestId,
     win_id: types.WindowId,
     webkit_req: *c.WebKitURISchemeRequest,
     stream: *c.GInputStream,
+    cancellable: *c.GCancellable,
+    canceled: bool = false,
     buf: std.ArrayList(u8) = .empty,
 
-    fn destroy(self: *AsyncBodyReader) void {
-        const alloc = self.backend.allocator;
+    /// Removes the reader from `backend.body_readers` and frees its retained GLib objects.
+    pub fn destroy(self: *AsyncBodyReader) void {
+        const backend = self.backend;
+        const alloc = backend.allocator;
+        for (backend.body_readers.items, 0..) |candidate, idx| {
+            if (candidate == self) {
+                _ = backend.body_readers.swapRemove(idx);
+                break;
+            }
+        }
+        c.g_object_unref(@ptrCast(self.cancellable));
+        c.g_object_unref(@ptrCast(self.stream));
         self.buf.deinit(alloc);
         alloc.destroy(self);
     }
 };
+
+/// Marks and cancels every in-flight body reader owned by `win_id`.
+pub fn cancelBodyReadersForWindow(self: *LinuxGtkBackend, win_id: types.WindowId) void {
+    for (self.body_readers.items) |r| {
+        if (r.win_id.index == win_id.index and r.win_id.generation == win_id.generation) {
+            r.canceled = true;
+            c.g_cancellable_cancel(r.cancellable);
+        }
+    }
+}
+
+/// Marks and cancels every in-flight body reader on the backend.
+pub fn cancelAllBodyReaders(self: *LinuxGtkBackend) void {
+    for (self.body_readers.items) |r| {
+        r.canceled = true;
+        c.g_cancellable_cancel(r.cancellable);
+    }
+}
 
 const OwnedBodyHolder = struct {
     backend: *LinuxGtkBackend,
@@ -115,19 +147,29 @@ fn onUriSchemeRequest(webkit_req: *c.WebKitURISchemeRequest, user_data: c.gpoint
             if (self.pending.take(req_id)) |e| cancelWebKitRequest(e.payload);
             return;
         };
+        const retained_stream: *c.GInputStream = @ptrCast(c.g_object_ref(body_stream));
+        const cancellable = c.g_cancellable_new();
         reader.* = .{
             .backend = self,
             .handler = slot.handler,
             .req_id = req_id,
             .win_id = win_id,
             .webkit_req = webkit_req,
-            .stream = body_stream,
+            .stream = retained_stream,
+            .cancellable = cancellable,
+        };
+        self.body_readers.append(self.allocator, reader) catch {
+            c.g_object_unref(@ptrCast(cancellable));
+            c.g_object_unref(@ptrCast(retained_stream));
+            self.allocator.destroy(reader);
+            if (self.pending.take(req_id)) |e| cancelWebKitRequest(e.payload);
+            return;
         };
         c.g_input_stream_read_bytes_async(
-            body_stream,
+            reader.stream,
             body_chunk_size,
             c.G_PRIORITY_DEFAULT,
-            null,
+            reader.cancellable,
             onBodyChunkRead,
             reader,
         );
@@ -143,9 +185,12 @@ fn onBodyChunkRead(_: c.gpointer, async_res: *c.GAsyncResult, user_data: c.gpoin
 
     var gerr: ?*c.GError = null;
     const maybe_gbytes = c.g_input_stream_read_bytes_finish(reader.stream, async_res, &gerr);
-    if (gerr) |e| {
-        c.g_error_free(e);
-        if (self.pending.take(reader.req_id)) |entry| cancelWebKitRequest(entry.payload);
+    if (reader.canceled or gerr != null) {
+        if (gerr) |e| c.g_error_free(e);
+        if (maybe_gbytes) |gb| c.g_bytes_unref(gb);
+        if (!self.shutting_down) {
+            if (self.pending.take(reader.req_id)) |entry| cancelWebKitRequest(entry.payload);
+        }
         reader.destroy();
         return;
     }
@@ -155,6 +200,11 @@ fn onBodyChunkRead(_: c.gpointer, async_res: *c.GAsyncResult, user_data: c.gpoin
         var n: usize = 0;
         const ptr = c.g_bytes_get_data(gb, &n);
         if (n > 0 and ptr != null) {
+            if (n > max_body_bytes or reader.buf.items.len > max_body_bytes - n) {
+                if (self.pending.take(reader.req_id)) |entry| cancelWebKitRequest(entry.payload);
+                reader.destroy();
+                return;
+            }
             reader.buf.appendSlice(self.allocator, ptr.?[0..n]) catch {
                 if (self.pending.take(reader.req_id)) |entry| cancelWebKitRequest(entry.payload);
                 reader.destroy();
@@ -165,7 +215,7 @@ fn onBodyChunkRead(_: c.gpointer, async_res: *c.GAsyncResult, user_data: c.gpoin
                 reader.stream,
                 body_chunk_size,
                 c.G_PRIORITY_DEFAULT,
-                null,
+                reader.cancellable,
                 onBodyChunkRead,
                 reader,
             );
@@ -203,7 +253,8 @@ fn dispatchSchemeRequestReady(
     webkit_req: *c.WebKitURISchemeRequest,
     body: []const u8,
 ) void {
-    var hdr_arena = std.heap.ArenaAllocator.init(self.allocator);
+    var sfb = types.StackFallbackAllocator(1024).init(self.allocator);
+    var hdr_arena = std.heap.ArenaAllocator.init(sfb.allocator());
     defer hdr_arena.deinit();
 
     var collector: HeaderCollector = .{ .arena = hdr_arena.allocator() };
@@ -221,13 +272,86 @@ fn dispatchSchemeRequestReady(
         .headers = collector.list.items,
         .body = body,
     });
-
-    // If handler called `completeRequest` synchronously inside `handler.call`, flush immediately!
-    drainCompletions(self);
 }
 
-/// Answers a pending scheme request (from any thread).
+fn finishWebKitRequest(
+    self: *LinuxGtkBackend,
+    webkit_req: *c.WebKitURISchemeRequest,
+    status_code: u16,
+    content_type: []const u8,
+    extra_headers: anytype,
+    body: *types.OwnedBytes,
+) void {
+    var sfb = types.StackFallbackAllocator(1024).init(self.allocator);
+    var scratch_arena = std.heap.ArenaAllocator.init(sfb.allocator());
+    defer scratch_arena.deinit();
+    const scratch = scratch_arena.allocator();
+
+    const ct_z = scratch.dupeSentinel(u8, content_type, 0) catch {
+        body.deinit();
+        cancelWebKitRequest(webkit_req);
+        return;
+    };
+
+    const slice = body.slice();
+    const gbytes: *c.GBytes = if (slice.len == 0) blk: {
+        body.deinit();
+        break :blk c.g_bytes_new_static("", 0);
+    } else blk: {
+        const holder = self.allocator.create(OwnedBodyHolder) catch {
+            body.deinit();
+            cancelWebKitRequest(webkit_req);
+            return;
+        };
+        holder.* = .{
+            .backend = self,
+            .body = body.move(),
+        };
+        _ = self.active_streams.fetchAdd(1, .acq_rel);
+        break :blk c.g_bytes_new_with_free_func(slice.ptr, slice.len, onFreeOwnedHolder, holder);
+    };
+
+    const mem_stream = c.g_memory_input_stream_new_from_bytes(gbytes);
+    c.g_bytes_unref(gbytes);
+
+    const wk_resp = c.webkit_uri_scheme_response_new(mem_stream, @intCast(slice.len));
+    c.g_object_unref(mem_stream);
+
+    c.webkit_uri_scheme_response_set_status(wk_resp, status_code, null);
+    c.webkit_uri_scheme_response_set_content_type(wk_resp, ct_z.ptr);
+
+    const soup_hdrs = c.soup_message_headers_new(c.SOUP_MESSAGE_HEADERS_RESPONSE);
+    c.soup_message_headers_append(soup_hdrs, "Content-Type", ct_z.ptr);
+    c.soup_message_headers_append(soup_hdrs, "Access-Control-Allow-Origin", "*");
+    c.soup_message_headers_append(soup_hdrs, "Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+    c.soup_message_headers_append(soup_hdrs, "Access-Control-Allow-Headers", "*");
+    c.soup_message_headers_append(soup_hdrs, "Access-Control-Expose-Headers", "*");
+    for (extra_headers) |h| {
+        const nz = scratch.dupeSentinel(u8, h.name, 0) catch continue;
+        const vz = scratch.dupeSentinel(u8, h.value, 0) catch continue;
+        c.soup_message_headers_append(soup_hdrs, nz.ptr, vz.ptr);
+    }
+    // Verified via `objdump -d` against `libwebkit2gtk-4.1.so.0`:
+    // `webkit_uri_scheme_response_set_http_headers` is `[transfer full]` — it moves
+    // `soup_hdrs` directly without `soup_message_headers_ref` and unrefs on finalize.
+    c.webkit_uri_scheme_response_set_http_headers(wk_resp, soup_hdrs);
+
+    c.webkit_uri_scheme_request_finish_with_response(webkit_req, wk_resp);
+    c.g_object_unref(wk_resp);
+    c.g_object_unref(webkit_req);
+}
+
+/// Answers a pending scheme request (synchronously on the UI thread, or queued from workers).
 pub fn completeRequest(self: *LinuxGtkBackend, req_id: types.RequestId, resp: types.SchemeResponse) types.WebviewError!void {
+    if (!self.shutting_down and std.Thread.getCurrentId() == self.ui_thread_id) {
+        var body = resp.body;
+        const entry = self.pending.take(req_id) orelse {
+            body.deinit();
+            return;
+        };
+        finishWebKitRequest(self, entry.payload, resp.status_code, resp.content_type, resp.extra_headers, &body);
+        return;
+    }
     self.completions.push(req_id, resp) catch return error.OutOfMemory;
     self.wakeup();
 }
@@ -250,65 +374,14 @@ pub fn drainCompletions(self: *LinuxGtkBackend) void {
             item.deinit(self.allocator);
             continue;
         };
-        const webkit_req = entry.payload;
-
-        var scratch_arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer scratch_arena.deinit();
-        const scratch = scratch_arena.allocator();
-
-        const ct_z = scratch.dupeSentinel(u8, item.content_type, 0) catch {
-            cancelWebKitRequest(webkit_req);
-            item.deinit(self.allocator);
-            continue;
-        };
-
-        const slice = item.body.slice();
-        const gbytes: *c.GBytes = if (slice.len == 0) blk: {
-            item.body.deinit();
-            break :blk c.g_bytes_new_static("", 0);
-        } else blk: {
-            const holder = self.allocator.create(OwnedBodyHolder) catch {
-                cancelWebKitRequest(webkit_req);
-                item.deinit(self.allocator);
-                continue;
-            };
-            holder.* = .{
-                .backend = self,
-                .body = item.body.move(),
-            };
-            _ = self.active_streams.fetchAdd(1, .acq_rel);
-            break :blk c.g_bytes_new_with_free_func(slice.ptr, slice.len, onFreeOwnedHolder, holder);
-        };
-
-        const mem_stream = c.g_memory_input_stream_new_from_bytes(gbytes);
-        c.g_bytes_unref(gbytes);
-
-        const wk_resp = c.webkit_uri_scheme_response_new(mem_stream, @intCast(slice.len));
-        c.g_object_unref(mem_stream);
-
-        c.webkit_uri_scheme_response_set_status(wk_resp, item.status_code, null);
-        c.webkit_uri_scheme_response_set_content_type(wk_resp, ct_z.ptr);
-
-        const soup_hdrs = c.soup_message_headers_new(c.SOUP_MESSAGE_HEADERS_RESPONSE);
-        c.soup_message_headers_append(soup_hdrs, "Content-Type", ct_z.ptr);
-        c.soup_message_headers_append(soup_hdrs, "Access-Control-Allow-Origin", "*");
-        c.soup_message_headers_append(soup_hdrs, "Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-        c.soup_message_headers_append(soup_hdrs, "Access-Control-Allow-Headers", "*");
-        c.soup_message_headers_append(soup_hdrs, "Access-Control-Expose-Headers", "*");
-        for (item.extra_headers) |h| {
-            const nz = scratch.dupeSentinel(u8, h.name, 0) catch continue;
-            const vz = scratch.dupeSentinel(u8, h.value, 0) catch continue;
-            c.soup_message_headers_append(soup_hdrs, nz.ptr, vz.ptr);
-        }
-        // Verified via `objdump -d` against `libwebkit2gtk-4.1.so.0`:
-        // `webkit_uri_scheme_response_set_http_headers` is `[transfer full]` — it moves
-        // `soup_hdrs` directly without `soup_message_headers_ref` and unrefs on finalize.
-        c.webkit_uri_scheme_response_set_http_headers(wk_resp, soup_hdrs);
-
-        c.webkit_uri_scheme_request_finish_with_response(webkit_req, wk_resp);
-        c.g_object_unref(wk_resp);
-        c.g_object_unref(webkit_req);
-
+        finishWebKitRequest(
+            self,
+            entry.payload,
+            item.status_code,
+            item.content_type,
+            item.extra_headers,
+            &item.body,
+        );
         item.deinit(self.allocator);
     }
 }

@@ -299,11 +299,15 @@ pub fn applyWindowCreationOptions(self: *LinuxGtkBackend, win_id: types.WindowId
 pub fn applyWindowExtras(self: *LinuxGtkBackend, win_id: types.WindowId, extras: types.WindowExtrasSnapshot) types.WebviewError!void {
     const w = self.windows.getPtr(win_id) orelse return error.WindowNotFound;
     const prev = w.extras;
+    const first = !w.extras_applied;
+    w.extras_applied = true;
     w.extras = extras;
     w.extras.icon_rgba = null;
 
     // App-wide `GtkSettings` preference; GTK 3 cannot theme one window independently.
-    applyThemePreference(extras.theme);
+    if (first or prev.theme != extras.theme) {
+        applyThemePreference(extras.theme);
+    }
 
     // GTK 3 itself has no taskbar progress / badge API. Upstream Tauri reaches the Unity
     // launcher through an optional `libunity` dependency that this backend does not link.
@@ -321,7 +325,7 @@ pub fn applyWindowExtras(self: *LinuxGtkBackend, win_id: types.WindowId, extras:
     // widget-level operations work for embedded windows without a `GtkWindow`.
     const widget: *c.GtkWidget = if (w.toplevel) |t| t else @ptrCast(w.webview);
 
-    if (extras.bg_set) {
+    if (extras.bg_set and (first or !prev.bg_set or prev.bg_r != extras.bg_r or prev.bg_g != extras.bg_g or prev.bg_b != extras.bg_b or prev.bg_a != extras.bg_a)) {
         const rgba: c.GdkRGBA = .{
             .red = @as(f64, @floatFromInt(extras.bg_r)) / 255.0,
             .green = @as(f64, @floatFromInt(extras.bg_g)) / 255.0,
@@ -334,23 +338,37 @@ pub fn applyWindowExtras(self: *LinuxGtkBackend, win_id: types.WindowId, extras:
         }
     }
 
-    applyCursor(widget, extras.cursor_icon, extras.cursor_visible);
+    if (first or prev.cursor_icon != extras.cursor_icon or prev.cursor_visible != extras.cursor_visible) {
+        applyCursor(widget, extras.cursor_icon, extras.cursor_visible);
+    }
     // Warp only when the request changed: `WindowExtrasSnapshot` is sent in full after every
     // setter, so an unchanged (0, 0) default must not teleport the pointer.
     if (prev.cursor_x != extras.cursor_x or prev.cursor_y != extras.cursor_y) {
         warpCursor(widget, extras.cursor_x, extras.cursor_y);
     }
     if (prev.cursor_grab != extras.cursor_grab) setCursorGrab(widget, extras.cursor_grab);
-    setIgnoreCursorEvents(widget, extras.ignore_cursor_events);
+    if (first or prev.ignore_cursor_events != extras.ignore_cursor_events) {
+        setIgnoreCursorEvents(widget, extras.ignore_cursor_events);
+    }
 
     if (w.toplevel) |top| {
         const win: *c.GtkWindow = @ptrCast(top);
-        c.gtk_window_set_skip_taskbar_hint(win, if (extras.skip_taskbar) 1 else 0);
-        c.gtk_window_set_keep_below(win, if (extras.always_on_bottom) 1 else 0);
-        c.gtk_widget_set_sensitive(top, if (extras.enabled) 1 else 0);
-        if (extras.visible_on_all_workspaces) c.gtk_window_stick(win) else c.gtk_window_unstick(win);
+        if (first or prev.skip_taskbar != extras.skip_taskbar) {
+            c.gtk_window_set_skip_taskbar_hint(win, if (extras.skip_taskbar) 1 else 0);
+        }
+        if (first or prev.always_on_bottom != extras.always_on_bottom) {
+            c.gtk_window_set_keep_below(win, if (extras.always_on_bottom) 1 else 0);
+        }
+        if (first or prev.enabled != extras.enabled) {
+            c.gtk_widget_set_sensitive(top, if (extras.enabled) 1 else 0);
+        }
+        if (first or prev.visible_on_all_workspaces != extras.visible_on_all_workspaces) {
+            if (extras.visible_on_all_workspaces) c.gtk_window_stick(win) else c.gtk_window_unstick(win);
+        }
         // Every non-`none` attention level maps to the same WM urgency hint on Linux.
-        c.gtk_window_set_urgency_hint(win, if (extras.user_attention != .none) 1 else 0);
+        if (first or prev.user_attention != extras.user_attention) {
+            c.gtk_window_set_urgency_hint(win, if (extras.user_attention != .none) 1 else 0);
+        }
 
         // Avoid allocating a second pixbuf for an icon already installed on this window.
         if (extras.icon_update) {

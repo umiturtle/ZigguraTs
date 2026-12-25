@@ -92,9 +92,11 @@ pub fn captureWindow(self: *WindowsWebView2Backend, win_id: types.WindowId) type
     handler.aux = slot;
 
     const hr = wv.vtable.CapturePreview(wv, com.COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, st, @ptrCast(handler));
+    webview2.releaseHandler(handler);
     if (com.failed(hr)) {
         trace("CapturePreview failed hr=0x{x}", .{@as(u32, @bitCast(hr))});
         slot.destroy();
+        webview2.reapDeadHandlers(self);
         return error.PlatformFailure;
     }
 }
@@ -139,6 +141,7 @@ pub fn dropCaptures(self: *WindowsWebView2Backend, win_id: types.WindowId) void 
 
 /// Collects the PNG from the stream when WebView2 completes a capture.
 pub fn onCaptureComplete(self: *WindowsWebView2Backend, aux: ?*anyopaque, hr: com.HResult) com.HResult {
+    defer webview2.reapDeadHandlers(self);
     const slot: *CaptureSlot = @ptrCast(@alignCast(aux orelse return com.S_OK));
     if (slot.discard) {
         slot.destroy();

@@ -32,8 +32,13 @@ const StateCb = *const fn (
 pub extern fn zts_macos_backend_new(regular: c_int) ?*anyopaque;
 /// Releases the shared AppKit and WebKit context.
 pub extern fn zts_macos_backend_free(h: ?*anyopaque) void;
+/// C callback invoked when the shim finishes reading a zero-copy response buffer.
+const ReleaseCb = *const fn (ctx: ?*anyopaque) callconv(.c) void;
+
 /// Runs one AppKit loop iteration, optionally waiting for an event.
 pub extern fn zts_macos_step(h: ?*anyopaque, block: c_int) c_int;
+/// Pumps AppKit events for up to `ms` milliseconds during shutdown drain.
+pub extern fn zts_macos_drain_ms(h: ?*anyopaque, ms: c_int) void;
 /// Posts an application-defined event to wake the AppKit loop.
 pub extern fn zts_macos_wakeup(h: ?*anyopaque) void;
 /// Marks the app for termination and wakes its loop.
@@ -68,6 +73,8 @@ pub extern fn zts_macos_scheme_respond(
     count: usize,
     body: ?[*]const u8,
     body_len: usize,
+    release_cb: ?ReleaseCb,
+    release_ctx: ?*anyopaque,
 ) void;
 /// Fails a pending WebKit task, if it is still live.
 pub extern fn zts_macos_scheme_fail(h: ?*anyopaque, token: u64) void;

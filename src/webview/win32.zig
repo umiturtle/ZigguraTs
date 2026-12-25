@@ -272,6 +272,8 @@ pub const MWMO_INPUTAVAILABLE = 0x0004;
 pub const WAIT_OBJECT_0 = 0;
 /// The wait expired before any object was signaled.
 pub const WAIT_TIMEOUT = 258;
+/// Never time out when passed to wait APIs such as `MsgWaitForMultipleObjectsEx`.
+pub const INFINITE: DWORD = 0xFFFF_FFFF;
 
 /// Redraws the entire window after a height change.
 pub const CS_VREDRAW = 0x0001;
@@ -592,6 +594,41 @@ pub extern "advapi32" fn RegCloseKey(key: HKEY) callconv(CC) LSTATUS;
 /// Signed COM status returned by the stream methods.
 pub const HResult = i32;
 
+/// Stream method is not implemented (`E_NOTIMPL`).
+pub const E_NOTIMPL: HResult = @bitCast(@as(u32, 0x80004001));
+/// Invalid function or seek origin/offset (`STG_E_INVALIDFUNCTION`).
+pub const STG_E_INVALIDFUNCTION: HResult = @bitCast(@as(u32, 0x80030001));
+/// Null or invalid pointer passed to storage method (`STG_E_INVALIDPOINTER`).
+pub const STG_E_INVALIDPOINTER: HResult = @bitCast(@as(u32, 0x80030009));
+/// `STGTY_STREAM` value for `STATSTG.type`.
+pub const STGTY_STREAM: u32 = 2;
+
+/// Windows SDK `FILETIME` (two `u32` words with 4-byte alignment, matching `<minwindef.h>`).
+pub const FILETIME = extern struct {
+    low: u32 = 0,
+    high: u32 = 0,
+};
+
+/// Windows SDK `STATSTG` (`<objidl.h>`) layout returned by `IStream::Stat`.
+pub const STATSTG = extern struct {
+    pwcsName: ?[*:0]u16 = null,
+    type: u32 = 0,
+    cbSize: u64 = 0,
+    mtime: FILETIME = .{},
+    ctime: FILETIME = .{},
+    atime: FILETIME = .{},
+    grfMode: u32 = 0,
+    grfLocksSupported: u32 = 0,
+    clsid: extern struct {
+        d1: u32 = 0,
+        d2: u16 = 0,
+        d3: u16 = 0,
+        d4: [8]u8 = @splat(0),
+    } = .{},
+    grfStateBits: u32 = 0,
+    reserved: u32 = 0,
+};
+
 /// COM stream layout used for WebView2 request and response bodies.
 pub const IStream = extern struct {
     vtable: *const VTable,
@@ -618,6 +655,10 @@ pub const IStream = extern struct {
 comptime {
     // IUnknown(3) + Read/Write/Seek/SetSize/CopyTo/Commit/Revert/LockRegion/UnlockRegion/Stat/Clone
     std.debug.assert(@sizeOf(IStream.VTable) == 14 * @sizeOf(*anyopaque));
+    if (@sizeOf(usize) == 8) {
+        std.debug.assert(@sizeOf(STATSTG) == 80);
+        std.debug.assert(@offsetOf(STATSTG, "cbSize") == 16);
+    }
 }
 
 // ---------------------------------------------------------------------------

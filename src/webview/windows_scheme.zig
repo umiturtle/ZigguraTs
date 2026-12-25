@@ -45,7 +45,7 @@ pub fn onWebResourceRequested(
 ) com.HResult {
     const args = args_opt orelse return com.S_OK;
     const w = window.windowByIdent(self, ident) orelse return com.S_OK;
-    if (self.shutting_down) return com.S_OK;
+    if (self.shutting_down.load(.acquire)) return com.S_OK;
     const env = self.env orelse return com.S_OK;
 
     // Scratch arena: request slices handed to Zig only need to live for `handler.call`.
@@ -72,18 +72,22 @@ pub fn onWebResourceRequested(
     // CORS preflight never reaches Zig (same policy as the macOS shim / Tauri's protocol.rs).
     if (std.ascii.eqlIgnoreCase(method, "OPTIONS")) {
         self.preflight_count += 1;
-        sendBuilt(self, args, env, 204, "No Content", "text/plain", &preflight_pairs, &.{}, "");
+        var empty_body: types.OwnedBytes = .empty;
+        sendBuilt(self, args, env, 204, "No Content", "text/plain", &preflight_pairs, &.{}, &empty_body);
         return com.S_OK;
     }
 
     const slot = schemeSlot(self, @tagName(protocol)) orelse {
-        sendBuilt(self, args, env, 404, "Not Found", "text/plain", &.{}, &.{}, "no scheme handler registered");
+        var missing_body = types.OwnedBytes.static("no scheme handler registered");
+        sendBuilt(self, args, env, 404, "Not Found", "text/plain", &.{}, &.{}, &missing_body);
         return com.S_OK;
     };
 
     var headers: [max_headers]types.HeaderPair = undefined;
     const header_count = readHeaders(self, scratch, req, &headers);
-    const body = readRequestBody(self, scratch, req) orelse "";
+    const owned_body = readRequestBody(self, req);
+    defer if (owned_body) |b| b.deinit(self.allocator);
+    const body: []const u8 = if (owned_body) |b| b.slice() else "";
 
     var deferral: ?*com.ICoreWebView2Deferral = null;
     if (com.failed(args.vtable.GetDeferral(args, &deferral))) return com.S_OK;
@@ -120,10 +124,6 @@ pub fn onWebResourceRequested(
     });
 
     trace("handler dispatched", .{});
-    // A handler that answered synchronously (`completeRequest` inside `call`) never yields back
-    // to the message loop, so flush right here instead of waiting for the next `step()`.
-    drainCompletions(self);
-    trace("completion drained", .{});
     return com.S_OK;
 }
 
@@ -172,30 +172,232 @@ fn readHeaders(
     return count;
 }
 
+const OwnedBody = struct {
+    buf: []u8,
+    len: usize,
+
+    fn slice(self: OwnedBody) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    fn deinit(self: OwnedBody, allocator: Allocator) void {
+        allocator.free(self.buf);
+    }
+};
+
 fn readRequestBody(
     self: *WindowsWebView2Backend,
-    scratch: Allocator,
     req: *com.ICoreWebView2WebResourceRequest,
-) ?[]u8 {
-    _ = self;
+) ?OwnedBody {
     var stream: ?*anyopaque = null;
     if (com.failed(req.vtable.get_Content(req, &stream))) return null;
     const raw = stream orelse return null;
-    const st: *win32.IStream = @ptrCast(@alignCast(raw));
+    const st: *com.IStream = @ptrCast(@alignCast(raw));
     defer _ = st.vtable.Release(st);
 
+    var size: u64 = 0;
+    var start: u64 = 0;
+    if (!com.failed(st.vtable.Seek(st, 0, com.STREAM_SEEK_END, &size))) {
+        if (size == 0 or size > max_body_bytes) return null;
+        if (com.failed(st.vtable.Seek(st, 0, com.STREAM_SEEK_SET, &start))) return null;
+        const buf = self.allocator.alloc(u8, @intCast(size)) catch return null;
+        var total: usize = 0;
+        while (total < buf.len) {
+            var got: u32 = 0;
+            const chunk: u32 = @intCast(@min(buf.len - total, 1 << 20));
+            if (com.failed(st.vtable.Read(st, buf.ptr + total, chunk, &got)) or got == 0) break;
+            total += got;
+        }
+        if (total == 0) {
+            self.allocator.free(buf);
+            return null;
+        }
+        return .{ .buf = buf, .len = total };
+    }
+
     var list: std.ArrayList(u8) = .empty;
-    var buf: [8192]u8 = undefined;
+    defer list.deinit(self.allocator);
+    var tmp: [8192]u8 = undefined;
     while (true) {
         var read: u32 = 0;
-        const hr = st.vtable.Read(st, &buf, @intCast(buf.len), &read);
-        if (com.failed(hr) or read == 0) break;
+        if (com.failed(st.vtable.Read(st, &tmp, @intCast(tmp.len), &read)) or read == 0) break;
         const n: usize = @intCast(read);
-        if (list.items.len + n > max_body_bytes) break;
-        list.appendSlice(scratch, buf[0..n]) catch break;
+        if (list.items.len + n > max_body_bytes) return null;
+        list.appendSlice(self.allocator, tmp[0..n]) catch return null;
     }
-    return list.items;
+    if (list.items.len == 0) return null;
+    const owned = list.toOwnedSlice(self.allocator) catch return null;
+    return .{ .buf = owned, .len = owned.len };
 }
+
+// -- zero-copy COM IStream backed directly by OwnedBytes ----------------
+
+const stream_seek_cur: u32 = 1;
+const IID_ISequentialStream = com.guid("0c733a30-2a1c-11ce-ade5-00aa0044773d");
+const IID_IStream = com.guid("0000000c-0000-0000-c000-000000000046");
+
+fn guidEql(a: *const com.Guid, b: *const com.Guid) bool {
+    return std.mem.eql(u8, std.mem.asBytes(a), std.mem.asBytes(b));
+}
+
+const FullIStreamVTable = extern struct {
+    QueryInterface: *const fn (*OwnedBytesStream.ComHeader, *const com.Guid, *?*anyopaque) callconv(win32.CC) com.HResult,
+    AddRef: *const fn (*OwnedBytesStream.ComHeader) callconv(win32.CC) u32,
+    Release: *const fn (*OwnedBytesStream.ComHeader) callconv(win32.CC) u32,
+    Read: *const fn (*OwnedBytesStream.ComHeader, ?*anyopaque, u32, ?*u32) callconv(win32.CC) com.HResult,
+    Write: *const fn (*OwnedBytesStream.ComHeader, ?*const anyopaque, u32, ?*u32) callconv(win32.CC) com.HResult,
+    Seek: *const fn (*OwnedBytesStream.ComHeader, i64, u32, ?*u64) callconv(win32.CC) com.HResult,
+    SetSize: *const fn (*OwnedBytesStream.ComHeader, u64) callconv(win32.CC) com.HResult,
+    CopyTo: *const fn (*OwnedBytesStream.ComHeader, ?*anyopaque, u64, ?*u64, ?*u64) callconv(win32.CC) com.HResult,
+    Commit: *const fn (*OwnedBytesStream.ComHeader, u32) callconv(win32.CC) com.HResult,
+    Revert: *const fn (*OwnedBytesStream.ComHeader) callconv(win32.CC) com.HResult,
+    LockRegion: *const fn (*OwnedBytesStream.ComHeader, u64, u64, u32) callconv(win32.CC) com.HResult,
+    UnlockRegion: *const fn (*OwnedBytesStream.ComHeader, u64, u64, u32) callconv(win32.CC) com.HResult,
+    Stat: *const fn (*OwnedBytesStream.ComHeader, ?*win32.STATSTG, u32) callconv(win32.CC) com.HResult,
+    Clone: *const fn (*OwnedBytesStream.ComHeader, *?*anyopaque) callconv(win32.CC) com.HResult,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(FullIStreamVTable) == 14 * @sizeOf(usize));
+}
+
+const OwnedBytesStream = struct {
+    /// COM-visible header; recovered back to `*OwnedBytesStream` via `@fieldParentPtr`.
+    com_header: ComHeader,
+    refs: u32 = 1,
+    pos: usize = 0,
+    allocator: Allocator,
+    body: types.OwnedBytes,
+
+    const ComHeader = extern struct {
+        vtable: *const FullIStreamVTable,
+    };
+
+    const vtable = FullIStreamVTable{
+        .QueryInterface = queryInterface,
+        .AddRef = addRef,
+        .Release = release,
+        .Read = read,
+        .Write = writeStub,
+        .Seek = seek,
+        .SetSize = setSizeStub,
+        .CopyTo = copyToStub,
+        .Commit = commitStub,
+        .Revert = revertStub,
+        .LockRegion = lockRegionStub,
+        .UnlockRegion = unlockRegionStub,
+        .Stat = stat,
+        .Clone = cloneStub,
+    };
+
+    /// Transfers ownership of `body.*` only on success; on OOM `body.*` stays owned by caller.
+    fn create(allocator: Allocator, body: *types.OwnedBytes) Allocator.Error!*ComHeader {
+        const s = try allocator.create(OwnedBytesStream);
+        s.* = .{
+            .com_header = .{ .vtable = &vtable },
+            .allocator = allocator,
+            .body = body.move(),
+        };
+        return &s.com_header;
+    }
+
+    fn queryInterface(hdr: *ComHeader, riid: *const com.Guid, out: *?*anyopaque) callconv(win32.CC) com.HResult {
+        if (guidEql(riid, &com.IID_IUnknown) or guidEql(riid, &IID_ISequentialStream) or guidEql(riid, &IID_IStream)) {
+            out.* = hdr;
+            _ = addRef(hdr);
+            return com.S_OK;
+        }
+        out.* = null;
+        return com.E_NOINTERFACE;
+    }
+
+    fn addRef(hdr: *ComHeader) callconv(win32.CC) u32 {
+        const self: *OwnedBytesStream = @fieldParentPtr("com_header", hdr);
+        return @atomicRmw(u32, &self.refs, .Add, 1, .acq_rel) + 1;
+    }
+
+    fn release(hdr: *ComHeader) callconv(win32.CC) u32 {
+        const self: *OwnedBytesStream = @fieldParentPtr("com_header", hdr);
+        const prev = @atomicRmw(u32, &self.refs, .Sub, 1, .acq_rel);
+        std.debug.assert(prev > 0);
+        if (prev == 1) {
+            const allocator = self.allocator;
+            self.body.deinit();
+            allocator.destroy(self);
+            return 0;
+        }
+        return prev - 1;
+    }
+
+    fn read(hdr: *ComHeader, buf_opt: ?*anyopaque, to_read: u32, read_out: ?*u32) callconv(win32.CC) com.HResult {
+        const self: *OwnedBytesStream = @fieldParentPtr("com_header", hdr);
+        if (read_out) |r| r.* = 0;
+        if (to_read == 0) return com.S_OK;
+        const dst_raw = buf_opt orelse return com.E_POINTER;
+        const bytes = self.body.slice();
+        const avail = bytes.len -| self.pos;
+        const count: usize = @min(avail, @as(usize, to_read));
+        if (count > 0) {
+            const dst: [*]u8 = @ptrCast(dst_raw);
+            @memcpy(dst[0..count], bytes[self.pos .. self.pos + count]);
+            self.pos += count;
+        }
+        if (read_out) |r| r.* = @intCast(count);
+        return if (count < @as(usize, to_read)) com.S_FALSE else com.S_OK;
+    }
+
+    fn seek(hdr: *ComHeader, move: i64, origin: u32, new_pos: ?*u64) callconv(win32.CC) com.HResult {
+        const self: *OwnedBytesStream = @fieldParentPtr("com_header", hdr);
+        const base: i128 = switch (origin) {
+            com.STREAM_SEEK_SET => 0,
+            stream_seek_cur => @intCast(self.pos),
+            com.STREAM_SEEK_END => @intCast(self.body.len()),
+            else => return win32.STG_E_INVALIDFUNCTION,
+        };
+        const target: i128 = base + @as(i128, move);
+        if (target < 0 or target > std.math.maxInt(usize)) return win32.STG_E_INVALIDFUNCTION;
+        const next: usize = @intCast(target);
+        self.pos = next;
+        if (new_pos) |out| out.* = @intCast(next);
+        return com.S_OK;
+    }
+
+    fn stat(hdr: *ComHeader, out_opt: ?*win32.STATSTG, grf_stat_flag: u32) callconv(win32.CC) com.HResult {
+        _ = grf_stat_flag;
+        const self: *OwnedBytesStream = @fieldParentPtr("com_header", hdr);
+        const out = out_opt orelse return win32.STG_E_INVALIDPOINTER;
+        out.* = std.mem.zeroes(win32.STATSTG);
+        out.type = win32.STGTY_STREAM;
+        out.cbSize = @intCast(self.body.len());
+        return com.S_OK;
+    }
+
+    fn writeStub(_: *ComHeader, _: ?*const anyopaque, _: u32, _: ?*u32) callconv(win32.CC) com.HResult {
+        return win32.E_NOTIMPL;
+    }
+    fn setSizeStub(_: *ComHeader, _: u64) callconv(win32.CC) com.HResult {
+        return win32.E_NOTIMPL;
+    }
+    fn copyToStub(_: *ComHeader, _: ?*anyopaque, _: u64, _: ?*u64, _: ?*u64) callconv(win32.CC) com.HResult {
+        return win32.E_NOTIMPL;
+    }
+    fn commitStub(_: *ComHeader, _: u32) callconv(win32.CC) com.HResult {
+        return win32.E_NOTIMPL;
+    }
+    fn revertStub(_: *ComHeader) callconv(win32.CC) com.HResult {
+        return win32.E_NOTIMPL;
+    }
+    fn lockRegionStub(_: *ComHeader, _: u64, _: u64, _: u32) callconv(win32.CC) com.HResult {
+        return win32.E_NOTIMPL;
+    }
+    fn unlockRegionStub(_: *ComHeader, _: u64, _: u64, _: u32) callconv(win32.CC) com.HResult {
+        return win32.E_NOTIMPL;
+    }
+    fn cloneStub(_: *ComHeader, out: *?*anyopaque) callconv(win32.CC) com.HResult {
+        out.* = null;
+        return win32.E_NOTIMPL;
+    }
+};
 
 // -- responses ---------------------------------------------------------
 
@@ -215,29 +417,20 @@ const preflight_pairs = [_]types.HeaderPair{
     .{ .name = "Access-Control-Max-Age", .value = "86400" },
 };
 
-fn appendHeader(
-    self: *WindowsWebView2Backend,
-    out: *std.ArrayList(u8),
-    name: []const u8,
-    value: []const u8,
-) std.mem.Allocator.Error!void {
-    try appendHeaderLine(out, self.allocator, name, value);
-}
-
 /// Serialises the mandatory CORS headers + `Content-Type` + handler-provided headers into the
-/// single CRLF block `ICoreWebView2Environment::CreateWebResourceResponse` expects.
+/// single LF-separated block `ICoreWebView2Environment::CreateWebResourceResponse` expects.
 fn headerBlock(
-    self: *WindowsWebView2Backend,
+    allocator: Allocator,
     out: *std.ArrayList(u8),
     content_type: []const u8,
     pairs: []const types.HeaderPair,
     owned: []const types.QueuedCompletion.OwnedHeader,
 ) std.mem.Allocator.Error!void {
-    for (cors_pairs) |h| try appendHeader(self, out, h.name, h.value);
-    if (content_type.len != 0) try appendHeader(self, out, "Content-Type", content_type);
-    try appendHeader(self, out, "Cache-Control", "no-store");
-    for (pairs) |h| try appendHeader(self, out, h.name, h.value);
-    for (owned) |h| try appendHeader(self, out, h.name, h.value);
+    for (cors_pairs) |h| try appendHeaderLine(out, allocator, h.name, h.value);
+    if (content_type.len != 0) try appendHeaderLine(out, allocator, "Content-Type", content_type);
+    try appendHeaderLine(out, allocator, "Cache-Control", "no-store");
+    for (pairs) |h| try appendHeaderLine(out, allocator, h.name, h.value);
+    for (owned) |h| try appendHeaderLine(out, allocator, h.name, h.value);
 }
 
 fn sendBuilt(
@@ -249,43 +442,50 @@ fn sendBuilt(
     content_type: []const u8,
     pairs: []const types.HeaderPair,
     owned: []const types.QueuedCompletion.OwnedHeader,
-    body: []const u8,
+    body: *types.OwnedBytes,
 ) void {
+    defer body.deinit();
+
+    var stack_fb = types.StackFallbackAllocator(1024).init(self.allocator);
+    const scratch = stack_fb.allocator();
+
     var block: std.ArrayList(u8) = .empty;
-    defer block.deinit(self.allocator);
-    headerBlock(self, &block, content_type, pairs, owned) catch return;
-    sendResponse(self, args, env, status, reason, block.items, body);
+    defer block.deinit(scratch);
+    headerBlock(scratch, &block, content_type, pairs, owned) catch return;
+    sendResponse(self, scratch, args, env, status, reason, block.items, body);
 }
 
 fn sendResponse(
     self: *WindowsWebView2Backend,
+    scratch: Allocator,
     args: *com.ICoreWebView2WebResourceRequestedEventArgs,
     env: *com.ICoreWebView2Environment,
     status: u16,
     reason: []const u8,
     headers: []const u8,
-    body: []const u8,
+    body: *types.OwnedBytes,
 ) void {
-    const headers_z = win32.toWide(self.allocator, headers) catch return;
-    defer self.allocator.free(headers_z);
-    const reason_z = win32.toWide(self.allocator, reason) catch return;
-    defer self.allocator.free(reason_z);
+    const headers_z = win32.toWide(scratch, headers) catch return;
+    defer scratch.free(headers_z);
+    const reason_z = win32.toWide(scratch, reason) catch return;
+    defer scratch.free(reason_z);
 
-    // `SHCreateMemStream` copies the bytes into its own buffer, so `body` may be freed right away.
-    const stream = if (body.len > 0)
-        win32.SHCreateMemStream(body.ptr, @intCast(@min(body.len, @as(usize, std.math.maxInt(u32)))))
+    // Zero-copy COM stream backed directly by `OwnedBytes`; allocated from `self.allocator`
+    // (never stack-fallback `scratch`) because WebView2 may retain it past this stack frame.
+    const body_len = body.len();
+    const stream_hdr: ?*OwnedBytesStream.ComHeader = if (body_len > 0)
+        OwnedBytesStream.create(self.allocator, body) catch return
     else
         null;
-    defer if (stream) |s| {
-        const ist: *win32.IStream = @ptrCast(@alignCast(s));
-        _ = ist.vtable.Release(ist);
+    defer if (stream_hdr) |s| {
+        _ = s.vtable.Release(s);
     };
 
-    trace("CreateWebResourceResponse status={d} body={d}", .{ status, body.len });
+    trace("CreateWebResourceResponse status={d} body={d}", .{ status, body_len });
     var response: ?*com.ICoreWebView2WebResourceResponse = null;
     if (com.failed(env.vtable.CreateWebResourceResponse(
         env,
-        stream,
+        if (stream_hdr) |s| @ptrCast(s) else null,
         @intCast(status),
         reason_z.ptr,
         headers_z.ptr,
@@ -298,7 +498,7 @@ fn sendResponse(
 }
 
 /// Called on the main thread for every completed request (possibly submitted by a worker).
-fn completeDeferred(self: *WindowsWebView2Backend, token: u64, item: *const types.QueuedCompletion) void {
+fn completeDeferred(self: *WindowsWebView2Backend, token: u64, item: *types.QueuedCompletion) void {
     const entry = self.deferred.fetchRemove(token) orelse return;
     if (self.env) |env| {
         sendBuilt(
@@ -310,7 +510,7 @@ fn completeDeferred(self: *WindowsWebView2Backend, token: u64, item: *const type
             item.content_type,
             &.{},
             item.extra_headers,
-            item.body.slice(),
+            &item.body,
         );
     }
     _ = entry.value.deferral.vtable.Complete(entry.value.deferral);
@@ -344,12 +544,43 @@ fn reasonPhrase(status: u16) []const u8 {
     };
 }
 
-/// Queues `resp` for the main thread (safe from ANY thread) and wakes the STA message loop.
+/// Completes `req_id` synchronously when called on the STA thread, otherwise queues `resp`
+/// for the main thread (safe from ANY thread) and wakes the STA message loop.
 pub fn completeRequest(
     self: *WindowsWebView2Backend,
     req_id: types.RequestId,
     resp: types.SchemeResponse,
 ) types.WebviewError!void {
+    if (!self.shutting_down.load(.acquire) and win32.GetCurrentThreadId() == self.sta_thread_id) {
+        var body = resp.body;
+        const pending_entry = self.pending.take(req_id) orelse {
+            body.deinit();
+            return;
+        };
+        const def_entry = self.deferred.fetchRemove(pending_entry.payload.token) orelse {
+            body.deinit();
+            return;
+        };
+        if (self.env) |env| {
+            sendBuilt(
+                self,
+                def_entry.value.args,
+                env,
+                resp.status_code,
+                reasonPhrase(resp.status_code),
+                resp.content_type,
+                resp.extra_headers,
+                &.{},
+                &body,
+            );
+        } else {
+            body.deinit();
+        }
+        _ = def_entry.value.deferral.vtable.Complete(def_entry.value.deferral);
+        _ = def_entry.value.deferral.vtable.Release(def_entry.value.deferral);
+        _ = def_entry.value.args.vtable.Release(def_entry.value.args);
+        return;
+    }
     self.completions.push(req_id, resp) catch return error.OutOfMemory;
     self.wakeup();
 }
@@ -368,7 +599,8 @@ pub fn drainCompletions(self: *WindowsWebView2Backend) void {
 fn cancelDeferred(self: *WindowsWebView2Backend, token: u64) void {
     const entry = self.deferred.fetchRemove(token) orelse return;
     if (self.env) |env| {
-        sendBuilt(self, entry.value.args, env, 503, "Service Unavailable", "text/plain", &.{}, &.{}, "request canceled");
+        var cancel_body = types.OwnedBytes.static("request canceled");
+        sendBuilt(self, entry.value.args, env, 503, "Service Unavailable", "text/plain", &.{}, &.{}, &cancel_body);
     }
     _ = entry.value.deferral.vtable.Complete(entry.value.deferral);
     _ = entry.value.deferral.vtable.Release(entry.value.deferral);
@@ -471,13 +703,9 @@ test "response header lines are LF separated with no trailing terminator" {
 }
 
 test "a preflight block carries exactly one Access-Control-Allow-Origin" {
-    var backend: WindowsWebView2Backend = undefined;
-    backend.allocator = std.testing.allocator;
-
     var block: std.ArrayList(u8) = .empty;
     defer block.deinit(std.testing.allocator);
-    try headerBlock(&backend, &block, "text/plain", &preflight_pairs, &.{});
-
+    try headerBlock(std.testing.allocator, &block, "text/plain", &preflight_pairs, &.{});
     var occurrences: usize = 0;
     var rest: []const u8 = block.items;
     while (std.mem.indexOf(u8, rest, "Access-Control-Allow-Origin:")) |at| {
@@ -486,4 +714,72 @@ test "a preflight block carries exactly one Access-Control-Allow-Origin" {
     }
     try std.testing.expectEqual(@as(usize, 1), occurrences);
     try std.testing.expect(std.mem.indexOf(u8, block.items, "Access-Control-Allow-Methods: GET, POST") != null);
+}
+
+test "OwnedBytesStream: QI, chunked Read, Seek, Stat, stubs, OOM, zero-copy release" {
+    const Ctx = struct {
+        drops: usize = 0,
+        fn releaseFn(_: []const u8, ptr: ?*anyopaque, _: ?*const anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.drops += 1;
+        }
+    };
+    const payload = "hello-zero-copy-com-stream";
+    var ctx = Ctx{};
+    var body = types.OwnedBytes.initCustom(payload, &ctx, null, Ctx.releaseFn);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, OwnedBytesStream.create(failing.allocator(), &body));
+    try std.testing.expectEqual(@as(usize, 0), ctx.drops);
+    try std.testing.expectEqualStrings(payload, body.slice());
+
+    const hdr = try OwnedBytesStream.create(std.testing.allocator, &body);
+    try std.testing.expectEqual(@as(usize, 0), body.len());
+    const vt = hdr.vtable;
+
+    var qi: ?*anyopaque = null;
+    try std.testing.expectEqual(com.S_OK, vt.QueryInterface(hdr, &com.IID_IUnknown, &qi));
+    try std.testing.expectEqual(@as(u32, 1), vt.Release(hdr));
+    try std.testing.expectEqual(com.S_OK, vt.QueryInterface(hdr, &IID_ISequentialStream, &qi));
+    try std.testing.expectEqual(@as(u32, 1), vt.Release(hdr));
+    try std.testing.expectEqual(com.S_OK, vt.QueryInterface(hdr, &IID_IStream, &qi));
+    try std.testing.expectEqual(@as(u32, 1), vt.Release(hdr));
+    try std.testing.expectEqual(com.E_NOINTERFACE, vt.QueryInterface(hdr, &com.IID_ICoreWebView2, &qi));
+    try std.testing.expect(qi == null);
+
+    var buf: [64]u8 = undefined;
+    var got: u32 = 0;
+    try std.testing.expectEqual(com.S_OK, vt.Read(hdr, &buf, 5, &got));
+    try std.testing.expectEqualStrings("hello", buf[0..got]);
+    try std.testing.expectEqual(com.S_FALSE, vt.Read(hdr, buf[5..].ptr, 64, &got));
+    try std.testing.expectEqualStrings(payload, buf[0 .. 5 + got]);
+
+    var pos: u64 = 0;
+    try std.testing.expectEqual(com.S_OK, vt.Seek(hdr, 6, com.STREAM_SEEK_SET, &pos));
+    try std.testing.expectEqual(@as(u64, 6), pos);
+    try std.testing.expectEqual(com.S_OK, vt.Seek(hdr, 4, stream_seek_cur, &pos));
+    try std.testing.expectEqual(@as(u64, 10), pos);
+    try std.testing.expectEqual(com.S_OK, vt.Seek(hdr, -6, com.STREAM_SEEK_END, &pos));
+    try std.testing.expectEqual(@as(u64, payload.len - 6), pos);
+    try std.testing.expectEqual(win32.STG_E_INVALIDFUNCTION, vt.Seek(hdr, -1, com.STREAM_SEEK_SET, &pos));
+
+    var st: win32.STATSTG = undefined;
+    try std.testing.expectEqual(win32.STG_E_INVALIDPOINTER, vt.Stat(hdr, null, 0));
+    try std.testing.expectEqual(com.S_OK, vt.Stat(hdr, &st, 0));
+    try std.testing.expectEqual(win32.STGTY_STREAM, st.type);
+    try std.testing.expectEqual(@as(u64, payload.len), st.cbSize);
+
+    try std.testing.expectEqual(win32.E_NOTIMPL, vt.Write(hdr, null, 0, null));
+    try std.testing.expectEqual(win32.E_NOTIMPL, vt.SetSize(hdr, 0));
+    try std.testing.expectEqual(win32.E_NOTIMPL, vt.CopyTo(hdr, null, 0, null, null));
+    try std.testing.expectEqual(win32.E_NOTIMPL, vt.Commit(hdr, 0));
+    try std.testing.expectEqual(win32.E_NOTIMPL, vt.Revert(hdr));
+    try std.testing.expectEqual(win32.E_NOTIMPL, vt.LockRegion(hdr, 0, 0, 0));
+    try std.testing.expectEqual(win32.E_NOTIMPL, vt.UnlockRegion(hdr, 0, 0, 0));
+    var cloned: ?*anyopaque = @ptrCast(hdr);
+    try std.testing.expectEqual(win32.E_NOTIMPL, vt.Clone(hdr, &cloned));
+    try std.testing.expect(cloned == null);
+
+    try std.testing.expectEqual(@as(usize, 0), ctx.drops);
+    try std.testing.expectEqual(@as(u32, 0), vt.Release(hdr));
+    try std.testing.expectEqual(@as(usize, 1), ctx.drops);
 }

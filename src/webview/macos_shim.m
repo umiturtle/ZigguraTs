@@ -63,6 +63,7 @@ enum {
 };
 
 @class ZtsBackend;
+@class ZtsSchemeHandler;
 
 #pragma mark - Window delegate
 
@@ -81,10 +82,17 @@ enum {
 
 #pragma mark - In-flight scheme task token
 
-@interface ZtsSchemeTask : NSObject
+@interface ZtsSchemeTask : NSObject <NSStreamDelegate>
 @property (nonatomic, strong) id<WKURLSchemeTask> task;
 @property (nonatomic, assign) unsigned long long token;
 @property (nonatomic, assign) unsigned long long ident;
+@property (nonatomic, weak) ZtsSchemeHandler *handler;
+@property (nonatomic, weak) ZtsBackend *backendRef;
+@property (nonatomic, strong) NSInputStream *bodyStream;
+@property (nonatomic, strong) NSMutableData *bodyBuf;
+@property (nonatomic, copy) NSString *method;
+@property (nonatomic, copy) NSString *uri;
+@property (nonatomic, copy) NSDictionary<NSString *, NSString *> *headers;
 @end
 
 #pragma mark - Window record
@@ -93,21 +101,15 @@ enum {
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) WKWebView *webview;
 @property (nonatomic, strong) WKUserContentController *ucc;
+@property (nonatomic, strong) ZtsMessageHandler *msgHandler;
 @property (nonatomic, strong) ZtsWindowDelegate *delegate;
 @property (nonatomic, assign) unsigned long long ident;
 @property (nonatomic, assign) BOOL closed;
-/// Host view this web view was embedded into (`M3-03`); `nil` for regular toplevel windows.
 @property (nonatomic, weak) NSView *parentView;
-/// Created with `transparent: true`: clears the window background and WebView fill.
 @property (nonatomic, assign) BOOL transparent;
-/// `NSVisualEffectView` installed behind the WebView by `zts_macos_window_set_effect`.
 @property (nonatomic, strong) NSView *effectView;
-@property (nonatomic, assign) BOOL has_min;
-@property (nonatomic, assign) BOOL has_max;
-@property (nonatomic, assign) double min_w;
-@property (nonatomic, assign) double min_h;
-@property (nonatomic, assign) double max_w;
-@property (nonatomic, assign) double max_h;
+@property (nonatomic, assign) BOOL has_min, has_max;
+@property (nonatomic, assign) double min_w, min_h, max_w, max_h;
 @end
 
 #pragma mark - `WKWebView` subclass remembering the last mouse-down (for `performWindowDragWithEvent:`)
@@ -174,26 +176,80 @@ static inline const char *ZtsCStr(NSString *s) {
     return [s UTF8String];
 }
 
-/// Reads `request.HTTPBodyStream` synchronously (WebKit delivers `fetch(..., {body})` payloads as a
-/// stream for custom schemes, never as `HTTPBody`).
-static NSData *ZtsReadBodyStream(NSInputStream *stream, NSUInteger cap) {
-    if (stream == nil) return [NSData data];
+static const NSUInteger ZTS_MAX_BODY_BYTES = 64u * 1024u * 1024u;
 
-    NSMutableData *out = [NSMutableData data];
-    [stream open];
-    uint8_t buf[16 * 1024];
-    for (;;) {
-        NSInteger n = [stream read:buf maxLength:(NSInteger)sizeof(buf)];
-        if (n <= 0) break;
-        [out appendBytes:buf length:(NSUInteger)n];
-        if (out.length > cap) break;
+static void ZtsCancelSchemeTaskStream(ZtsSchemeTask *holder) {
+    if (holder == nil) return;
+    NSInputStream *stream = holder.bodyStream;
+    if (stream != nil) {
+        stream.delegate = nil;
+        [stream removeFromRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
+        [stream close];
+        holder.bodyStream = nil;
     }
-    [stream close];
-    return out;
+    holder.bodyBuf = nil;
+    holder.handler = nil;
 }
 
-/// Case-insensitive `NSURLRequest.allHTTPHeaderFields` lookup (WebKit normalizes `fetch` headers to
-/// lower case while AppKit-level requests keep their original casing).
+static void ZtsDetachWindow(ZtsBackend *b, ZtsWindow *rec) {
+    if (rec == nil) return;
+    if (b != nil) {
+        for (NSNumber *tk in [b.tasks allKeys]) {
+            ZtsSchemeTask *holder = b.tasks[tk];
+            if (holder != nil && holder.ident == rec.ident) {
+                ZtsCancelSchemeTaskStream(holder);
+                [b.tasks removeObjectForKey:tk];
+            }
+        }
+    }
+    rec.msgHandler.backend = NULL;
+    rec.msgHandler = nil;
+    [rec.ucc removeScriptMessageHandlerForName:@"__zts"];
+    [rec.ucc removeAllUserScripts];
+    rec.delegate.backend = NULL;
+    rec.window.delegate = nil;
+    rec.delegate = nil;
+    if (rec.parentView != nil) [rec.webview removeFromSuperview];
+}
+
+static void ZtsDispatchSchemeRequest(ZtsSchemeHandler *handler, unsigned long long ident,
+    unsigned long long token, NSString *method, NSString *uri,
+    NSDictionary<NSString *, NSString *> *headers, const void *body, NSUInteger body_len) {
+    if (handler == nil || handler.cb == NULL) return;
+    NSUInteger count = headers.count;
+    const char *sn[32], *sv[32];
+    const char **names = count <= 32 ? sn : (const char **)malloc(count * sizeof(const char *));
+    const char **values = count <= 32 ? sv : (const char **)malloc(count * sizeof(const char *));
+    if (names == NULL || values == NULL) {
+        if (names != sn) free(names);
+        if (values != sv) free(values);
+        ZtsBackend *b = ZtsB(handler.backend);
+        if (b != nil) {
+            ZtsSchemeTask *h = b.tasks[@(token)];
+            if (h != nil) {
+                id<WKURLSchemeTask> task = h.task;
+                ZtsCancelSchemeTaskStream(h);
+                [b.tasks removeObjectForKey:@(token)];
+                @try {
+                    [task didFailWithError:[NSError errorWithDomain:@"jp.zts.webview" code:-6 userInfo:nil]];
+                } @catch (NSException *exception) { (void)exception; }
+            }
+        }
+        return;
+    }
+    NSUInteger idx = 0;
+    for (NSString *key in headers) {
+        names[idx] = [key UTF8String];
+        values[idx] = [headers[key] UTF8String];
+        idx += 1;
+    }
+    handler.cb(handler.userdata, ident, token, ZtsCStr(handler.scheme),
+               [method UTF8String], [uri UTF8String], names, values,
+               (unsigned long)idx, body_len > 0 ? body : NULL, (unsigned long)body_len);
+    if (names != sn) free(names);
+    if (values != sv) free(values);
+}
+
 static inline NSString *ZtsHeader(NSDictionary<NSString *, NSString *> *headers, NSString *name) {
     for (NSString *key in headers) {
         if ([key caseInsensitiveCompare:name] == NSOrderedSame) return headers[key];
@@ -247,6 +303,53 @@ static void ZtsAnswerPreflight(ZtsBackend *b, id<WKURLSchemeTask> task,
 }
 
 @implementation ZtsSchemeTask
+- (void)stream:(NSStream *)aStream handleEvent:(NSStreamEvent)eventCode {
+    @autoreleasepool {
+        ZtsBackend *b = self.backendRef;
+        if (b == nil || b.tasks[@(self.token)] != self) { ZtsCancelSchemeTaskStream(self); return; }
+        if (eventCode == NSStreamEventHasBytesAvailable) {
+            uint8_t buf[16 * 1024];
+            NSInteger n = [(NSInputStream *)aStream read:buf maxLength:(NSInteger)sizeof(buf)];
+            if (n < 0) {
+                id<WKURLSchemeTask> task = self.task;
+                ZtsCancelSchemeTaskStream(self);
+                [b.tasks removeObjectForKey:@(self.token)];
+                @try { [task didFailWithError:[NSError errorWithDomain:@"jp.zts.webview" code:-5 userInfo:@{NSLocalizedDescriptionKey: @"Body stream read error"}]]; }
+                @catch (NSException *exception) { (void)exception; }
+                return;
+            }
+            if (n > 0) {
+                if (self.bodyBuf.length > ZTS_MAX_BODY_BYTES || (NSUInteger)n > ZTS_MAX_BODY_BYTES - self.bodyBuf.length) {
+                    id<WKURLSchemeTask> task = self.task;
+                    ZtsCancelSchemeTaskStream(self);
+                    [b.tasks removeObjectForKey:@(self.token)];
+                    @try { [task didFailWithError:[NSError errorWithDomain:@"jp.zts.webview" code:-4 userInfo:@{NSLocalizedDescriptionKey: @"Body too large"}]]; }
+                    @catch (NSException *exception) { (void)exception; }
+                    return;
+                }
+                [self.bodyBuf appendBytes:buf length:(NSUInteger)n];
+            }
+            return;
+        }
+        if (eventCode == NSStreamEventEndEncountered) {
+            ZtsSchemeHandler *handler = self.handler;
+            NSData *body = self.bodyBuf;
+            NSString *method = self.method, *uri = self.uri;
+            NSDictionary<NSString *, NSString *> *headers = self.headers;
+            unsigned long long ident = self.ident, token = self.token;
+            ZtsCancelSchemeTaskStream(self);
+            ZtsDispatchSchemeRequest(handler, ident, token, method, uri, headers, body.bytes, body.length);
+            return;
+        }
+        if (eventCode == NSStreamEventErrorOccurred) {
+            id<WKURLSchemeTask> task = self.task;
+            ZtsCancelSchemeTaskStream(self);
+            [b.tasks removeObjectForKey:@(self.token)];
+            @try { [task didFailWithError:[NSError errorWithDomain:@"jp.zts.webview" code:-5 userInfo:@{NSLocalizedDescriptionKey: @"Body stream error"}]]; }
+            @catch (NSException *exception) { (void)exception; }
+        }
+    }
+}
 @end
 
 @implementation ZtsWindow
@@ -256,248 +359,154 @@ static void ZtsAnswerPreflight(ZtsBackend *b, id<WKURLSchemeTask> task,
 @end
 
 @implementation ZtsWebView
-
 - (void)resetCursorRects {
     [super resetCursorRects];
-    // An explicit `set_cursor_icon` wins over the WebView's content cursor; `.default` clears
-    // `ztsOverrideCursor` and lets WebKit install its own rects again.
-    if (self.ztsOverrideCursor != nil) {
-        [self addCursorRect:self.bounds cursor:self.ztsOverrideCursor];
-    }
+    if (self.ztsOverrideCursor != nil) [self addCursorRect:self.bounds cursor:self.ztsOverrideCursor];
 }
-
-- (void)mouseDown:(NSEvent *)event {
-    self.ztsLastMouseDown = event;
-    [super mouseDown:event];
-}
-
-- (void)mouseUp:(NSEvent *)event {
-    [super mouseUp:event];
-}
-
+- (void)mouseDown:(NSEvent *)event { self.ztsLastMouseDown = event; [super mouseDown:event]; }
+- (void)mouseUp:(NSEvent *)event { self.ztsLastMouseDown = nil; [super mouseUp:event]; }
 @end
 
 #pragma mark - Message handler
 
 @implementation ZtsMessageHandler
-
 - (void)userContentController:(WKUserContentController *)controller
       didReceiveScriptMessage:(WKScriptMessage *)message {
     (void)controller;
-    ZtsBackend *b = ZtsB(self.backend);
-    if (b == nil || b.msgCb == NULL) return;
-
-    NSString *text = nil;
-    if ([message.body isKindOfClass:[NSString class]]) {
-        text = (NSString *)message.body;
-    } else if (message.body != nil) {
-        NSData *json = [NSJSONSerialization dataWithJSONObject:message.body options:0 error:NULL];
-        if (json != nil) text = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+    @autoreleasepool {
+        ZtsBackend *b = ZtsB(self.backend);
+        if (b == nil || b.msgCb == NULL) return;
+        NSString *text = nil;
+        if ([message.body isKindOfClass:[NSString class]]) {
+            text = (NSString *)message.body;
+        } else if (message.body != nil) {
+            NSData *json = [NSJSONSerialization dataWithJSONObject:message.body options:0 error:NULL];
+            if (json != nil) text = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+        }
+        if (text != nil) b.msgCb(b.msgUserdata, self.ident, [text UTF8String]);
     }
-    if (text == nil) return;
-
-    b.msgCb(b.msgUserdata, self.ident, [text UTF8String]);
 }
-
 @end
 
 #pragma mark - Window delegate
 
-/// Fan out one OS-originated state change. All nine kinds use the same C ABI callback, so the
-/// Zig side never needs a per-target branch and the headless mock can be driven identically.
-static void ZtsEmitState(ZtsWindowDelegate *delegate, int kind, int value,
-                         double x, double y, double w, double h) {
+static void ZtsEmitState(ZtsWindowDelegate *delegate, int kind, int value, double x, double y, double w, double h) {
     ZtsBackend *b = ZtsB(delegate.backend);
     if (b == nil || b.stateCb == NULL) return;
     b.stateCb(b.stateUserdata, delegate.ident, kind, value, x, y, w, h);
 }
 
-/// Cocoa is bottom-left / Y-up; `WindowRegistry` stores CSS top-left coordinates like GTK and
-/// Win32. Screen height converts the frame origin once, here, so all three backends agree.
 static void ZtsEmitFrame(ZtsWindowDelegate *delegate, int kind) {
     NSWindow *win = delegate.windowRef;
     if (win == nil) return;
     NSRect f = win.frame;
     double screen_h = [NSScreen mainScreen].frame.size.height;
-    double css_y = screen_h - (f.origin.y + f.size.height);
-    ZtsEmitState(delegate, kind, 0, f.origin.x, css_y, f.size.width, f.size.height);
+    ZtsEmitState(delegate, kind, 0, f.origin.x, screen_h - (f.origin.y + f.size.height), f.size.width, f.size.height);
 }
 
 @implementation ZtsWindowDelegate
-
-- (BOOL)windowShouldClose:(NSWindow *)sender {
-    (void)sender;
-    return YES;
-}
-
-- (void)windowDidMiniaturize:(NSNotification *)notification {
-    (void)notification;
-    ZtsEmitState(self, ZTS_STATE_MINIMIZED, 1, 0, 0, 0, 0);
-}
-
-- (void)windowDidDeminiaturize:(NSNotification *)notification {
-    (void)notification;
-    ZtsEmitState(self, ZTS_STATE_MINIMIZED, 0, 0, 0, 0, 0);
-}
-
-- (void)windowDidEnterFullScreen:(NSNotification *)notification {
-    (void)notification;
-    ZtsEmitState(self, ZTS_STATE_FULLSCREEN, 1, 0, 0, 0, 0);
-}
-
-- (void)windowDidExitFullScreen:(NSNotification *)notification {
-    (void)notification;
-    ZtsEmitState(self, ZTS_STATE_FULLSCREEN, 0, 0, 0, 0, 0);
-}
-
-- (void)windowDidBecomeKey:(NSNotification *)notification {
-    (void)notification;
-    ZtsEmitState(self, ZTS_STATE_FOCUSED, 1, 0, 0, 0, 0);
-}
-
-- (void)windowDidResignKey:(NSNotification *)notification {
-    (void)notification;
-    ZtsEmitState(self, ZTS_STATE_FOCUSED, 0, 0, 0, 0, 0);
-}
-
-- (void)windowDidMove:(NSNotification *)notification {
-    (void)notification;
-    ZtsEmitFrame(self, ZTS_STATE_MOVED);
-}
-
-- (void)windowDidResize:(NSNotification *)notification {
-    (void)notification;
-    ZtsEmitFrame(self, ZTS_STATE_RESIZED);
-    NSWindow *win = self.windowRef;
-    if (win != nil && [win isZoomed]) {
-        ZtsEmitState(self, ZTS_STATE_MAXIMIZED, 1, 0, 0, 0, 0);
-    } else {
-        ZtsEmitState(self, ZTS_STATE_MAXIMIZED, 0, 0, 0, 0, 0);
+- (BOOL)windowShouldClose:(NSWindow *)sender { (void)sender; return YES; }
+- (void)windowDidMiniaturize:(NSNotification *)n { (void)n; @autoreleasepool { ZtsEmitState(self, ZTS_STATE_MINIMIZED, 1, 0, 0, 0, 0); } }
+- (void)windowDidDeminiaturize:(NSNotification *)n { (void)n; @autoreleasepool { ZtsEmitState(self, ZTS_STATE_MINIMIZED, 0, 0, 0, 0, 0); } }
+- (void)windowDidEnterFullScreen:(NSNotification *)n { (void)n; @autoreleasepool { ZtsEmitState(self, ZTS_STATE_FULLSCREEN, 1, 0, 0, 0, 0); } }
+- (void)windowDidExitFullScreen:(NSNotification *)n { (void)n; @autoreleasepool { ZtsEmitState(self, ZTS_STATE_FULLSCREEN, 0, 0, 0, 0, 0); } }
+- (void)windowDidBecomeKey:(NSNotification *)n { (void)n; @autoreleasepool { ZtsEmitState(self, ZTS_STATE_FOCUSED, 1, 0, 0, 0, 0); } }
+- (void)windowDidResignKey:(NSNotification *)n { (void)n; @autoreleasepool { ZtsEmitState(self, ZTS_STATE_FOCUSED, 0, 0, 0, 0, 0); } }
+- (void)windowDidMove:(NSNotification *)n { (void)n; @autoreleasepool { ZtsEmitFrame(self, ZTS_STATE_MOVED); } }
+- (void)windowDidResize:(NSNotification *)n {
+    (void)n;
+    @autoreleasepool {
+        ZtsEmitFrame(self, ZTS_STATE_RESIZED);
+        NSWindow *win = self.windowRef;
+        ZtsEmitState(self, ZTS_STATE_MAXIMIZED, (win != nil && [win isZoomed]) ? 1 : 0, 0, 0, 0, 0);
     }
 }
-
-- (void)windowWillClose:(NSNotification *)notification {
-    (void)notification;
-    ZtsBackend *b = ZtsB(self.backend);
-    if (b == nil) return;
-    ZtsWindow *rec = b.windows[@(self.ident)];
-    if (rec == nil || rec.closed) return;
-    rec.closed = YES;
-    b.windows[@(self.ident)] = nil;
-    if (b.closeCb != NULL) b.closeCb(b.closeUserdata, self.ident);
+- (void)windowWillClose:(NSNotification *)n {
+    (void)n;
+    @autoreleasepool {
+        ZtsBackend *b = ZtsB(self.backend);
+        if (b == nil) return;
+        ZtsWindow *rec = b.windows[@(self.ident)];
+        if (rec == nil || rec.closed) return;
+        unsigned long long ident = self.ident;
+        rec.closed = YES;
+        [b.windows removeObjectForKey:@(ident)];
+        ZtsDetachWindow(b, rec);
+        if (b.closeCb != NULL) b.closeCb(b.closeUserdata, ident);
+    }
 }
-
 @end
 
 #pragma mark - URL scheme handler
 
 @implementation ZtsSchemeHandler
-
 - (void)webView:(WKWebView *)webView startURLSchemeTask:(id<WKURLSchemeTask>)task {
-    ZtsBackend *b = ZtsB(self.backend);
-    if (b == nil) return;
-
-    NSURLRequest *req = task.request;
-    NSString *uri = req.URL.absoluteString ?: @"";
-
-    // Resolve the owning ziggurats window by exact `WKWebView` identity.
-    unsigned long long ident = 0;
-    for (NSNumber *key in b.windows) {
-        ZtsWindow *cand = b.windows[key];
-        if (cand.webview == webView) {
-            ident = cand.ident;
-            break;
+    @autoreleasepool {
+        ZtsBackend *b = ZtsB(self.backend);
+        if (b == nil) return;
+        NSURLRequest *req = task.request;
+        NSString *uri = req.URL.absoluteString ?: @"";
+        unsigned long long ident = 0;
+        for (NSNumber *key in b.windows) {
+            ZtsWindow *cand = b.windows[key];
+            if (cand.webview == webView) { ident = cand.ident; break; }
         }
-    }
-    if (ident == 0) {
-        @try {
-            [task didFailWithError:[NSError errorWithDomain:@"jp.zts.webview"
-                                                       code:-3
-                                                   userInfo:@{NSLocalizedDescriptionKey: @"No Z-Ts window owns this WKWebView"}]];
-        } @catch (NSException *exception) {
-            (void)exception;
+        if (ident == 0) {
+            @try { [task didFailWithError:[NSError errorWithDomain:@"jp.zts.webview" code:-3 userInfo:@{NSLocalizedDescriptionKey: @"No Z-Ts window owns this WKWebView"}]]; }
+            @catch (NSException *exception) { (void)exception; }
+            return;
         }
-        return;
+        NSString *method = req.HTTPMethod ?: @"GET";
+        NSDictionary<NSString *, NSString *> *headers = req.allHTTPHeaderFields ?: @{};
+        if ([method caseInsensitiveCompare:@"OPTIONS"] == NSOrderedSame) {
+            ZtsAnswerPreflight(b, task, headers);
+            return;
+        }
+        unsigned long long token = b.nextToken++;
+        ZtsSchemeTask *holder = [ZtsSchemeTask new];
+        holder.task = task;
+        holder.token = token;
+        holder.ident = ident;
+        b.tasks[@(token)] = holder;
+
+        NSData *body = req.HTTPBody;
+        if (body == nil && req.HTTPBodyStream != nil) {
+            NSString *clStr = ZtsHeader(headers, @"Content-Length");
+            long long cl = clStr != nil ? [clStr longLongValue] : 0;
+            NSUInteger cap = 16384u;
+            if (cl > 0) cap = cl > (long long)(1024u * 1024u) ? (1024u * 1024u) : (NSUInteger)cl;
+            holder.handler = self;
+            holder.backendRef = b;
+            holder.method = method;
+            holder.uri = uri;
+            holder.headers = headers;
+            holder.bodyBuf = [NSMutableData dataWithCapacity:cap];
+            holder.bodyStream = req.HTTPBodyStream;
+            holder.bodyStream.delegate = holder;
+            [holder.bodyStream scheduleInRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
+            [holder.bodyStream open];
+            return;
+        }
+        if (body == nil) body = [NSData data];
+        ZtsDispatchSchemeRequest(self, ident, token, method, uri, headers, body.bytes, body.length);
     }
-
-    NSString *method = req.HTTPMethod ?: @"GET";
-    NSDictionary<NSString *, NSString *> *headers = req.allHTTPHeaderFields ?: @{};
-
-    // CORS preflight is answered entirely inside the shim (see `ZtsAnswerPreflight`).
-    if ([method caseInsensitiveCompare:@"OPTIONS"] == NSOrderedSame) {
-        ZtsAnswerPreflight(b, task, headers);
-        return;
-    }
-
-    unsigned long long token = b.nextToken++;
-
-    ZtsSchemeTask *holder = [ZtsSchemeTask new];
-    holder.task = task;
-    holder.token = token;
-    holder.ident = ident;
-    // Retaining the task here (not in Zig) is what makes late completions safe.
-    b.tasks[@(token)] = holder;
-
-    // `fetch(..., { body })` on a custom scheme arrives as `HTTPBodyStream`.
-    NSData *body = req.HTTPBody;
-    if (body == nil && req.HTTPBodyStream != nil) {
-        body = ZtsReadBodyStream(req.HTTPBodyStream, 64u * 1024u * 1024u);
-    }
-    if (body == nil) body = [NSData data];
-
-    // Build flat `char **` arrays valid for the duration of the callback.
-    NSUInteger count = headers.count;
-    char **names = (char **)calloc(count > 0 ? count : 1, sizeof(char *));
-    char **values = (char **)calloc(count > 0 ? count : 1, sizeof(char *));
-    NSUInteger idx = 0;
-    for (NSString *key in headers) {
-        names[idx] = strdup([key UTF8String]);
-        values[idx] = strdup([[headers objectForKey:key] UTF8String]);
-        idx += 1;
-    }
-
-    if (self.cb != NULL) {
-        self.cb(
-            self.userdata,
-            ident,
-            token,
-            ZtsCStr(self.scheme),
-            [method UTF8String],
-            [uri UTF8String],
-            (const char *const *)names,
-            (const char *const *)values,
-            (unsigned long)count,
-            body.length > 0 ? body.bytes : NULL,
-            (unsigned long)body.length);
-    }
-
-    for (NSUInteger i = 0; i < count; i += 1) {
-        if (names[i] != NULL) free(names[i]);
-        if (values[i] != NULL) free(values[i]);
-    }
-    free(names);
-    free(values);
 }
 
 - (void)webView:(WKWebView *)webView stopURLSchemeTask:(id<WKURLSchemeTask>)task {
     (void)webView;
-    ZtsBackend *b = ZtsB(self.backend);
-    if (b == nil) return;
-
-    NSNumber *matched = nil;
-    for (NSNumber *key in b.tasks) {
-        ZtsSchemeTask *holder = b.tasks[key];
-        if (holder.task == task) {
-            matched = key;
-            break;
+    @autoreleasepool {
+        ZtsBackend *b = ZtsB(self.backend);
+        if (b == nil) return;
+        NSNumber *matched = nil;
+        for (NSNumber *key in b.tasks) {
+            if (b.tasks[key].task == task) { matched = key; break; }
+        }
+        if (matched != nil) {
+            ZtsCancelSchemeTaskStream(b.tasks[matched]);
+            b.tasks[matched] = nil;
         }
     }
-    if (matched != nil) {
-        // Removing the token makes every later `zts_macos_scheme_respond` a no-op.
-        b.tasks[matched] = nil;
-    }
 }
-
 @end
 
 static ZtsSchemeHandler *ZtsHandlerFor(ZtsBackend *b, NSString *scheme) {
@@ -537,37 +546,33 @@ void zts_macos_backend_free(void *h) {
     @autoreleasepool {
         if (h == NULL) return;
         ZtsBackend *b = (__bridge_transfer ZtsBackend *)h;
-
-        NSArray<NSNumber *> *keys = b.windows.allKeys;
-        for (NSNumber *key in keys) {
+        b.msgCb = NULL; b.msgUserdata = NULL;
+        b.closeCb = NULL; b.closeUserdata = NULL;
+        b.stateCb = NULL; b.stateUserdata = NULL;
+        for (id<WKURLSchemeHandler> obj in [b.schemeHandlers allValues]) {
+            if ([obj isKindOfClass:[ZtsSchemeHandler class]]) {
+                ZtsSchemeHandler *sh = (ZtsSchemeHandler *)obj;
+                sh.backend = NULL; sh.userdata = NULL; sh.cb = NULL;
+            }
+        }
+        for (ZtsSchemeTask *holder in [b.tasks allValues]) ZtsCancelSchemeTaskStream(holder);
+        [b.tasks removeAllObjects];
+        for (NSNumber *key in [b.windows allKeys]) {
             ZtsWindow *rec = b.windows[key];
-            rec.delegate = nil;
-            rec.window.delegate = nil;
+            rec.closed = YES;
+            ZtsDetachWindow(b, rec);
             [rec.webview stopLoading];
             [rec.window orderOut:nil];
             [rec.window close];
         }
         [b.windows removeAllObjects];
-        [b.tasks removeAllObjects];
         [b.schemeHandlers removeAllObjects];
         b.config = nil;
-
-        // Cursor visibility is process-wide (`CGDisplayHideCursor` nests a hide count), so a
-        // backend torn down while `set_cursor_visible(false)` was active must restore the pointer
-        // instead of leaving the whole application cursorless.
-        if (b.cursorHidden) {
-            CGDisplayShowCursor(CGMainDisplayID());
-            b.cursorHidden = NO;
-        }
-
-        // The Dock tile is app-wide and outlives this backend; restore its original content view
-        // so a progress bar cannot keep replacing the application icon after teardown.
+        if (b.cursorHidden) { CGDisplayShowCursor(CGMainDisplayID()); b.cursorHidden = NO; }
         if (b.dockProgress != nil || b.dockOriginalContentView != nil || b.dockTileOwnedByUs) {
             NSDockTile *tile = [NSApp dockTile];
             if (tile != nil) ZtsClearDockProgress(b, tile);
         }
-
-        // Explicitly drop the last reference inside the pool so ARC releases before returning.
         b = nil;
     }
 }
@@ -575,32 +580,28 @@ void zts_macos_backend_free(void *h) {
 int zts_macos_step(void *h, int block) {
     @autoreleasepool {
         ZtsBackend *b = ZtsB(h);
-        if (b == nil) return 0;
-        if (b.quit) return 0;
-
+        if (b == nil || b.quit) return 0;
         NSApplication *app = [NSApplication sharedApplication];
-        // `distantFuture` would hang CI forever if a wakeup were ever missed, so a blocking step
-        // caps at 1s: `wakeup()` still returns instantly, and an idle app wakes 1x/s (no measurable
-        // CPU cost). `distantPast` keeps `step(.poll)` fully non-blocking.
-        NSDate *until = block ? [NSDate dateWithTimeIntervalSinceNow:1.0] : [NSDate distantPast];
-        NSEvent *event = [app nextEventMatchingMask:NSEventMaskAny
-                                          untilDate:until
-                                             inMode:NSDefaultRunLoopMode
-                                            dequeue:YES];
+        NSDate *until = block ? [NSDate distantFuture] : [NSDate distantPast];
+        NSEvent *event = [app nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES];
         if (event != nil) {
             [app sendEvent:event];
+            [app updateWindows];
         }
-        [app updateWindows];
-
         if (b.quit) return 0;
-        // Closing the LAST window ends the loop (`step` returns false). `had_windows` prevents an
-        // immediate false return during backend construction, before `createWindow` is called.
-        if (b.windows.count > 0) {
-            b.had_windows = YES;
-        } else if (b.had_windows) {
-            return 0;
-        }
+        if (b.windows.count > 0) b.had_windows = YES;
+        else if (b.had_windows) return 0;
         return 1;
+    }
+}
+
+void zts_macos_drain_ms(void *h, int ms) {
+    @autoreleasepool {
+        if (ZtsB(h) == nil || ms < 0) return;
+        NSApplication *app = [NSApplication sharedApplication];
+        NSDate *until = [NSDate dateWithTimeIntervalSinceNow:(double)ms / 1000.0];
+        NSEvent *event = [app nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES];
+        if (event != nil) [app sendEvent:event];
     }
 }
 
@@ -689,34 +690,30 @@ void zts_macos_register_scheme(void *h, const char *scheme, void *userdata, zts_
 }
 
 void zts_macos_scheme_respond(
-    void *h,
-    unsigned long long token,
-    int status,
-    const char *content_type,
-    const char *const *names,
-    const char *const *values,
-    unsigned long count,
-    const void *body,
-    unsigned long body_len) {
-    ZtsBackend *b = ZtsB(h);
-    if (b == nil) return;
+    void *h, unsigned long long token, int status, const char *content_type,
+    const char *const *names, const char *const *values, unsigned long count,
+    const void *body, unsigned long body_len, void (*release_cb)(void *), void *release_ctx) {
     @autoreleasepool {
-        ZtsSchemeTask *holder = b.tasks[@(token)];
-        if (holder == nil) return; // canceled by `stopURLSchemeTask:` (or window closed)
-
+        ZtsBackend *b = ZtsB(h);
+        ZtsSchemeTask *holder = b != nil ? b.tasks[@(token)] : nil;
+        if (b == nil || holder == nil) {
+            if (release_cb != NULL) release_cb(release_ctx);
+            return;
+        }
         id<WKURLSchemeTask> task = holder.task;
+        ZtsCancelSchemeTaskStream(holder);
         [b.tasks removeObjectForKey:@(token)];
-
         NSURL *url = task.request.URL;
-        if (url == nil) return;
-
+        if (url == nil) {
+            if (release_cb != NULL) release_cb(release_ctx);
+            return;
+        }
         NSMutableDictionary<NSString *, NSString *> *headers = [NSMutableDictionary new];
         for (unsigned long i = 0; names != NULL && values != NULL && i < count; i += 1) {
             if (names[i] == NULL) continue;
             NSString *name = ZtsStr(names[i]);
             NSString *value = values[i] != NULL ? ZtsStr(values[i]) : @"";
-            if (name == nil || name.length == 0) continue;
-            headers[name] = value ?: @"";
+            if (name != nil && name.length > 0) headers[name] = value ?: @"";
         }
         if (content_type != NULL) {
             NSString *ct = ZtsStr(content_type);
@@ -725,30 +722,37 @@ void zts_macos_scheme_respond(
         if (headers[@"Content-Type"] == nil) headers[@"Content-Type"] = @"application/octet-stream";
         ZtsApplyCorsHeaders(headers);
 
-        NSData *data = [NSData data];
+        NSData *data = nil;
         if (body != NULL && body_len > 0) {
-            data = [NSData dataWithBytes:body length:(NSUInteger)body_len];
+            if (release_cb != NULL) {
+                void (*rcb)(void *) = release_cb;
+                void *rctx = release_ctx;
+                data = [[NSData alloc] initWithBytesNoCopy:(void *)body length:(NSUInteger)body_len
+                    deallocator:^(void *bytes, NSUInteger length) { (void)bytes; (void)length; rcb(rctx); }];
+                if (data != nil) release_cb = NULL;
+            } else {
+                data = [[NSData alloc] initWithBytesNoCopy:(void *)body length:(NSUInteger)body_len freeWhenDone:NO];
+            }
         }
+        if (data == nil) data = [NSData data];
         headers[@"Content-Length"] = [NSString stringWithFormat:@"%lu", (unsigned long)data.length];
 
         NSHTTPURLResponse *resp = [[NSHTTPURLResponse alloc] initWithURL:url
-                                                             statusCode:(NSInteger)status
-                                                            HTTPVersion:@"HTTP/1.1"
-                                                           headerFields:headers];
+            statusCode:(NSInteger)status HTTPVersion:@"HTTP/1.1" headerFields:headers];
         if (resp == nil) {
-            [task didFailWithError:[NSError errorWithDomain:@"jp.zts.webview"
-                                                       code:-2
-                                                   userInfo:@{NSLocalizedDescriptionKey: @"Bad response"}]];
+            data = nil;
+            if (release_cb != NULL) release_cb(release_ctx);
+            @try { [task didFailWithError:[NSError errorWithDomain:@"jp.zts.webview" code:-2 userInfo:@{NSLocalizedDescriptionKey: @"Bad response"}]]; }
+            @catch (NSException *exception) { (void)exception; }
             return;
         }
         @try {
             [task didReceiveResponse:resp];
             if (data.length > 0) [task didReceiveData:data];
             [task didFinish];
-        } @catch (NSException *exception) {
-            // WebKit invalidated the task between the liveness check and the callback.
-            (void)exception;
-        }
+        } @catch (NSException *exception) { (void)exception; }
+        data = nil;
+        if (release_cb != NULL) release_cb(release_ctx);
     }
 }
 
@@ -759,16 +763,10 @@ void zts_macos_scheme_fail(void *h, unsigned long long token) {
         ZtsSchemeTask *holder = b.tasks[@(token)];
         if (holder == nil) return;
         id<WKURLSchemeTask> task = holder.task;
+        ZtsCancelSchemeTaskStream(holder);
         [b.tasks removeObjectForKey:@(token)];
-
-        NSError *err = [NSError errorWithDomain:@"jp.zts.webview"
-                                           code:-1
-                                       userInfo:@{NSLocalizedDescriptionKey: @"Request failed"}];
-        @try {
-            [task didFailWithError:err];
-        } @catch (NSException *exception) {
-            (void)exception;
-        }
+        NSError *err = [NSError errorWithDomain:@"jp.zts.webview" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"Request failed"}];
+        @try { [task didFailWithError:err]; } @catch (NSException *exception) { (void)exception; }
     }
 }
 
@@ -877,6 +875,7 @@ unsigned long long zts_macos_window_new(
         rec.window = win;
         rec.webview = webview;
         rec.ucc = ucc;
+        rec.msgHandler = msgHandler;
         rec.delegate = delegate;
         rec.ident = ident;
         rec.closed = NO;
@@ -931,10 +930,9 @@ int zts_macos_window_close(void *h, unsigned long long ident) {
     @autoreleasepool {
         ZtsWindow *rec = b.windows[@(ident)];
         if (rec == nil) return 0;
-        // Mark closed BEFORE `[win close]` so the synchronous `windowWillClose:` cannot double-free.
         rec.closed = YES;
-        rec.window.delegate = nil;
         [b.windows removeObjectForKey:@(ident)];
+        ZtsDetachWindow(b, rec);
         [rec.webview stopLoading];
         [rec.window orderOut:nil];
         [rec.window close];
@@ -1638,22 +1636,23 @@ void zts_macos_window_capture(void *h, unsigned long long ident, void *userdata,
 
         [rec.webview takeSnapshotWithConfiguration:cfg
                                  completionHandler:^(NSImage *image, NSError *error) {
-                                   if (image == nil || error != nil) {
-                                       cb(userdata, ident, NULL, 0);
-                                       return;
+                                   @autoreleasepool {
+                                       if (image == nil || error != nil) {
+                                           cb(userdata, ident, NULL, 0);
+                                           return;
+                                       }
+                                       CGImageRef cg = [image CGImageForProposedRect:NULL context:nil hints:nil];
+                                       NSBitmapImageRep *rep = cg != nil ? [[NSBitmapImageRep alloc] initWithCGImage:cg] : nil;
+                                       if (rep != nil) rep.size = image.size;
+                                       NSData *png = rep != nil
+                                           ? [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}]
+                                           : nil;
+                                       if (png == nil || png.length == 0) {
+                                           cb(userdata, ident, NULL, 0);
+                                           return;
+                                       }
+                                       cb(userdata, ident, png.bytes, (unsigned long)png.length);
                                    }
-                                   NSData *tiff = [image TIFFRepresentation];
-                                   NSBitmapImageRep *rep =
-                                       tiff != nil ? [[NSBitmapImageRep alloc] initWithData:tiff] : nil;
-                                   NSData *png = rep != nil
-                                       ? [rep representationUsingType:NSBitmapImageFileTypePNG
-                                                          properties:@{}]
-                                       : nil;
-                                   if (png == nil || png.length == 0) {
-                                       cb(userdata, ident, NULL, 0);
-                                       return;
-                                   }
-                                   cb(userdata, ident, png.bytes, (unsigned long)png.length);
                                  }];
     }
 }

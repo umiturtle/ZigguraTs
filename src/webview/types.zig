@@ -468,3 +468,97 @@ pub fn creationOptions(cfg: WindowConfig) WindowCreationOptions {
         .window_effects_hash = if (cfg.window_effects_json) |j| std.hash.Wyhash.hash(0, j) else 0,
     };
 }
+
+/// Fixed stack buffer allocator that spills to `fallback` when exhausted (replaces removed `std.heap.stackFallback` in Zig 0.17.1).
+pub fn StackFallbackAllocator(comptime size: usize) type {
+    return struct {
+        const Self = @This();
+
+        buf: [size]u8 = undefined,
+        end: usize = 0,
+        fallback: std.mem.Allocator,
+
+        /// Initializes the allocator with `fallback` for allocations that exceed `size`.
+        pub fn init(fallback: std.mem.Allocator) Self {
+            return .{ .fallback = fallback };
+        }
+
+        /// Returns a `std.mem.Allocator` backed by the stack buffer first, then `fallback`.
+        pub fn allocator(self: *Self) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = alloc,
+                    .resize = resize,
+                    .remap = remap,
+                    .free = free,
+                },
+            };
+        }
+
+        inline fn ownsPtr(self: *const Self, ptr: [*]u8) bool {
+            const addr = @intFromPtr(ptr);
+            const start = @intFromPtr(&self.buf);
+            return addr >= start and addr < start + self.buf.len;
+        }
+
+        fn alloc(ctx: *anyopaque, n: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            const ptr_align = alignment.toByteUnits();
+            const off = std.mem.alignPointerOffset(self.buf[self.end..].ptr, ptr_align);
+            if (off) |adj| {
+                const start = self.end + adj;
+                if (n <= self.buf.len -| start) {
+                    self.end = start + n;
+                    return self.buf[start..].ptr;
+                }
+            }
+            return self.fallback.rawAlloc(n, alignment, ra);
+        }
+
+        fn resize(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_size: usize, ra: usize) bool {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (self.ownsPtr(buf.ptr)) {
+                if (new_size <= buf.len) {
+                    if (buf.ptr + buf.len == self.buf[self.end..].ptr) self.end -= buf.len - new_size;
+                    return true;
+                }
+                if (buf.ptr + buf.len == self.buf[self.end..].ptr) {
+                    const add = new_size - buf.len;
+                    if (add <= self.buf.len - self.end) {
+                        self.end += add;
+                        return true;
+                    }
+                }
+                return false;
+            }
+            return self.fallback.rawResize(buf, alignment, new_size, ra);
+        }
+
+        fn remap(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_size: usize, ra: usize) ?[*]u8 {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (self.ownsPtr(buf.ptr)) return if (resize(ctx, buf, alignment, new_size, ra)) buf.ptr else null;
+            return self.fallback.rawRemap(buf, alignment, new_size, ra);
+        }
+
+        fn free(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (self.ownsPtr(buf.ptr)) {
+                if (buf.ptr + buf.len == self.buf[self.end..].ptr) self.end -= buf.len;
+                return;
+            }
+            self.fallback.rawFree(buf, alignment, ra);
+        }
+    };
+}
+
+test "StackFallbackAllocator uses stack buffer then spills cleanly to fallback" {
+    var sfb = StackFallbackAllocator(64).init(std.testing.allocator);
+    const a = sfb.allocator();
+    const small = try a.alloc(u8, 16);
+    try std.testing.expect(sfb.ownsPtr(small.ptr));
+    const big = try a.alloc(u8, 128);
+    try std.testing.expect(!sfb.ownsPtr(big.ptr));
+    a.free(big);
+    a.free(small);
+}

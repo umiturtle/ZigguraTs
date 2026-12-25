@@ -306,7 +306,8 @@ pub const DesktopRuntime = struct {
     fn onSchemeRequest(ud: ?*anyopaque, req: webview.SchemeRequest) void {
         const self: *DesktopRuntime = @ptrCast(@alignCast(ud.?));
 
-        var scratch_arena = std.heap.ArenaAllocator.init(self.allocator);
+        var sfb = webview.StackFallbackAllocator(2048).init(self.allocator);
+        var scratch_arena = std.heap.ArenaAllocator.init(sfb.allocator());
         defer scratch_arena.deinit();
         const scratch = scratch_arena.allocator();
 
@@ -314,9 +315,7 @@ pub const DesktopRuntime = struct {
             self.engine.completeRequest(req.request_id, .{ .status_code = 500, .body = .empty }) catch {};
             return;
         };
-        for (req.headers, 0..) |h, i| {
-            hdrs[i] = .{ .name = h.name, .value = h.value };
-        }
+        for (req.headers, 0..) |h, i| hdrs[i] = .{ .name = h.name, .value = h.value };
 
         var routed = self.router.handleRequest(self.host(), .{
             .window_id = req.window_id,
@@ -336,9 +335,7 @@ pub const DesktopRuntime = struct {
             self.engine.completeRequest(req.request_id, .{ .status_code = 500, .body = .empty }) catch {};
             return;
         };
-        for (out_pairs, 0..) |p, i| {
-            wv_hdrs[i] = .{ .name = p.name, .value = p.value };
-        }
+        for (out_pairs, 0..) |p, i| wv_hdrs[i] = .{ .name = p.name, .value = p.value };
 
         var moved_body = routed.body;
         routed.body = .empty;
