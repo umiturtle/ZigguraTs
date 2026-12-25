@@ -7,7 +7,7 @@
 - **Reviewer**: `zts-reviewer (5adc679c2a08d6357c478752293e1472, APPROVE)`
 - **Scope**: `src/tauri/menu/*.zig`, `src/tauri/menu/native_macos_shim.m`, `src/tauri/tray/*.zig`, `src/tauri/tray/native_macos_shim.m`, `src/tauri/dialog/*.zig`, `src/tauri/clipboard/*.zig`, `src/tauri/native_gtk.zig`, `src/tauri/native_win32.zig`, `src/tauri/native_cstr.zig`, `src/tauri/native_macos_shim.m`, `internal/tasks/M6-38-native-plugins-leaks-races-crashes.md`
 - **Upstream Reference**: `vendor/tauri/crates/tauri/src/menu/`, `vendor/tauri/crates/tauri/src/tray/`, `muda`, `tray-icon`, `rfd`
-- **Next Step**: Monitor 3-OS CI (`ci-static`, `ci-linux`, `ci-macos`, `ci-windows`, `Cross-OS parity`) on PR #144 after pushing CI fixes.
+- **Next Step**: Verify 3-OS CI green after pushing PR #144 review-comment fixes (`zts-reviewer APPROVE`).
 
 ---
 
@@ -21,18 +21,23 @@
 - [x] `dialog/mod.zig` `Commands.open`/`save` UAF & `MessageDialogButtons.jsonStringify` エスケープ、`clipboard/mod.zig` `Mock` OOM UAF 修正
 - [x] `bash scripts/gate.sh` (`ALL GATES PASSED`, `steady-tray-set-tooltip`: `52384 B` → `6 B`) & `./zigw build docs` (`api_undoc=0`)
 - [x] 独立レビュアー（`zts-reviewer`）による再レビュー承認（`APPROVE`）
-- [ ] 3-OS CI (`ci-static`, `ci-linux`, `ci-macos`, `ci-windows`) グリーン
+- [x] 3-OS CI (`ci-static`, `ci-linux`, `ci-macos`, `ci-windows`) グリーン（初回）— PR #144 レビュー修正分の再確認待ち
 
 ---
 
 ## 2. 現在の進捗チェックポイント（Context Reset 復元用）
 
 - **完了したこと**:
-  - Wave 1（Core State & Wire）、Wave 2A（macOS）、Wave 2B（Win32 & GTK3）を完了。
-  - 初回レビュー（`zts-reviewer 5adc679c2a08d6357c478752293e1472`）の 3 件のブロッキング指摘＋GTK signal 競合を修正し `APPROVE` 取得、PR #144 を作成。
-  - PR #144 初回 CI（run `51789688109`）で Linux / Static / Security / Stress / 3-OS CLI smoke がパス。macOS (`clickCount` on `KitDefined`)・Windows (`Entry.icon: ?HICON` → `HICON`)・テスト `Recorder` スライスコピーを修正し、ローカル `x86_64-windows-gnu` / `aarch64-macos` クロス型検査 0 errors・`gate.sh` `ALL GATES PASSED`・`zts-reviewer` 再レビュー `APPROVE` を取得。
+  - Wave 1（Core State & Wire）、Wave 2A（macOS）、Wave 2B（Win32 & GTK3）、初回 `zts-reviewer` 承認、PR #144 作成・3-OS CI 全グリーン完了。
+  - PR #144 レビューコメント（Blocking 2 件 + 要修正 4 件 + Non-blocking 全件）に対応完了：
+    - `tray/native_windows.zig`: `Prepared.deinitUnused` 冪等化、`create` 重複分岐のスコープ分離、`syncData` 並行 `remove` 時の孤立 `NIM_ADD` 回収、`tooltip`/`title` の `null` クリア（`NIF_TIP` 常時付与・`tooltip_from_title` 追跡）。
+    - `tray/native_gtk.zig` & `native_gtk.zig`: `create` 重複分岐のスコープ分離、`tooltip`/`title` の `null` クリア（GTK `set_tooltip_text(null)` / `set_title("")`）。
+    - `tray/native_macos.zig`: `Entry.refs` / `removed` + `releaseEntry` および `menu_updaters` / `retired_menus` による `remove` / 並行 `update` の UAF 解消。
+    - `menu/commands.zig`: `set_as_app_menu` / `set_as_window_menu` の状態確定後置き・`window_menus` 事前予約・`prev.rid`/`prev.id` のロック内退避・OOM 時ベストエフォート復元。
+    - `tray/mod.zig`: `Commands.new` での事前確保と `errdefer if (!committed and !had_existing) state.backend.remove(id) catch {};`。
+  - `zts-reviewer` 再レビューで **`VERDICT: APPROVE`** 取得済み。
 - **作業中・直前の状態**:
-  - CI 修正コミットをプッシュし、3-OS CI グリーンを監視中。
+  - レビュー修正コミットをプッシュし、PR #144 への返信と 3-OS CI 確認を実施中。
 
 ---
 

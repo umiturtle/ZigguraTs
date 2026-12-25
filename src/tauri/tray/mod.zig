@@ -604,9 +604,6 @@ pub const Commands = struct {
         errdefer if (!committed) owned.deinit(state.allocator);
 
         const snapshot = if (owned.has_menu) try state.menuSnapshot(ctx.scratch, owned.menu_rid, owned.menu_kind) else null;
-        state.syncEmitter();
-        try state.backend.create(id, owned.toOptions(), snapshot);
-
         const key = state.allocator.dupe(u8, id) catch return error.OutOfMemory;
         errdefer if (!committed) state.allocator.free(key);
         const ch_key: ?[]u8 = if (args.handler != null) (state.allocator.dupe(u8, id) catch return error.OutOfMemory) else null;
@@ -617,6 +614,22 @@ pub const Commands = struct {
             return error.OutOfMemory;
         };
         errdefer if (!committed) state.resources.closeRid(rid) catch {};
+
+        state.mu.lockUncancelable(state.io);
+        const had_existing = state.trays.contains(id);
+        state.trays.ensureUnusedCapacity(state.allocator, 1) catch {
+            state.mu.unlock(state.io);
+            return error.OutOfMemory;
+        };
+        if (args.handler != null) state.channels.ensureUnusedCapacity(state.allocator, 1) catch {
+            state.mu.unlock(state.io);
+            return error.OutOfMemory;
+        };
+        state.mu.unlock(state.io);
+
+        state.syncEmitter();
+        try state.backend.create(id, owned.toOptions(), snapshot);
+        errdefer if (!committed and !had_existing) state.backend.remove(id) catch {};
 
         state.mu.lockUncancelable(state.io);
         state.trays.ensureUnusedCapacity(state.allocator, 1) catch {

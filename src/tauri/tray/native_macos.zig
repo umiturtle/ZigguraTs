@@ -59,6 +59,15 @@ const Entry = struct {
     visible: bool = true,
     tooltip: ?[]const u8 = null, // owned
     title: ?[]const u8 = null, // owned
+    /// Reference count (1 held by `trays` plus 1 per in-flight `update` / `setVisible`).
+    /// `zts_tray_*` calls run while `refs >= 1` guarantees `entry` and `handle` stay valid.
+    refs: usize = 1,
+    /// Set under `lock` when detached from `trays` so in-flight callers fail cleanly with `NotFound`.
+    removed: bool = false,
+    /// Count of in-flight `update` calls that may still pass a detached `NSMenu *` to `zts_tray_set_menu`.
+    menu_updaters: usize = 0,
+    /// Detached menus retired while `menu_updaters > 0`; freed once the last menu updater finishes or on destroy.
+    retired_menus: std.ArrayListUnmanaged(*anyopaque) = .empty,
 };
 
 var lock: cstr.SpinLock = .{};
@@ -128,133 +137,111 @@ fn onEvent(ctx: ?*anyopaque, kind: c_int, button: c_int) callconv(.c) void {
     });
 }
 
-fn replaceOwned(slot: *?[]const u8, value: []const u8) Error!void {
-    const copy = gpa.dupe(u8, value) catch return error.OutOfMemory;
-    lock.acquire();
-    const old = slot.*;
-    slot.* = copy;
-    lock.release();
-    if (old) |prev| gpa.free(prev);
-}
-
-fn clearOwned(slot: *?[]const u8) void {
-    lock.acquire();
-    const old = slot.*;
-    slot.* = null;
-    lock.release();
-    if (old) |prev| gpa.free(prev);
-}
-
 fn withZ(value: []const u8) Error![:0]u8 {
     return cstr.allocZ(gpa, value) catch error.OutOfMemory;
 }
 
-/// Applies the icon (`NativeIcon` / path / raw bytes). `resource` icons need the webview's
-/// `plugin:resources` table and are skipped (the tray keeps whatever image it had).
-fn applyIcon(entry: *Entry, image: menu.Icon, as_template: bool) Error!void {
+fn applyIconPrepared(handle: *anyopaque, image: menu.Icon, path_z: ?[:0]u8, as_template: bool) void {
     const template: c_int = @intFromBool(as_template);
     switch (image) {
-        .native => |native| zts_tray_set_native_image(entry.handle, @intCast(@backingInt(native)), template),
+        .native => |native| zts_tray_set_native_image(handle, @intCast(@backingInt(native)), template),
         .image => |js| switch (js) {
             .path => |path| {
                 if (path.len == 0) {
-                    zts_tray_set_image_path(entry.handle, null, template);
+                    zts_tray_set_image_path(handle, null, template);
                     return;
                 }
-                const z = try withZ(path);
-                defer gpa.free(z);
-                zts_tray_set_image_path(entry.handle, z.ptr, template);
+                const z = path_z orelse return;
+                zts_tray_set_image_path(handle, z.ptr, template);
             },
             .bytes => |bytes| {
                 if (bytes.len == 0) {
-                    zts_tray_set_image_path(entry.handle, null, template);
+                    zts_tray_set_image_path(handle, null, template);
                     return;
                 }
-                zts_tray_set_image_bytes(entry.handle, @ptrCast(bytes.ptr), bytes.len, template);
+                zts_tray_set_image_bytes(handle, @ptrCast(bytes.ptr), bytes.len, template);
             },
             .resource => {},
         },
     }
 }
 
-fn apply(entry: *Entry, options: tray.TrayIconOptions, snapshot: ?menu.Snapshot, is_create: bool) Error!void {
+/// Applies the icon (`NativeIcon` / path / raw bytes). `resource` icons need the webview's
+/// `plugin:resources` table and are skipped (the tray keeps whatever image it had).
+fn applyIcon(entry: *Entry, image: menu.Icon, as_template: bool) Error!void {
+    var path_z: ?[:0]u8 = null;
+    defer if (path_z) |z| gpa.free(z);
+    if (image == .image and image.image == .path and image.image.path.len > 0) {
+        path_z = try withZ(image.image.path);
+    }
+    applyIconPrepared(entry.handle, image, path_z, as_template);
+}
+
+fn applyNew(entry: *Entry, options: tray.TrayIconOptions, snapshot: ?menu.Snapshot) Error!void {
     if (options.update_mask.icon) {
         const as_template = options.icon_as_template orelse false;
         if (options.icon) |image| {
             try applyIcon(entry, image, as_template);
         } else if (options.clear_icon) {
             zts_tray_set_image_path(entry.handle, null, @intFromBool(as_template));
-        } else if (!is_create and options.icon_as_template != null) {
-            zts_tray_set_template(entry.handle, @intFromBool(as_template));
         }
     }
 
     if (options.update_mask.tooltip) {
         if (options.tooltip) |tooltip| {
-            try replaceOwned(&entry.tooltip, tooltip);
+            const copy = gpa.dupe(u8, tooltip) catch return error.OutOfMemory;
+            entry.tooltip = copy;
             const z = try withZ(tooltip);
             defer gpa.free(z);
             zts_tray_set_tooltip(entry.handle, z.ptr);
-        } else if (!is_create) {
-            clearOwned(&entry.tooltip);
-            zts_tray_set_tooltip(entry.handle, null);
         }
     }
 
     if (options.update_mask.title) {
         if (options.title) |title| {
-            try replaceOwned(&entry.title, title);
+            const copy = gpa.dupe(u8, title) catch return error.OutOfMemory;
+            entry.title = copy;
             const z = try withZ(title);
             defer gpa.free(z);
             zts_tray_set_title(entry.handle, z.ptr);
-        } else if (!is_create) {
-            clearOwned(&entry.title);
-            zts_tray_set_title(entry.handle, null);
         }
     }
 
-    if (is_create or options.update_mask.menu_on_left_click) {
-        const left_click_menu = options.show_menu_on_left_click orelse options.menu_on_left_click orelse false;
-        zts_tray_set_menu_on_left_click(entry.handle, @intFromBool(left_click_menu));
-    }
+    const left_click_menu = options.show_menu_on_left_click orelse options.menu_on_left_click orelse false;
+    zts_tray_set_menu_on_left_click(entry.handle, @intFromBool(left_click_menu));
 
     if (snapshot) |menu_snapshot| {
-        const built = menu_macos.buildDetached(menu_snapshot) catch |err| return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.Unavailable => error.Unavailable,
-            else => error.Failed,
-        };
-        lock.acquire();
-        const old = entry.attached;
-        entry.attached = built;
-        const handle = entry.handle;
-        lock.release();
-        zts_tray_set_menu(handle, menu_macos.nsMenuOf(built));
-        if (old) |prev| menu_macos.freeDetached(prev);
-    } else if (options.update_mask.menu and options.clear_menu) {
-        lock.acquire();
-        const old = entry.attached;
-        entry.attached = null;
-        const handle = entry.handle;
-        lock.release();
-        zts_tray_set_menu(handle, null);
-        if (old) |prev| menu_macos.freeDetached(prev);
+        if (options.update_mask.menu) {
+            const built = menu_macos.buildDetached(menu_snapshot) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.Unavailable => error.Unavailable,
+                else => error.Failed,
+            };
+            entry.attached = built;
+            zts_tray_set_menu(entry.handle, menu_macos.nsMenuOf(built));
+        }
     }
 
-    lock.acquire();
-    const visible = entry.visible;
-    const handle = entry.handle;
-    lock.release();
-    zts_tray_set_visible(handle, @intFromBool(visible));
+    zts_tray_set_visible(entry.handle, @intFromBool(entry.visible));
 }
 
 fn destroyEntry(entry: *Entry) void {
-    if (entry.attached) |handle| menu_macos.freeDetached(handle);
     zts_tray_free(entry.handle);
+    if (entry.attached) |handle| menu_macos.freeDetached(handle);
+    for (entry.retired_menus.items) |handle| menu_macos.freeDetached(handle);
+    entry.retired_menus.deinit(gpa);
     gpa.free(entry.id);
     if (entry.tooltip) |t| gpa.free(t);
     if (entry.title) |t| gpa.free(t);
     gpa.destroy(entry);
+}
+
+fn releaseEntry(entry: *Entry) void {
+    lock.acquire();
+    entry.refs -= 1;
+    const should_destroy = entry.refs == 0;
+    lock.release();
+    if (should_destroy) destroyEntry(entry);
 }
 
 fn create(_: ?*anyopaque, id: []const u8, options: tray.TrayIconOptions, snapshot: ?menu.Snapshot) Error!void {
@@ -273,8 +260,8 @@ fn create(_: ?*anyopaque, id: []const u8, options: tray.TrayIconOptions, snapsho
         const menu_on_left_click = options.show_menu_on_left_click orelse options.menu_on_left_click orelse false;
         const handle = zts_tray_new(onEvent, @ptrFromInt(uid), @intFromBool(menu_on_left_click)) orelse return error.Unavailable;
         entry.* = .{ .uid = uid, .id = owned, .handle = handle };
-        // Publish the entry only after `apply` succeeded. Freeing it while `trays` still holds the
-        // pointer is a use-after-free, which is what the pre-fix code did on every apply error.
+        // Publish the entry only after `applyNew` succeeded. Freeing it while `trays` still holds
+        // the pointer is a use-after-free, which is what the pre-fix code did on every apply error.
         errdefer {
             if (entry.attached) |attached| menu_macos.freeDetached(attached);
             if (entry.tooltip) |t| gpa.free(t);
@@ -282,9 +269,9 @@ fn create(_: ?*anyopaque, id: []const u8, options: tray.TrayIconOptions, snapsho
             zts_tray_free(entry.handle);
         }
 
-        // Publish only after `apply` succeeded (the same rule as the GTK backend): the errdefer
+        // Publish only after `applyNew` succeeded (the same rule as the GTK backend): the errdefer
         // above frees the entry on failure, and `trays` must never point at freed memory.
-        try apply(entry, options, snapshot, true);
+        try applyNew(entry, options, snapshot);
 
         lock.acquire();
         if (findLocked(id) != null) {
@@ -302,14 +289,161 @@ fn create(_: ?*anyopaque, id: []const u8, options: tray.TrayIconOptions, snapsho
     if (duplicate) return update(null, id, options, snapshot);
 }
 
+fn finishMenuUpdate(entry: *Entry) void {
+    var drained: std.ArrayListUnmanaged(*anyopaque) = .empty;
+    lock.acquire();
+    entry.menu_updaters -= 1;
+    if (entry.menu_updaters == 0 and entry.retired_menus.items.len > 0) {
+        drained = entry.retired_menus;
+        entry.retired_menus = .empty;
+    }
+    lock.release();
+    for (drained.items) |prev| menu_macos.freeDetached(prev);
+    drained.deinit(gpa);
+}
+
 fn update(_: ?*anyopaque, id: []const u8, options: tray.TrayIconOptions, snapshot: ?menu.Snapshot) Error!void {
+    lock.acquire();
+    const exists = if (findLocked(id)) |entry| !entry.removed else false;
+    lock.release();
+    if (!exists) return error.NotFound;
+
+    var new_tooltip: ?[]u8 = null;
+    errdefer if (new_tooltip) |t| gpa.free(t);
+    var tooltip_z: ?[:0]u8 = null;
+    defer if (tooltip_z) |z| gpa.free(z);
+
+    var new_title: ?[]u8 = null;
+    errdefer if (new_title) |t| gpa.free(t);
+    var title_z: ?[:0]u8 = null;
+    defer if (title_z) |z| gpa.free(z);
+
+    var icon_path_z: ?[:0]u8 = null;
+    defer if (icon_path_z) |z| gpa.free(z);
+
+    var new_menu: ?*anyopaque = null;
+    errdefer if (new_menu) |m| menu_macos.freeDetached(m);
+    var new_ns_menu: ?*anyopaque = null;
+
+    const clear_tooltip = options.update_mask.tooltip and options.tooltip == null;
+    const clear_title = options.update_mask.title and options.title == null;
+    const clear_menu = snapshot == null and options.update_mask.menu and options.clear_menu;
+
+    if (options.update_mask.tooltip) {
+        if (options.tooltip) |tip| {
+            new_tooltip = gpa.dupe(u8, tip) catch return error.OutOfMemory;
+            tooltip_z = try withZ(tip);
+        }
+    }
+    if (options.update_mask.title) {
+        if (options.title) |title| {
+            new_title = gpa.dupe(u8, title) catch return error.OutOfMemory;
+            title_z = try withZ(title);
+        }
+    }
+    if (options.update_mask.icon) {
+        if (options.icon) |image| {
+            if (image == .image and image.image == .path and image.image.path.len > 0) {
+                icon_path_z = try withZ(image.image.path);
+            }
+        }
+    }
+    if (snapshot) |menu_snapshot| {
+        if (options.update_mask.menu) {
+            const built = menu_macos.buildDetached(menu_snapshot) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.Unavailable => error.Unavailable,
+                else => error.Failed,
+            };
+            new_menu = built;
+            new_ns_menu = menu_macos.nsMenuOf(built);
+        }
+    }
+
+    var old_tooltip: ?[]const u8 = null;
+    var old_title: ?[]const u8 = null;
+    const update_menu = new_menu != null or clear_menu;
+
     lock.acquire();
     const entry = findLocked(id) orelse {
         lock.release();
         return error.NotFound;
     };
+    if (entry.removed) {
+        lock.release();
+        return error.NotFound;
+    }
+    if (update_menu and entry.attached != null) {
+        entry.retired_menus.ensureUnusedCapacity(gpa, 1) catch {
+            lock.release();
+            return error.OutOfMemory;
+        };
+    }
+    if (new_tooltip) |tip| {
+        old_tooltip = entry.tooltip;
+        entry.tooltip = tip;
+        new_tooltip = null;
+    } else if (clear_tooltip) {
+        old_tooltip = entry.tooltip;
+        entry.tooltip = null;
+    }
+    if (new_title) |title| {
+        old_title = entry.title;
+        entry.title = title;
+        new_title = null;
+    } else if (clear_title) {
+        old_title = entry.title;
+        entry.title = null;
+    }
+    if (new_menu) |built| {
+        if (entry.attached) |prev| entry.retired_menus.appendAssumeCapacity(prev);
+        entry.attached = built;
+        new_menu = null;
+        entry.menu_updaters += 1;
+    } else if (clear_menu) {
+        if (entry.attached) |prev| entry.retired_menus.appendAssumeCapacity(prev);
+        entry.attached = null;
+        entry.menu_updaters += 1;
+    }
+    entry.refs += 1;
+    const handle = entry.handle;
+    const visible = entry.visible;
     lock.release();
-    try apply(entry, options, snapshot, false);
+
+    // `refs >= 1` keeps `entry` and `handle` alive across all `zts_tray_*` calls even if `remove`
+    // detaches the tray concurrently; `menu_updaters >= 1` keeps retired menus alive until every
+    // concurrent menu update finishes `zts_tray_set_menu`.
+    defer releaseEntry(entry);
+    defer if (old_tooltip) |t| gpa.free(t);
+    defer if (old_title) |t| gpa.free(t);
+    defer if (update_menu) finishMenuUpdate(entry);
+
+    if (options.update_mask.icon) {
+        const as_template = options.icon_as_template orelse false;
+        if (options.icon) |image| {
+            applyIconPrepared(handle, image, icon_path_z, as_template);
+        } else if (options.clear_icon) {
+            zts_tray_set_image_path(handle, null, @intFromBool(as_template));
+        } else if (options.icon_as_template != null) {
+            zts_tray_set_template(handle, @intFromBool(as_template));
+        }
+    }
+    if (tooltip_z) |z| {
+        zts_tray_set_tooltip(handle, z.ptr);
+    } else if (clear_tooltip) {
+        zts_tray_set_tooltip(handle, null);
+    }
+    if (title_z) |z| {
+        zts_tray_set_title(handle, z.ptr);
+    } else if (clear_title) {
+        zts_tray_set_title(handle, null);
+    }
+    if (options.update_mask.menu_on_left_click) {
+        const left_click_menu = options.show_menu_on_left_click orelse options.menu_on_left_click orelse false;
+        zts_tray_set_menu_on_left_click(handle, @intFromBool(left_click_menu));
+    }
+    if (update_menu) zts_tray_set_menu(handle, new_ns_menu);
+    zts_tray_set_visible(handle, @intFromBool(visible));
 }
 
 fn remove(_: ?*anyopaque, id: []const u8) Error!void {
@@ -317,11 +451,13 @@ fn remove(_: ?*anyopaque, id: []const u8) Error!void {
     lock.acquire();
     for (trays.items, 0..) |entry, i| {
         if (!std.mem.eql(u8, entry.id, id)) continue;
-        removed = trays.orderedRemove(i);
+        const detached = trays.orderedRemove(i);
+        detached.removed = true;
+        removed = detached;
         break;
     }
     lock.release();
-    if (removed) |entry| destroyEntry(entry);
+    if (removed) |entry| releaseEntry(entry);
 }
 
 fn setVisible(_: ?*anyopaque, id: []const u8, visible: bool) Error!void {
@@ -330,9 +466,15 @@ fn setVisible(_: ?*anyopaque, id: []const u8, visible: bool) Error!void {
         lock.release();
         return error.NotFound;
     };
+    if (entry.removed) {
+        lock.release();
+        return error.NotFound;
+    }
+    entry.refs += 1;
     entry.visible = visible;
     const handle = entry.handle;
     lock.release();
+    defer releaseEntry(entry);
     zts_tray_set_visible(handle, @intFromBool(visible));
 }
 
@@ -373,9 +515,10 @@ pub fn resetForTesting() void {
     var old_trays = trays;
     trays = .empty;
     emitter = .{};
+    for (old_trays.items) |entry| entry.removed = true;
     lock.release();
 
-    for (old_trays.items) |entry| destroyEntry(entry);
+    for (old_trays.items) |entry| releaseEntry(entry);
     old_trays.deinit(gpa);
 }
 
@@ -545,4 +688,34 @@ test "cocoa tray click allows re-entrant removal without deadlock or UAF" {
     try testing.expectEqual(@as(usize, 1), Reentrant.count);
     try testing.expectEqualStrings("ephemeral", Reentrant.id_buf[0..Reentrant.id_len]);
     try testing.expect(statusItemFor("ephemeral") == null);
+}
+
+test "cocoa tray retains entry across remove until releaseEntry and rejects update after remove" {
+    resetForTesting();
+    defer resetForTesting();
+
+    const backend_ = backend();
+    try backend_.create("pinned", .{ .id = "pinned", .title = "Alive" }, null);
+
+    lock.acquire();
+    const maybe_entry = findLocked("pinned");
+    if (maybe_entry) |e| e.refs += 1;
+    lock.release();
+    const entry = maybe_entry orelse return error.NoStatusItem;
+    const handle = entry.handle;
+
+    try backend_.remove("pinned");
+    try testing.expect(statusItemFor("pinned") == null);
+    lock.acquire();
+    const was_removed = entry.removed;
+    const active_refs = entry.refs;
+    lock.release();
+    try testing.expect(was_removed);
+    try testing.expectEqual(@as(usize, 1), active_refs);
+    try testing.expectEqual(@as(c_int, 1), zts_tray_is_visible(handle));
+
+    try testing.expectError(error.NotFound, backend_.update("pinned", .{ .id = "pinned", .title = "Gone" }, null));
+    try testing.expectError(error.NotFound, backend_.setVisible("pinned", false));
+
+    releaseEntry(entry);
 }

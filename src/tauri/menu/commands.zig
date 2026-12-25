@@ -1,10 +1,12 @@
 //! `plugin:menu` RPC handlers; the argument shapes match the upstream Tauri v2 API.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const core = @import("zts_core");
 const rpc = @import("zts_rpc");
 const Channel = @import("../channel.zig").Channel;
 const Accelerator = @import("accelerator.zig").Accelerator;
+const Entry = @import("backend.zig").Entry;
 const item = @import("item.zig");
 const ItemKind = item.ItemKind;
 const Options = item.Options;
@@ -225,18 +227,62 @@ pub const Commands = struct {
         return state.backend.popup(args.window, .{ .entries = entries }, at);
     }
 
+    fn cloneEntriesLocked(allocator: Allocator, root: *const Node) Allocator.Error![]Entry {
+        const entries = try tree.flatten(allocator, root);
+        var cloned: usize = 0;
+        errdefer {
+            for (entries[0..cloned]) |e| {
+                if (e.id.len > 0) allocator.free(e.id);
+                if (e.text.len > 0) allocator.free(e.text);
+            }
+            allocator.free(entries);
+        }
+        for (entries) |*entry| {
+            const id_copy: []const u8 = if (entry.id.len > 0) try allocator.dupe(u8, entry.id) else "";
+            const text_copy: []const u8 = if (entry.text.len > 0) allocator.dupe(u8, entry.text) catch |err| {
+                if (id_copy.len > 0) allocator.free(id_copy);
+                return err;
+            } else "";
+            entry.id = id_copy;
+            entry.text = text_copy;
+            cloned += 1;
+        }
+        return entries;
+    }
+
+    fn freeClonedEntries(allocator: Allocator, entries: []Entry) void {
+        for (entries) |entry| {
+            if (entry.id.len > 0) allocator.free(entry.id);
+            if (entry.text.len > 0) allocator.free(entry.text);
+        }
+        allocator.free(entries);
+    }
+
     /// `set_as_app_menu` — installs the menu as the app menu; returns the menu it replaced.
     pub fn set_as_app_menu(ctx: *rpc.Ctx, state: *MenuState, args: struct { rid: u53 }) MenuError!?struct { u53, []const u8 } {
         const node = state.lookup(args.rid, .Menu) orelse return error.BadResourceId;
-        state.mu.lockUncancelable(state.io);
-        const previous = state.app_menu;
-        state.app_menu = node;
-        state.mu.unlock(state.io);
-
         const entries = try state.snapshotNode(ctx.scratch, node);
         tree.syncActivator(state);
         try state.backend.applyAppMenu(.{ .entries = entries });
-        if (previous) |prev| return .{ prev.rid, prev.id };
+
+        state.mu.lockUncancelable(state.io);
+        if (state.app_menu) |prev| {
+            const prev_rid = prev.rid;
+            const id_copy = ctx.scratch.dupe(u8, prev.id) catch {
+                const restore = cloneEntriesLocked(state.allocator, prev) catch null;
+                state.mu.unlock(state.io);
+                if (restore) |r| {
+                    defer freeClonedEntries(state.allocator, r);
+                    state.backend.applyAppMenu(.{ .entries = r }) catch {};
+                }
+                return error.OutOfMemory;
+            };
+            state.app_menu = node;
+            state.mu.unlock(state.io);
+            return .{ prev_rid, id_copy };
+        }
+        state.app_menu = node;
+        state.mu.unlock(state.io);
         return null;
     }
 
@@ -248,22 +294,44 @@ pub const Commands = struct {
         const node = state.lookup(args.rid, .Menu) orelse return error.BadResourceId;
         const label = args.window orelse "";
         const key = state.allocator.dupe(u8, label) catch return error.OutOfMemory;
-
-        state.mu.lockUncancelable(state.io);
-        const gop = state.window_menus.getOrPut(state.allocator, key) catch |err| {
-            state.mu.unlock(state.io);
-            state.allocator.free(key);
-            return err;
-        };
-        const previous: ?*Node = if (gop.found_existing) gop.value_ptr.* else null;
-        gop.value_ptr.* = node;
-        state.mu.unlock(state.io);
-        if (gop.found_existing) state.allocator.free(key);
+        var key_owned = true;
+        errdefer if (key_owned) state.allocator.free(key);
 
         const entries = try state.snapshotNode(ctx.scratch, node);
+        state.mu.lockUncancelable(state.io);
+        state.window_menus.ensureUnusedCapacity(state.allocator, 1) catch {
+            state.mu.unlock(state.io);
+            return error.OutOfMemory;
+        };
+        state.mu.unlock(state.io);
         tree.syncActivator(state);
         try state.backend.applyWindowMenu(args.window, .{ .entries = entries });
-        if (previous) |prev| return .{ prev.rid, prev.id };
+
+        state.mu.lockUncancelable(state.io);
+        if (state.window_menus.getPtr(label)) |slot| {
+            const prev = slot.*;
+            const prev_rid = prev.rid;
+            const id_copy = ctx.scratch.dupe(u8, prev.id) catch {
+                const restore = cloneEntriesLocked(state.allocator, prev) catch null;
+                state.mu.unlock(state.io);
+                if (restore) |r| {
+                    defer freeClonedEntries(state.allocator, r);
+                    state.backend.applyWindowMenu(args.window, .{ .entries = r }) catch {};
+                }
+                return error.OutOfMemory;
+            };
+            slot.* = node;
+            state.mu.unlock(state.io);
+            key_owned = false;
+            state.allocator.free(key);
+            return .{ prev_rid, id_copy };
+        }
+        state.window_menus.put(state.allocator, key, node) catch {
+            state.mu.unlock(state.io);
+            return error.OutOfMemory;
+        };
+        key_owned = false;
+        state.mu.unlock(state.io);
         return null;
     }
 

@@ -220,15 +220,23 @@ fn applyWidgetProps(icon: *gtk.GtkStatusIcon, options: tray.TrayIconOptions, is_
     if (!is_create and options.update_mask.icon) {
         try updateStatusIcon(icon, options.icon, options.clear_icon);
     }
-    if ((is_create or options.update_mask.tooltip) and options.tooltip != null) {
-        const z = cstr.allocZ(gpa, options.tooltip.?) catch return error.OutOfMemory;
-        defer gpa.free(z);
-        gtk.gtk_status_icon_set_tooltip_text(icon, z);
+    if (is_create or options.update_mask.tooltip) {
+        if (options.tooltip) |tip| {
+            const z = cstr.allocZ(gpa, tip) catch return error.OutOfMemory;
+            defer gpa.free(z);
+            gtk.gtk_status_icon_set_tooltip_text(icon, z.ptr);
+        } else if (!is_create) {
+            gtk.gtk_status_icon_set_tooltip_text(icon, null);
+        }
     }
-    if ((is_create or options.update_mask.title) and options.title != null) {
-        const z = cstr.allocZ(gpa, options.title.?) catch return error.OutOfMemory;
-        defer gpa.free(z);
-        gtk.gtk_status_icon_set_title(icon, z);
+    if (is_create or options.update_mask.title) {
+        if (options.title) |title| {
+            const z = cstr.allocZ(gpa, title) catch return error.OutOfMemory;
+            defer gpa.free(z);
+            gtk.gtk_status_icon_set_title(icon, z.ptr);
+        } else if (!is_create) {
+            gtk.gtk_status_icon_set_title(icon, "");
+        }
     }
     gtk.gtk_status_icon_set_visible(icon, @intFromBool(visible));
 }
@@ -240,47 +248,49 @@ fn create(_: ?*anyopaque, id: []const u8, options: tray.TrayIconOptions, snapsho
     lock.release();
     if (exists) return update(null, id, options, snapshot);
 
-    const owned = gpa.dupe(u8, id) catch return error.OutOfMemory;
-    errdefer gpa.free(owned);
-    const entry = gpa.create(Entry) catch return error.OutOfMemory;
-    var entry_owned = true;
-    errdefer if (entry_owned) {
-        if (entry.icon) |icon| gtk.g_object_unref(@ptrCast(icon));
-        if (entry.menu) |popup_menu| menu_gtk.destroyContextMenu(popup_menu);
-        if (entry.tooltip) |t| gpa.free(t);
-        if (entry.title) |t| gpa.free(t);
-        gpa.destroy(entry);
-    };
+    var duplicate = false;
+    {
+        const owned = gpa.dupe(u8, id) catch return error.OutOfMemory;
+        const entry = gpa.create(Entry) catch {
+            gpa.free(owned);
+            return error.OutOfMemory;
+        };
 
-    lock.acquire();
-    const uid = next_uid;
-    next_uid += 1;
-    lock.release();
-
-    entry.* = .{ .uid = uid, .id = owned };
-    if (options.tooltip) |tooltip| entry.tooltip = gpa.dupe(u8, tooltip) catch return error.OutOfMemory;
-    if (options.title) |title| entry.title = gpa.dupe(u8, title) catch return error.OutOfMemory;
-    if (snapshot) |menu_snapshot| entry.menu = try buildMenu(menu_snapshot);
-
-    const icon = (try createIcon(options)) orelse return error.Unavailable;
-    entry.icon = icon;
-    try applyWidgetProps(icon, options, true, entry.visible);
-    _ = gtk.g_signal_connect_data(@ptrCast(icon), "activate", @ptrCast(&onActivate), @ptrFromInt(uid), null, 0);
-    _ = gtk.g_signal_connect_data(@ptrCast(icon), "popup-menu", @ptrCast(&onPopupMenu), @ptrFromInt(uid), null, 0);
-
-    lock.acquire();
-    if (findLocked(id) != null) {
+        lock.acquire();
+        const uid = next_uid;
+        next_uid += 1;
         lock.release();
-        entry_owned = false;
-        destroyEntry(entry);
-        return update(null, id, options, snapshot);
+
+        entry.* = .{ .uid = uid, .id = owned };
+        var entry_owned = true;
+        errdefer if (entry_owned) destroyEntry(entry);
+
+        if (options.tooltip) |tooltip| entry.tooltip = gpa.dupe(u8, tooltip) catch return error.OutOfMemory;
+        if (options.title) |title| entry.title = gpa.dupe(u8, title) catch return error.OutOfMemory;
+        if (snapshot) |menu_snapshot| entry.menu = try buildMenu(menu_snapshot);
+
+        const icon = (try createIcon(options)) orelse return error.Unavailable;
+        entry.icon = icon;
+        try applyWidgetProps(icon, options, true, entry.visible);
+        _ = gtk.g_signal_connect_data(@ptrCast(icon), "activate", @ptrCast(&onActivate), @ptrFromInt(uid), null, 0);
+        _ = gtk.g_signal_connect_data(@ptrCast(icon), "popup-menu", @ptrCast(&onPopupMenu), @ptrFromInt(uid), null, 0);
+
+        lock.acquire();
+        if (findLocked(id) != null) {
+            lock.release();
+            entry_owned = false;
+            destroyEntry(entry);
+            duplicate = true;
+        } else {
+            icons.append(gpa, entry) catch {
+                lock.release();
+                return error.OutOfMemory;
+            };
+            entry_owned = false;
+            lock.release();
+        }
     }
-    icons.append(gpa, entry) catch {
-        lock.release();
-        return error.OutOfMemory;
-    };
-    entry_owned = false;
-    lock.release();
+    if (duplicate) return update(null, id, options, snapshot);
 }
 
 fn update(_: ?*anyopaque, id: []const u8, options: tray.TrayIconOptions, snapshot: ?menu.Snapshot) Error!void {
@@ -326,14 +336,14 @@ fn update(_: ?*anyopaque, id: []const u8, options: tray.TrayIconOptions, snapsho
         lock.release();
         return error.NotFound;
     };
-    if (new_tooltip) |t| {
+    if (options.update_mask.tooltip) {
         old_tooltip = live.tooltip;
-        live.tooltip = t;
+        live.tooltip = new_tooltip;
         new_tooltip = null;
     }
-    if (new_title) |t| {
+    if (options.update_mask.title) {
         old_title = live.title;
-        live.title = t;
+        live.title = new_title;
         new_title = null;
     }
     if (new_menu) |m| {
@@ -416,6 +426,22 @@ pub fn menuFor(id: []const u8) ?*gtk.GtkWidget {
     defer lock.release();
     const entry = findLocked(id) orelse return null;
     return entry.menu;
+}
+
+/// Test helper: stored tooltip for `id`, if any.
+pub fn tooltipFor(id: []const u8) ?[]const u8 {
+    lock.acquire();
+    defer lock.release();
+    const entry = findLocked(id) orelse return null;
+    return entry.tooltip;
+}
+
+/// Test helper: stored title for `id`, if any.
+pub fn titleFor(id: []const u8) ?[]const u8 {
+    lock.acquire();
+    defer lock.release();
+    const entry = findLocked(id) orelse return null;
+    return entry.title;
 }
 
 pub fn resetForTesting() void {
@@ -539,4 +565,37 @@ test "gtk tray supports icon update, preserve, clear, clear_menu, and re-entrant
     gtk.g_signal_emit_by_name(@ptrCast(icon), "popup-menu", @as(gtk.guint, 3), @as(gtk.guint, 0));
     try testing.expectEqual(@as(usize, 1), Remover.count);
     try testing.expect(statusIconFor("main") == null);
+}
+
+test "gtk tray clears tooltip and title on masked null updates" {
+    if (!gtk.ensureInit()) return error.SkipZigTest;
+    resetForTesting();
+    defer resetForTesting();
+
+    const backend_ = backend();
+    try backend_.create("main", .{ .id = "main", .tooltip = "hello", .title = "world" }, null);
+    const icon = statusIconFor("main") orelse return error.NoStatusIcon;
+
+    try testing.expectEqualStrings("hello", tooltipFor("main").?);
+    try testing.expectEqualStrings("world", titleFor("main").?);
+    const raw_tip_before = gtk.gtk_status_icon_get_tooltip_text(icon);
+    try testing.expect(raw_tip_before != null);
+    defer if (raw_tip_before) |p| gtk.g_free(@ptrCast(p));
+    try testing.expectEqualStrings("hello", std.mem.span(raw_tip_before.?));
+    try testing.expectEqualStrings("world", std.mem.span(gtk.gtk_status_icon_get_title(icon).?));
+
+    try backend_.update("main", .{
+        .tooltip = null,
+        .title = null,
+        .update_mask = .{ .icon = false, .tooltip = true, .title = true, .menu_on_left_click = false, .menu = false },
+    }, null);
+    try testing.expect(tooltipFor("main") == null);
+    try testing.expect(titleFor("main") == null);
+
+    const raw_tip_after = gtk.gtk_status_icon_get_tooltip_text(icon);
+    if (raw_tip_after) |p| gtk.g_free(@ptrCast(p));
+    try testing.expect(raw_tip_after == null);
+    const raw_title_after = gtk.gtk_status_icon_get_title(icon);
+    try testing.expect(raw_title_after != null);
+    try testing.expectEqualStrings("", std.mem.span(raw_title_after.?));
 }

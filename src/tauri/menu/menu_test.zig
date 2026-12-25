@@ -476,3 +476,95 @@ test "scoped refresh skips detached menus, unrelated windows, and notifies tray 
     try testing.expectEqual(obs_before_b + 1, obs.count);
     try testing.expectEqual(win_b_root.rid, obs.last_rid);
 }
+
+test "set_as_app_menu and set_as_window_menu preserve previous menu when backend apply fails" {
+    const FailingBackend = struct {
+        fail_app: bool = false,
+        fail_window: bool = false,
+
+        const vtable = menu.Backend.VTable{
+            .apply_app_menu = applyApp,
+            .apply_window_menu = applyWindow,
+            .popup = popup,
+            .set_activator = setActivator,
+        };
+
+        fn backend(self: *@This()) menu.Backend {
+            return .{ .ctx = self, .vtable = &vtable };
+        }
+        fn applyApp(ctx: ?*anyopaque, _: menu.Snapshot) menu.MenuError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.fail_app) return error.Failed;
+        }
+        fn applyWindow(ctx: ?*anyopaque, _: ?[]const u8, _: menu.Snapshot) menu.MenuError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.fail_window) return error.Failed;
+        }
+        fn popup(_: ?*anyopaque, _: ?[]const u8, _: menu.Snapshot, _: ?menu.Position) menu.MenuError!void {}
+        fn setActivator(_: ?*anyopaque, _: menu.Activator) void {}
+    };
+
+    var f = try Fixture.create();
+    defer f.destroy();
+    var failing = FailingBackend{};
+    f.state.backend = failing.backend();
+
+    const app_a = try f.create_("{\"kind\":\"Menu\",\"options\":{\"id\":\"app-a\"}}");
+    defer testing.allocator.free(app_a.id);
+    const app_b = try f.create_("{\"kind\":\"Menu\",\"options\":{\"id\":\"app-b\"}}");
+    defer testing.allocator.free(app_b.id);
+    const win_a = try f.create_("{\"kind\":\"Menu\",\"options\":{\"id\":\"win-a\"}}");
+    defer testing.allocator.free(win_a.id);
+    const win_b = try f.create_("{\"kind\":\"Menu\",\"options\":{\"id\":\"win-b\"}}");
+    defer testing.allocator.free(win_b.id);
+
+    var ctx = rpc.Ctx.init(testing.io, f.arena.allocator());
+    try testing.expect((try Commands.set_as_app_menu(&ctx, &f.state, .{ .rid = app_a.rid })) == null);
+    try testing.expect((try Commands.set_as_window_menu(&ctx, &f.state, .{ .rid = win_a.rid, .window = "main" })) == null);
+    try testing.expectEqual(app_a.rid, f.state.app_menu.?.rid);
+    try testing.expectEqual(win_a.rid, f.state.window_menus.get("main").?.rid);
+
+    failing.fail_app = true;
+    failing.fail_window = true;
+    try testing.expectError(error.Failed, Commands.set_as_app_menu(&ctx, &f.state, .{ .rid = app_b.rid }));
+    try testing.expectEqual(app_a.rid, f.state.app_menu.?.rid);
+    try testing.expectEqualStrings("app-a", f.state.app_menu.?.id);
+
+    try testing.expectError(error.Failed, Commands.set_as_window_menu(&ctx, &f.state, .{ .rid = win_b.rid, .window = "main" }));
+    try testing.expectEqual(win_a.rid, f.state.window_menus.get("main").?.rid);
+    try testing.expectEqualStrings("win-a", f.state.window_menus.get("main").?.id);
+
+    try testing.expectError(error.Failed, Commands.set_as_window_menu(&ctx, &f.state, .{ .rid = win_b.rid, .window = "other" }));
+    try testing.expect(f.state.window_menus.get("other") == null);
+}
+
+test "set_as_app_menu and set_as_window_menu copy replaced menu id into scratch before close" {
+    var f = try Fixture.create();
+    defer f.destroy();
+
+    const app_a = try f.create_("{\"kind\":\"Menu\",\"options\":{\"id\":\"prev-app-menu\"}}");
+    defer testing.allocator.free(app_a.id);
+    const app_b = try f.create_("{\"kind\":\"Menu\",\"options\":{\"id\":\"next-app-menu\"}}");
+    defer testing.allocator.free(app_b.id);
+    const win_a = try f.create_("{\"kind\":\"Menu\",\"options\":{\"id\":\"prev-win-menu\"}}");
+    defer testing.allocator.free(win_a.id);
+    const win_b = try f.create_("{\"kind\":\"Menu\",\"options\":{\"id\":\"next-win-menu\"}}");
+    defer testing.allocator.free(win_b.id);
+
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    var ctx = rpc.Ctx.init(testing.io, scratch.allocator());
+
+    try testing.expect((try Commands.set_as_app_menu(&ctx, &f.state, .{ .rid = app_a.rid })) == null);
+    try testing.expect((try Commands.set_as_window_menu(&ctx, &f.state, .{ .rid = win_a.rid, .window = "main" })) == null);
+
+    const prev_app = (try Commands.set_as_app_menu(&ctx, &f.state, .{ .rid = app_b.rid })).?;
+    try f.resources.closeRid(prev_app[0]);
+    try testing.expectEqual(app_a.rid, prev_app[0]);
+    try testing.expectEqualStrings("prev-app-menu", prev_app[1]);
+
+    const prev_win = (try Commands.set_as_window_menu(&ctx, &f.state, .{ .rid = win_b.rid, .window = "main" })).?;
+    try f.resources.closeRid(prev_win[0]);
+    try testing.expectEqual(win_a.rid, prev_win[0]);
+    try testing.expectEqualStrings("prev-win-menu", prev_win[1]);
+}

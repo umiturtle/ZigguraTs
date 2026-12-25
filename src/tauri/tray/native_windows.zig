@@ -147,27 +147,11 @@ extern "user32" fn PostMessageW(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: L
 extern "user32" fn DestroyWindow(hwnd: HWND) callconv(CALL) BOOL;
 extern "user32" fn GetCursorPos(point: *POINT) callconv(CALL) BOOL;
 extern "user32" fn SetForegroundWindow(hwnd: HWND) callconv(CALL) BOOL;
-extern "user32" fn TrackPopupMenu(
-    hmenu: HMENU,
-    flags: UINT,
-    x: c_int,
-    y: c_int,
-    reserved: c_int,
-    hwnd: HWND,
-    rect: ?*const RECT,
-) callconv(CALL) BOOL;
+extern "user32" fn TrackPopupMenu(hmenu: HMENU, flags: UINT, x: c_int, y: c_int, reserved: c_int, hwnd: HWND, rect: ?*const RECT) callconv(CALL) BOOL;
 extern "user32" fn GetMenuItemCount(hmenu: HMENU) callconv(CALL) c_int;
 extern "user32" fn LoadImageW(instance: HINSTANCE, name: ?[*:0]const u16, kind: UINT, cx: c_int, cy: c_int, flags: UINT) callconv(CALL) ?*anyopaque;
 extern "user32" fn LoadIconW(instance: HINSTANCE, name: ?[*:0]const u16) callconv(CALL) ?*anyopaque;
-extern "user32" fn CreateIconFromResourceEx(
-    bits: [*]const u8,
-    size: DWORD,
-    is_icon: BOOL,
-    version: DWORD,
-    cx: c_int,
-    cy: c_int,
-    flags: UINT,
-) callconv(CALL) ?*anyopaque;
+extern "user32" fn CreateIconFromResourceEx(bits: [*]const u8, size: DWORD, is_icon: BOOL, version: DWORD, cx: c_int, cy: c_int, flags: UINT) callconv(CALL) ?*anyopaque;
 extern "user32" fn DestroyIcon(icon: ?*anyopaque) callconv(CALL) BOOL;
 extern "kernel32" fn GetModuleHandleW(name: ?[*:0]const u16) callconv(CALL) HINSTANCE;
 
@@ -184,6 +168,7 @@ const Entry = struct {
     visible: bool = true,
     shell: bool = false,
     tooltip: ?[]const u8 = null,
+    tooltip_from_title: bool = false,
     title: ?[]const u8 = null,
     menu_on_left_click: bool = false,
 
@@ -362,8 +347,9 @@ fn fill(entry: *const Entry, hwnd: HWND) NOTIFYICONDATAW {
     data.hWnd = hwnd;
     data.uID = entry.uid;
     data.uCallbackMessage = callback_message;
-    // Always include NIF_STATE so setVisible(true) explicitly clears NIS_HIDDEN.
-    data.uFlags = NIF_MESSAGE | NIF_STATE;
+    // Always include NIF_STATE and NIF_TIP so setVisible(true) clears NIS_HIDDEN
+    // and tooltip == null sends szTip[0] == 0 to clear Explorer's tooltip.
+    data.uFlags = NIF_MESSAGE | NIF_STATE | NIF_TIP;
     data.dwState = if (entry.visible) 0 else NIS_HIDDEN;
     data.dwStateMask = NIS_HIDDEN;
     if (entry.icon) |icon| {
@@ -371,7 +357,6 @@ fn fill(entry: *const Entry, hwnd: HWND) NOTIFYICONDATAW {
         data.hIcon = icon;
     }
     if (entry.tooltip) |tooltip| {
-        data.uFlags |= NIF_TIP;
         copyTip(&data.szTip, tooltip);
     }
     return data;
@@ -382,11 +367,22 @@ fn copyTip(dest: []u16, text: []const u8) void {
 }
 
 fn syncData(uid: u32, data: NOTIFYICONDATAW, was_shell: bool) void {
+    lock.acquire();
+    const still_live = findByUidLocked(uid) != null;
+    lock.release();
+    if (!still_live) return;
+
     const message: DWORD = if (was_shell) NIM_MODIFY else NIM_ADD;
     if (Shell_NotifyIconW(message, &data) != 0) {
+        var removed_in_flight = false;
         lock.acquire();
-        if (findByUidLocked(uid)) |live| live.shell = true;
+        if (findByUidLocked(uid)) |live| {
+            live.shell = true;
+        } else {
+            removed_in_flight = true;
+        }
         lock.release();
+        if (removed_in_flight) _ = Shell_NotifyIconW(NIM_DELETE, &data);
     }
 }
 
@@ -438,6 +434,8 @@ const Prepared = struct {
     tooltip: ?[]u8 = null,
     title: ?[]u8 = null,
     title_tip: ?[]u8 = null,
+    clear_tooltip: bool = false,
+    clear_title: bool = false,
     attached: ?menu_windows.Detached = null,
     clear_menu: bool = false,
     resolved_icon: ?ResolvedIcon = null,
@@ -452,6 +450,7 @@ const Prepared = struct {
                 _ = DestroyIcon(ic);
             };
         }
+        self.* = .{};
     }
 };
 
@@ -459,13 +458,21 @@ fn prepareOptions(options: tray.TrayIconOptions, snapshot: ?menu.Snapshot, is_cr
     var p: Prepared = .{};
     errdefer p.deinitUnused();
 
-    if ((is_create or options.update_mask.tooltip) and options.tooltip != null) {
-        p.tooltip = gpa.dupe(u8, options.tooltip.?) catch return error.OutOfMemory;
+    if (is_create or options.update_mask.tooltip) {
+        if (options.tooltip) |tip| {
+            p.tooltip = gpa.dupe(u8, tip) catch return error.OutOfMemory;
+        } else if (!is_create) {
+            p.clear_tooltip = true;
+        }
     }
-    if ((is_create or options.update_mask.title) and options.title != null) {
-        p.title = gpa.dupe(u8, options.title.?) catch return error.OutOfMemory;
-        if (options.tooltip == null) {
-            p.title_tip = gpa.dupe(u8, options.title.?) catch return error.OutOfMemory;
+    if (is_create or options.update_mask.title) {
+        if (options.title) |t| {
+            p.title = gpa.dupe(u8, t) catch return error.OutOfMemory;
+            if (options.tooltip == null) {
+                p.title_tip = gpa.dupe(u8, t) catch return error.OutOfMemory;
+            }
+        } else if (!is_create) {
+            p.clear_title = true;
         }
     }
     if (snapshot) |menu_snapshot| {
@@ -480,22 +487,42 @@ fn prepareOptions(options: tray.TrayIconOptions, snapshot: ?menu.Snapshot, is_cr
     return p;
 }
 
+fn stashTooltip(old: *Prepared, prev: ?[]const u8) void {
+    const t = prev orelse return;
+    if (old.tooltip) |already| gpa.free(already);
+    old.tooltip = @constCast(t);
+}
+
 fn commitPreparedLocked(entry: *Entry, options: tray.TrayIconOptions, p: *Prepared, is_create: bool) Prepared {
     var old: Prepared = .{};
     if (p.tooltip) |tip| {
-        old.tooltip = if (entry.tooltip) |t| @constCast(t) else null;
+        stashTooltip(&old, entry.tooltip);
         entry.tooltip = tip;
+        entry.tooltip_from_title = false;
         p.tooltip = null;
+    } else if (p.clear_tooltip) {
+        stashTooltip(&old, entry.tooltip);
+        entry.tooltip = null;
+        entry.tooltip_from_title = false;
     }
     if (p.title) |t| {
         old.title = if (entry.title) |prev| @constCast(prev) else null;
         entry.title = t;
         p.title = null;
+    } else if (p.clear_title) {
+        old.title = if (entry.title) |prev| @constCast(prev) else null;
+        entry.title = null;
+        if (entry.tooltip_from_title) {
+            stashTooltip(&old, entry.tooltip);
+            entry.tooltip = null;
+            entry.tooltip_from_title = false;
+        }
     }
     if (p.title_tip) |tip| {
-        if (is_create or entry.tooltip == null or options.update_mask.tooltip) {
-            old.tooltip = if (entry.tooltip) |t| @constCast(t) else null;
+        if (is_create or entry.tooltip == null or entry.tooltip_from_title) {
+            stashTooltip(&old, entry.tooltip);
             entry.tooltip = tip;
+            entry.tooltip_from_title = true;
             p.title_tip = null;
         }
     }
@@ -526,35 +553,44 @@ fn create(_: ?*anyopaque, id: []const u8, options: tray.TrayIconOptions, snapsho
     if (exists) return update(null, id, options, snapshot);
 
     const hwnd = try ensureMessageWindow();
-    var p = try prepareOptions(options, snapshot, true);
-    errdefer p.deinitUnused();
+    var duplicate = false;
+    var uid: u32 = 0;
+    var data: NOTIFYICONDATAW = undefined;
+    {
+        var p = try prepareOptions(options, snapshot, true);
+        errdefer p.deinitUnused();
 
-    var entry_owns_id = false;
-    const owned = gpa.dupe(u8, id) catch return error.OutOfMemory;
-    errdefer if (!entry_owns_id) gpa.free(owned);
-    const entry = gpa.create(Entry) catch return error.OutOfMemory;
+        var entry_owns_id = false;
+        const owned = gpa.dupe(u8, id) catch return error.OutOfMemory;
+        errdefer if (!entry_owns_id) gpa.free(owned);
+        const entry = gpa.create(Entry) catch return error.OutOfMemory;
 
-    lock.acquire();
-    if (findLocked(id) != null) {
-        lock.release();
-        gpa.destroy(entry);
-        gpa.free(owned);
-        p.deinitUnused();
-        return update(null, id, options, snapshot);
+        lock.acquire();
+        if (findLocked(id) != null) {
+            lock.release();
+            gpa.destroy(entry);
+            gpa.free(owned);
+            p.deinitUnused();
+            duplicate = true;
+        } else {
+            uid = next_uid;
+            next_uid += 1;
+            entry.* = .{ .id = owned, .uid = uid };
+            entry_owns_id = true;
+            var old = commitPreparedLocked(entry, options, &p, true);
+            entries.append(gpa, entry) catch {
+                lock.release();
+                entry.deinit();
+                old.deinitUnused();
+                return error.OutOfMemory;
+            };
+            data = fill(entry, hwnd);
+            lock.release();
+            old.deinitUnused();
+            p.deinitUnused();
+        }
     }
-    const uid = next_uid;
-    next_uid += 1;
-    entry.* = .{ .id = owned, .uid = uid };
-    entry_owns_id = true;
-    _ = commitPreparedLocked(entry, options, &p, true);
-    entries.append(gpa, entry) catch {
-        lock.release();
-        entry.deinit();
-        return error.OutOfMemory;
-    };
-    const data = fill(entry, hwnd);
-    lock.release();
-    p.deinitUnused();
+    if (duplicate) return update(null, id, options, snapshot);
 
     syncData(uid, data, false);
 }
@@ -680,6 +716,14 @@ pub fn tooltipFor(id: []const u8) ?[]const u8 {
     return entry.tooltip;
 }
 
+/// Current stored title for `id`, if any (tests / introspection).
+pub fn titleFor(id: []const u8) ?[]const u8 {
+    lock.acquire();
+    defer lock.release();
+    const entry = findLocked(id) orelse return null;
+    return entry.title;
+}
+
 pub fn menuItemCount(id: []const u8) ?c_int {
     lock.acquire();
     var retained: ?menu_windows.Detached = null;
@@ -721,30 +765,6 @@ pub fn resetForTesting() void {
 
 const testing = std.testing;
 
-const Recorder = struct {
-    var count: usize = 0;
-    var id_buf: [64]u8 = undefined;
-    var last_id: []const u8 = "";
-    var last_type: []const u8 = "";
-    var last_button: []const u8 = "";
-
-    fn reset() void {
-        count = 0;
-        last_id = "";
-        last_type = "";
-        last_button = "";
-    }
-
-    fn record(_: ?*anyopaque, event: tray.TrayEvent) void {
-        count += 1;
-        const n = @min(event.id.len, id_buf.len);
-        @memcpy(id_buf[0..n], event.id[0..n]);
-        last_id = id_buf[0..n];
-        last_type = event.type;
-        last_button = event.button orelse "";
-    }
-};
-
 test "win32 tray registers one icon per id and tracks visibility" {
     resetForTesting();
     defer resetForTesting();
@@ -772,6 +792,30 @@ test "win32 tray registers one icon per id and tracks visibility" {
 }
 
 test "win32 tray callback message reaches the emitter, with the menu attached" {
+    const Recorder = struct {
+        var count: usize = 0;
+        var id_buf: [64]u8 = undefined;
+        var last_id: []const u8 = "";
+        var last_type: []const u8 = "";
+        var last_button: []const u8 = "";
+
+        fn reset() void {
+            count = 0;
+            last_id = "";
+            last_type = "";
+            last_button = "";
+        }
+
+        fn record(_: ?*anyopaque, event: tray.TrayEvent) void {
+            count += 1;
+            const n = @min(event.id.len, id_buf.len);
+            @memcpy(id_buf[0..n], event.id[0..n]);
+            last_id = id_buf[0..n];
+            last_type = event.type;
+            last_button = event.button orelse "";
+        }
+    };
+
     resetForTesting();
     defer resetForTesting();
     Recorder.reset();
@@ -925,4 +969,50 @@ test "win32 tray allows re-entrant remove inside emitter callback without UAF" {
     _ = SendMessageW(hwnd, callback_message, uid, WM_RBUTTONUP);
     try testing.expectEqual(@as(usize, 1), Remover.fired);
     try testing.expect(uidFor("reent") == null);
+}
+
+test "win32 tray clears tooltip with NIF_TIP and clears fallback title_tip without touching explicit tooltip" {
+    resetForTesting();
+    defer resetForTesting();
+
+    const native = backend();
+    try native.create("fallback", .{ .id = "fallback", .title = "Title Tip" }, null);
+    try testing.expectEqualStrings("Title Tip", titleFor("fallback").?);
+    try testing.expectEqualStrings("Title Tip", tooltipFor("fallback").?);
+
+    // Clearing title also clears the title-derived fallback tooltip.
+    try native.update("fallback", .{
+        .title = null,
+        .update_mask = .{ .icon = false, .tooltip = false, .title = true, .menu_on_left_click = false, .menu = false },
+    }, null);
+    try testing.expect(titleFor("fallback") == null);
+    try testing.expect(tooltipFor("fallback") == null);
+
+    const hwnd = windowFor("fallback").?;
+    lock.acquire();
+    const cleared_data = fill(findLocked("fallback").?, hwnd);
+    lock.release();
+    try testing.expect(cleared_data.uFlags & NIF_TIP != 0);
+    try testing.expectEqual(@as(u16, 0), cleared_data.szTip[0]);
+
+    // Explicit tooltip survives set_title(null), then clears on set_tooltip(null).
+    try native.create("explicit", .{ .id = "explicit", .tooltip = "Tip", .title = "Title" }, null);
+    try native.update("explicit", .{
+        .title = null,
+        .update_mask = .{ .icon = false, .tooltip = false, .title = true, .menu_on_left_click = false, .menu = false },
+    }, null);
+    try testing.expect(titleFor("explicit") == null);
+    try testing.expectEqualStrings("Tip", tooltipFor("explicit").?);
+
+    try native.update("explicit", .{
+        .tooltip = null,
+        .update_mask = .{ .icon = false, .tooltip = true, .title = false, .menu_on_left_click = false, .menu = false },
+    }, null);
+    try testing.expect(tooltipFor("explicit") == null);
+
+    lock.acquire();
+    const tip_cleared_data = fill(findLocked("explicit").?, hwnd);
+    lock.release();
+    try testing.expect(tip_cleared_data.uFlags & NIF_TIP != 0);
+    try testing.expectEqual(@as(u16, 0), tip_cleared_data.szTip[0]);
 }

@@ -303,3 +303,61 @@ test "menu mutations trigger scoped tray refresh via observer and clear_menu set
     try testing.expect(f.mock.lastCall().?.clear_menu);
     try testing.expect(f.mock.lastCall().?.update_mask.menu);
 }
+
+test "Commands.new OOM sweep leaves no leaks or orphaned mock trays" {
+    const Channel = @import("../channel.zig").Channel;
+    for ([_]bool{ false, true }) |with_handler| {
+        const handler: ?Channel(TrayEvent) = if (with_handler) Channel(TrayEvent).init(99) else null;
+        var fail_index: usize = 0;
+        var saw_ok = false;
+        while (fail_index < 64) : (fail_index += 1) {
+            var fa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+            const alloc = fa.allocator();
+
+            var resources = ResourceTable.init(alloc, testing.io);
+            var menu_state = menu.MenuState.init(alloc, testing.io, &resources);
+            var mock = Mock.init(testing.allocator);
+            var tray_state = TrayState.init(alloc, testing.io, &resources, &menu_state).withBackend(mock.backend());
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer {
+                resources.deinit();
+                tray_state.deinit();
+                mock.deinit();
+                menu_state.deinit();
+                arena.deinit();
+            }
+            var ctx = rpc.Ctx.init(testing.io, arena.allocator());
+
+            const res = Commands.new(&ctx, &tray_state, .{
+                .options = .{
+                    .id = "oom-tray",
+                    .tooltip = "tip",
+                    .title = "title",
+                    .temp_dir_path = "/tmp/oom",
+                    .icon = .{ .image = .{ .path = "/tmp/i.png" } },
+                },
+                .handler = handler,
+            });
+            if (res) |_| {
+                saw_ok = true;
+                try testing.expectEqual(@as(usize, 1), tray_state.trays.count());
+                try testing.expectEqual(@as(usize, if (with_handler) 1 else 0), tray_state.channels.count());
+                try testing.expectEqual(@as(usize, 1), mock.calls.items.len);
+                try testing.expectEqual(Mock.CallKind.create, mock.calls.items[0].kind);
+                break;
+            } else |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                try testing.expectEqual(@as(usize, 0), tray_state.trays.count());
+                try testing.expectEqual(@as(usize, 0), tray_state.channels.count());
+                var created: usize = 0;
+                var removed: usize = 0;
+                for (mock.calls.items) |call| {
+                    if (call.kind == .create) created += 1;
+                    if (call.kind == .remove) removed += 1;
+                }
+                try testing.expectEqual(created, removed);
+            }
+        }
+        try testing.expect(saw_ok);
+    }
+}

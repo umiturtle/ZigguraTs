@@ -238,8 +238,12 @@ pub extern "c" fn gtk_status_icon_new_from_file(filename: [*:0]const u8) ?*GtkSt
 pub extern "c" fn gtk_status_icon_set_from_icon_name(icon: *GtkStatusIcon, name: [*:0]const u8) void;
 pub extern "c" fn gtk_status_icon_set_from_file(icon: *GtkStatusIcon, filename: [*:0]const u8) void;
 pub extern "c" fn gtk_status_icon_set_from_pixbuf(icon: *GtkStatusIcon, pixbuf: ?*anyopaque) void;
-pub extern "c" fn gtk_status_icon_set_tooltip_text(icon: *GtkStatusIcon, text: [*:0]const u8) void;
+pub extern "c" fn gtk_status_icon_set_tooltip_text(icon: *GtkStatusIcon, text: ?[*:0]const u8) void;
+/// Returns the status icon tooltip text (`transfer full` — caller frees with `g_free`).
+pub extern "c" fn gtk_status_icon_get_tooltip_text(icon: *GtkStatusIcon) ?[*:0]u8;
 pub extern "c" fn gtk_status_icon_set_title(icon: *GtkStatusIcon, title: [*:0]const u8) void;
+/// Returns the status icon title (`transfer none` — owned by GTK, do not free).
+pub extern "c" fn gtk_status_icon_get_title(icon: *GtkStatusIcon) ?[*:0]const u8;
 pub extern "c" fn gtk_status_icon_set_visible(icon: *GtkStatusIcon, visible: gboolean) void;
 pub extern "c" fn gtk_status_icon_get_visible(icon: *GtkStatusIcon) gboolean;
 
