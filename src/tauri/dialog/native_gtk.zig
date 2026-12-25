@@ -21,6 +21,11 @@ fn mapResponse(response: c_int) bool {
 fn addFilters(chooser: *gtk.GtkFileChooser, filters: []const dialog.DialogFilter, allocator: Allocator) Error!void {
     for (filters) |filter| {
         const gtk_filter = gtk.gtk_file_filter_new();
+        var attached = false;
+        defer if (!attached) {
+            _ = gtk.g_object_ref_sink(@ptrCast(gtk_filter));
+            gtk.g_object_unref(@ptrCast(gtk_filter));
+        };
         // The filter object is owned by the chooser once added (floating ref is consumed).
         const name_z = gtk.toZ(allocator, filter.name) catch return error.OutOfMemory;
         defer allocator.free(name_z);
@@ -35,6 +40,7 @@ fn addFilters(chooser: *gtk.GtkFileChooser, filters: []const dialog.DialogFilter
             gtk.gtk_file_filter_add_pattern(gtk_filter, pattern.ptr);
         }
         gtk.gtk_file_chooser_add_filter(chooser, gtk_filter);
+        attached = true;
     }
 }
 
@@ -97,7 +103,11 @@ fn consumeFilenames(allocator: Allocator, list: *gtk.GSList) Error![]const []con
     while (node) |n| : (node = nextOf(n)) {
         const data = dataOf(n) orelse continue;
         const raw: [*:0]const u8 = @ptrCast(data);
-        out.append(allocator, try allocator.dupe(u8, std.mem.span(raw))) catch return error.OutOfMemory;
+        const copy = allocator.dupe(u8, std.mem.span(raw)) catch return error.OutOfMemory;
+        out.append(allocator, copy) catch {
+            allocator.free(copy);
+            return error.OutOfMemory;
+        };
     }
     return out.toOwnedSlice(allocator) catch return error.OutOfMemory;
 }

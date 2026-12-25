@@ -56,8 +56,13 @@ pub const Commands = struct {
         const defaults = [_]Predefined{ .{ .Quit = {} }, .{ .About = null }, .{ .CloseWindow = {} } };
         for (defaults) |pre| {
             const child = try tree.createNode(state, ctx.scratch, .Predefined, .{ .item = pre }, callCtx(ctx));
+            state.mu.lockUncancelable(state.io);
+            root.children.append(state.allocator, child) catch {
+                state.mu.unlock(state.io);
+                return error.OutOfMemory;
+            };
             child.parent = root;
-            try root.children.append(state.allocator, child);
+            state.mu.unlock(state.io);
         }
         return .{ root.rid, root.id };
     }
@@ -101,16 +106,29 @@ pub const Commands = struct {
         const parent = try nodeOf(state, rid, kind);
         if (!parent.kind.isContainer()) return error.UnexpectedMenuKind;
 
+        state.mu.lockUncancelable(state.io);
         var at = start orelse parent.children.items.len;
-        if (at > parent.children.items.len) return error.NotFound;
+        const out_of_bounds = (at > parent.children.items.len);
+        state.mu.unlock(state.io);
+        if (out_of_bounds) return error.NotFound;
+
         for (specs) |spec| {
             const child = try tree.createChild(state, ctx.scratch, spec, callCtx(ctx));
-            if (child.parent != null) return error.UnexpectedMenuKind;
+            state.mu.lockUncancelable(state.io);
+            if (child.parent != null) {
+                state.mu.unlock(state.io);
+                return error.UnexpectedMenuKind;
+            }
+            const pos = @min(at, parent.children.items.len);
+            parent.children.insert(state.allocator, pos, child) catch {
+                state.mu.unlock(state.io);
+                return error.OutOfMemory;
+            };
             child.parent = parent;
-            parent.children.insert(state.allocator, at, child) catch return error.OutOfMemory;
-            at += 1;
+            state.mu.unlock(state.io);
+            at = pos + 1;
         }
-        try state.refresh(ctx.scratch);
+        try state.refreshNode(ctx.scratch, parent);
     }
 
     /// `remove` — detaches one child item, by rid.
@@ -122,14 +140,20 @@ pub const Commands = struct {
         const parent = try nodeOf(state, args.rid, args.kind);
         if (!parent.kind.isContainer()) return error.UnexpectedMenuKind;
         const target = state.lookup(args.item[0], args.item[1]) orelse return error.BadResourceId;
+
+        state.mu.lockUncancelable(state.io);
+        var removed = false;
         for (parent.children.items, 0..) |child, i| {
             if (child == target) {
                 _ = parent.children.orderedRemove(i);
                 target.parent = null;
-                return state.refresh(ctx.scratch);
+                removed = true;
+                break;
             }
         }
-        return error.NotFound;
+        state.mu.unlock(state.io);
+        if (!removed) return error.NotFound;
+        return state.refreshNode(ctx.scratch, parent);
     }
 
     /// `remove_at` — detaches the child at `position`; `null` when out of range.
@@ -141,11 +165,19 @@ pub const Commands = struct {
         const parent = try nodeOf(state, args.rid, args.kind);
         if (!parent.kind.isContainer()) return error.UnexpectedMenuKind;
         const at: usize = @intCast(args.position);
-        if (at >= parent.children.items.len) return null;
+
+        state.mu.lockUncancelable(state.io);
+        if (at >= parent.children.items.len) {
+            state.mu.unlock(state.io);
+            return null;
+        }
         const child = parent.children.orderedRemove(at);
         child.parent = null;
-        try state.refresh(ctx.scratch);
-        return .{ child.rid, child.id, child.kind };
+        const created: Created = .{ child.rid, child.id, child.kind };
+        state.mu.unlock(state.io);
+
+        try state.refreshNode(ctx.scratch, parent);
+        return created;
     }
 
     /// `items` — lists the direct children as `[rid, id, kind]` triples.
@@ -155,6 +187,8 @@ pub const Commands = struct {
     }) MenuError![]const Created {
         const parent = try nodeOf(state, args.rid, args.kind);
         if (!parent.kind.isContainer()) return error.UnexpectedMenuKind;
+        state.mu.lockUncancelable(state.io);
+        defer state.mu.unlock(state.io);
         const out = ctx.scratch.alloc(Created, parent.children.items.len) catch return error.OutOfMemory;
         for (parent.children.items, 0..) |child, i| out[i] = .{ child.rid, child.id, child.kind };
         return out;
@@ -169,6 +203,8 @@ pub const Commands = struct {
         _ = ctx;
         const parent = try nodeOf(state, args.rid, args.kind);
         if (!parent.kind.isContainer()) return error.UnexpectedMenuKind;
+        state.mu.lockUncancelable(state.io);
+        defer state.mu.unlock(state.io);
         for (parent.children.items) |child| {
             if (std.mem.eql(u8, child.id, args.id)) return .{ child.rid, child.id, child.kind };
         }
@@ -184,7 +220,7 @@ pub const Commands = struct {
     }) MenuError!void {
         const node = try nodeOf(state, args.rid, args.kind);
         const at = if (args.at.value) |value| Position.fromJsonValue(value) else null;
-        const entries = try tree.snapshotOf(ctx.scratch, node);
+        const entries = try state.snapshotNode(ctx.scratch, node);
         tree.syncActivator(state);
         return state.backend.popup(args.window, .{ .entries = entries }, at);
     }
@@ -192,12 +228,14 @@ pub const Commands = struct {
     /// `set_as_app_menu` — installs the menu as the app menu; returns the menu it replaced.
     pub fn set_as_app_menu(ctx: *rpc.Ctx, state: *MenuState, args: struct { rid: u53 }) MenuError!?struct { u53, []const u8 } {
         const node = state.lookup(args.rid, .Menu) orelse return error.BadResourceId;
-        // Upstream returns the menu that was replaced (`Option<(ResourceId, MenuId)>`), not the new
-        // one, so the frontend can restore it.
+        state.mu.lockUncancelable(state.io);
         const previous = state.app_menu;
         state.app_menu = node;
+        state.mu.unlock(state.io);
+
+        const entries = try state.snapshotNode(ctx.scratch, node);
         tree.syncActivator(state);
-        try state.backend.applyAppMenu(.{ .entries = try tree.snapshotOf(ctx.scratch, node) });
+        try state.backend.applyAppMenu(.{ .entries = entries });
         if (previous) |prev| return .{ prev.rid, prev.id };
         return null;
     }
@@ -209,37 +247,52 @@ pub const Commands = struct {
     }) MenuError!?struct { u53, []const u8 } {
         const node = state.lookup(args.rid, .Menu) orelse return error.BadResourceId;
         const label = args.window orelse "";
-        const previous = state.window_menus.get(label);
         const key = state.allocator.dupe(u8, label) catch return error.OutOfMemory;
-        errdefer state.allocator.free(key);
-        if (try state.window_menus.fetchPut(state.allocator, key, node)) |old| state.allocator.free(old.key);
+
+        state.mu.lockUncancelable(state.io);
+        const gop = state.window_menus.getOrPut(state.allocator, key) catch |err| {
+            state.mu.unlock(state.io);
+            state.allocator.free(key);
+            return err;
+        };
+        const previous: ?*Node = if (gop.found_existing) gop.value_ptr.* else null;
+        gop.value_ptr.* = node;
+        state.mu.unlock(state.io);
+        if (gop.found_existing) state.allocator.free(key);
+
+        const entries = try state.snapshotNode(ctx.scratch, node);
         tree.syncActivator(state);
-        try state.backend.applyWindowMenu(args.window, .{ .entries = try tree.snapshotOf(ctx.scratch, node) });
+        try state.backend.applyWindowMenu(args.window, .{ .entries = entries });
         if (previous) |prev| return .{ prev.rid, prev.id };
         return null;
     }
 
     /// `text` — the item's current label.
     pub fn text(ctx: *rpc.Ctx, state: *MenuState, args: struct { rid: u53, kind: ItemKind }) MenuError![]const u8 {
-        _ = ctx;
-        return (try nodeOf(state, args.rid, args.kind)).text;
+        const node = try nodeOf(state, args.rid, args.kind);
+        state.mu.lockUncancelable(state.io);
+        defer state.mu.unlock(state.io);
+        return ctx.scratch.dupe(u8, node.text) catch return error.OutOfMemory;
     }
 
-    /// `set_text` — replaces the label and re-applies the menus.
+    /// `set_text` — replaces the label and re-applies menus referencing this node's tree.
     pub fn set_text(ctx: *rpc.Ctx, state: *MenuState, args: struct {
         rid: u53,
         kind: ItemKind,
         text: []const u8,
     }) MenuError!void {
         const node = try nodeOf(state, args.rid, args.kind);
-        node.text = tree.adopt(node, args.text) catch return error.OutOfMemory;
-        try state.refresh(ctx.scratch);
+        node.setText(args.text) catch return error.OutOfMemory;
+        try state.refreshNode(ctx.scratch, node);
     }
 
     /// `is_enabled` — whether the item can currently be activated.
     pub fn is_enabled(ctx: *rpc.Ctx, state: *MenuState, args: struct { rid: u53, kind: ItemKind }) MenuError!bool {
         _ = ctx;
-        return (try nodeOf(state, args.rid, args.kind)).enabled;
+        const node = try nodeOf(state, args.rid, args.kind);
+        state.mu.lockUncancelable(state.io);
+        defer state.mu.unlock(state.io);
+        return node.enabled;
     }
 
     /// `set_enabled` — greys the item out (or re-enables it).
@@ -249,8 +302,10 @@ pub const Commands = struct {
         enabled: bool,
     }) MenuError!void {
         const node = try nodeOf(state, args.rid, args.kind);
+        state.mu.lockUncancelable(state.io);
         node.enabled = args.enabled;
-        try state.refresh(ctx.scratch);
+        state.mu.unlock(state.io);
+        try state.refreshNode(ctx.scratch, node);
     }
 
     /// `set_accelerator` — parses and installs a shortcut, or clears it with `null`.
@@ -260,11 +315,14 @@ pub const Commands = struct {
         accelerator: ?[]const u8 = null,
     }) MenuError!void {
         const node = try nodeOf(state, args.rid, args.kind);
-        node.accelerator = if (args.accelerator) |raw| (Accelerator.parse(raw) catch |err| switch (err) {
+        const parsed: ?Accelerator = if (args.accelerator) |raw| (Accelerator.parse(raw) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidAccelerator => return error.InvalidAccelerator,
         }) else null;
-        try state.refresh(ctx.scratch);
+        state.mu.lockUncancelable(state.io);
+        node.accelerator = parsed;
+        state.mu.unlock(state.io);
+        try state.refreshNode(ctx.scratch, node);
     }
 
     /// macOS-only upstream; a documented no-op everywhere else (returns success like upstream does).
@@ -286,6 +344,8 @@ pub const Commands = struct {
         _ = ctx;
         const node = state.resources.getPtr(Node, args.rid) catch return error.BadResourceId;
         if (node.state != state) return error.BadResourceId;
+        state.mu.lockUncancelable(state.io);
+        defer state.mu.unlock(state.io);
         return node.checked;
     }
 
@@ -293,8 +353,10 @@ pub const Commands = struct {
     pub fn set_checked(ctx: *rpc.Ctx, state: *MenuState, args: struct { rid: u53, checked: bool }) MenuError!void {
         const node = state.resources.getPtr(Node, args.rid) catch return error.BadResourceId;
         if (node.state != state) return error.BadResourceId;
+        state.mu.lockUncancelable(state.io);
         node.checked = args.checked;
-        try state.refresh(ctx.scratch);
+        state.mu.unlock(state.io);
+        try state.refreshNode(ctx.scratch, node);
     }
 
     /// `set_icon` — replaces the item's icon, or clears it.
@@ -304,7 +366,8 @@ pub const Commands = struct {
         icon: JsonArg = .{},
     }) MenuError!void {
         const node = try nodeOf(state, args.rid, args.kind);
-        node.icon = if (args.icon.value) |value| Icon.fromValue(value) else null;
-        try state.refresh(ctx.scratch);
+        const next_icon = if (args.icon.value) |value| Icon.fromValue(value) else null;
+        node.setIcon(next_icon) catch return error.OutOfMemory;
+        try state.refreshNode(ctx.scratch, node);
     }
 };

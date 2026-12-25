@@ -332,14 +332,9 @@ pub fn labelFor(allocator: Allocator, text: []const u8, platform: Platform) Allo
 /// `NSF1FunctionKey` = `U+F704`, …).
 pub fn macosKeyEquivalent(acc: accelerator.Accelerator) []const u8 {
     return switch (acc.key) {
-        .char => |ch| blk: {
-            const lower = if (std.ascii.isUpper(ch)) std.ascii.toLower(ch) else ch;
-            // `&`/`+` would need UTF-8 escaping? No: every accepted `char` is ASCII, and
-            // `single(&buf)` below only reads one byte.
-            break :blk single(&char_buf, lower);
-        },
-        .function => |n| if (n >= 1 and n <= 35) unicodeKey(0xF704 + @as(u21, n - 1)) else "",
-        .numpad => |n| if (n <= 9) single(&char_buf, '0' + n) else "",
+        .char => |ch| asciiByte(if (std.ascii.isUpper(ch)) std.ascii.toLower(ch) else ch),
+        .function => |n| if (n >= 1 and n <= macos_f_keys.len) macos_f_keys[n - 1] else "",
+        .numpad => |n| if (n <= 9) asciiByte('0' + n) else "",
         .named => |named| switch (named) {
             .backspace => "\x08",
             .enter => "\r",
@@ -347,17 +342,17 @@ pub fn macosKeyEquivalent(acc: accelerator.Accelerator) []const u8 {
             .tab => "\t",
             .delete => "\x7f",
             .escape => "\x1b",
-            .end => unicodeKey(0xF72B),
-            .home => unicodeKey(0xF729),
-            .insert => unicodeKey(0xF727),
-            .page_down => unicodeKey(0xF72D),
-            .page_up => unicodeKey(0xF72C),
-            .print_screen => unicodeKey(0xF72E),
-            .scroll_lock => unicodeKey(0xF72F),
-            .arrow_up => unicodeKey(0xF700),
-            .arrow_down => unicodeKey(0xF701),
-            .arrow_left => unicodeKey(0xF702),
-            .arrow_right => unicodeKey(0xF703),
+            .end => "\u{F72B}",
+            .home => "\u{F729}",
+            .insert => "\u{F727}",
+            .page_down => "\u{F72D}",
+            .page_up => "\u{F72C}",
+            .print_screen => "\u{F72E}",
+            .scroll_lock => "\u{F72F}",
+            .arrow_up => "\u{F700}",
+            .arrow_down => "\u{F701}",
+            .arrow_left => "\u{F702}",
+            .arrow_right => "\u{F703}",
             .numpad_add => "+",
             .numpad_subtract => "-",
             .numpad_multiply => "*",
@@ -371,22 +366,25 @@ pub fn macosKeyEquivalent(acc: accelerator.Accelerator) []const u8 {
     };
 }
 
-/// Scratch space for the single-byte results above. `macosKeyEquivalent` returns a slice into
-/// this buffer, so callers must use it before calling again (the wire copies it immediately).
-var char_buf: [1]u8 = undefined;
+/// Immutable single-byte ASCII table in `.rodata` so key lookups never alias or race.
+const ascii_table: [128]u8 = blk: {
+    var table: [128]u8 = undefined;
+    for (&table, 0..) |*slot, i| slot.* = @intCast(i);
+    break :blk table;
+};
 
-fn single(buf: *[1]u8, ch: u8) []const u8 {
-    buf[0] = ch;
-    return buf[0..1];
+fn asciiByte(ch: u8) []const u8 {
+    if (ch >= ascii_table.len) return "";
+    return ascii_table[ch .. ch + 1];
 }
 
-/// UTF-8 encoding of a Cocoa private-use function-key code point (`U+F700..U+F8FF`).
-fn unicodeKey(codepoint: u21) []const u8 {
-    const n: usize = std.unicode.utf8Encode(codepoint, &func_buf) catch return "";
-    return func_buf[0..n];
-}
-
-var func_buf: [4]u8 = undefined;
+/// UTF-8 encodings for `NSF1FunctionKey` (`U+F704`) through `NSF35FunctionKey` (`U+F726`).
+const macos_f_keys: [35][]const u8 = blk: {
+    @setEvalBranchQuota(10_000);
+    var keys: [35][]const u8 = undefined;
+    for (&keys, 0..) |*slot, i| slot.* = std.fmt.comptimePrint("{u}", .{@as(u21, 0xF704 + i)});
+    break :blk keys;
+};
 
 // ============================================================================
 // Win32 accelerator text
@@ -423,9 +421,7 @@ const numpad_names: [10][]const u8 = blk: {
 
 fn keyName(key: accelerator.Key) []const u8 {
     return switch (key) {
-        .char => |ch| blk: {
-            break :blk single(&char_buf, if (std.ascii.isUpper(ch)) ch else std.ascii.toUpper(ch));
-        },
+        .char => |ch| asciiByte(if (std.ascii.isUpper(ch)) ch else std.ascii.toUpper(ch)),
         .function => |n| if (n >= 1 and n <= function_names.len) function_names[n - 1] else "",
         .numpad => |n| if (n <= 9) numpad_names[n] else "",
         .named => |named| switch (named) {
@@ -641,4 +637,65 @@ test "wire deinit frees everything" {
     };
     var wire = try build(testing.allocator, .{ .entries = &entries }, .macos);
     wire.deinit();
+}
+
+test "macosKeyEquivalent, acceleratorText and build are safe and non-aliasing across threads" {
+    const Worker = struct {
+        fn run(letter: []const u8, expected_win: []const u8, expected_key: []const u8, f_acc: []const u8, expected_f: []const u8, failed: *std.atomic.Value(bool)) void {
+            const acc = accelerator.Accelerator.parse(letter) catch {
+                failed.store(true, .release);
+                return;
+            };
+            const fn_acc = accelerator.Accelerator.parse(f_acc) catch {
+                failed.store(true, .release);
+                return;
+            };
+            const key_slice = macosKeyEquivalent(acc);
+            const f_slice = macosKeyEquivalent(fn_acc);
+            const entries = [_]menu.Entry{
+                .{ .kind = .item, .id = "k", .text = "Key", .depth = 0, .accelerator = acc },
+                .{ .kind = .item, .id = "f", .text = "Fn", .depth = 0, .accelerator = fn_acc },
+            };
+            for (0..256) |_| {
+                if (!std.mem.eql(u8, key_slice, expected_key) or !std.mem.eql(u8, f_slice, expected_f)) {
+                    failed.store(true, .release);
+                    return;
+                }
+                const win_text = acceleratorText(std.heap.page_allocator, acc) catch {
+                    failed.store(true, .release);
+                    return;
+                };
+                defer std.heap.page_allocator.free(win_text);
+                if (!std.mem.eql(u8, win_text, expected_win)) {
+                    failed.store(true, .release);
+                    return;
+                }
+                var wire = build(std.heap.page_allocator, .{ .entries = &entries }, .macos) catch {
+                    failed.store(true, .release);
+                    return;
+                };
+                defer wire.deinit();
+                if (!std.mem.eql(u8, std.mem.span(wire.entries[0].key_equivalent.?), expected_key) or
+                    !std.mem.eql(u8, std.mem.span(wire.entries[1].key_equivalent.?), expected_f))
+                {
+                    failed.store(true, .release);
+                    return;
+                }
+            }
+        }
+    };
+
+    var failed = std.atomic.Value(bool).init(false);
+    const specs = [_]struct { acc: []const u8, win: []const u8, key: []const u8, f_acc: []const u8, f_key: []const u8 }{
+        .{ .acc = "CmdOrCtrl+A", .win = "Ctrl+A", .key = "a", .f_acc = "F1", .f_key = "\u{F704}" },
+        .{ .acc = "CmdOrCtrl+B", .win = "Ctrl+B", .key = "b", .f_acc = "F5", .f_key = "\u{F708}" },
+        .{ .acc = "CmdOrCtrl+C", .win = "Ctrl+C", .key = "c", .f_acc = "F12", .f_key = "\u{F70F}" },
+        .{ .acc = "CmdOrCtrl+Numpad7", .win = "Ctrl+Num7", .key = "7", .f_acc = "F24", .f_key = "\u{F71B}" },
+    };
+    var threads: [specs.len]std.Thread = undefined;
+    for (specs, 0..) |s, i| {
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{ s.acc, s.win, s.key, s.f_acc, s.f_key, &failed });
+    }
+    for (threads) |t| t.join();
+    try testing.expect(!failed.load(.acquire));
 }

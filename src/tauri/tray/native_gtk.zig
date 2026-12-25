@@ -19,46 +19,110 @@ const cstr = @import("../native_cstr.zig");
 const menu_gtk = @import("../menu/native_gtk.zig");
 
 const Error = tray.TrayError;
-const gpa = std.heap.page_allocator;
+const gpa = std.heap.c_allocator;
 
 const Entry = struct {
-    id: []const u8, // owned
+    uid: usize,
+    id: []const u8,
     icon: ?*gtk.GtkStatusIcon = null,
     menu: ?*gtk.GtkWidget = null,
     visible: bool = true,
-    tooltip: ?[]const u8 = null, // owned
-    title: ?[]const u8 = null, // owned
+    tooltip: ?[]const u8 = null,
+    title: ?[]const u8 = null,
 };
 
-/// One heap allocation per tray, so the `*Entry` handed to GTK signal handlers stays valid when
-/// the registry grows.
+var lock: cstr.SpinLock = .{};
+var next_uid: usize = 1;
 var icons: std.ArrayListUnmanaged(*Entry) = .empty;
 var emitter: tray.Emitter = .{};
 
-fn find(id: []const u8) ?*Entry {
+fn findLocked(id: []const u8) ?*Entry {
     for (icons.items) |entry| {
         if (std.mem.eql(u8, entry.id, id)) return entry;
     }
     return null;
 }
 
+fn findByUidLocked(uid: usize) ?*Entry {
+    for (icons.items) |entry| {
+        if (entry.uid == uid) return entry;
+    }
+    return null;
+}
+
+fn copyId(id: []const u8, buf: *[128]u8, heap_out: *?[]u8) ?[]const u8 {
+    if (id.len <= buf.len) {
+        @memcpy(buf[0..id.len], id);
+        return buf[0..id.len];
+    }
+    const duped = gpa.dupe(u8, id) catch return null;
+    heap_out.* = duped;
+    return duped;
+}
+
 fn onActivate(_: ?*gtk.GtkStatusIcon, user_data: ?*anyopaque) callconv(.c) void {
-    const entry: *Entry = @ptrCast(@alignCast(user_data orelse return));
-    emitter.emit(emitter.ctx, tray.TrayEvent.click(entry.id, 0, 0, "Left", "Up"));
+    const uid = @intFromPtr(user_data);
+    if (uid == 0) return;
+    var id_buf: [128]u8 = undefined;
+    var heap_id: ?[]u8 = null;
+    defer if (heap_id) |h| gpa.free(h);
+
+    lock.acquire();
+    const entry = findByUidLocked(uid) orelse {
+        lock.release();
+        return;
+    };
+    const id_copy = copyId(entry.id, &id_buf, &heap_id) orelse {
+        lock.release();
+        return;
+    };
+    const em = emitter;
+    lock.release();
+
+    em.emit(em.ctx, tray.TrayEvent.click(id_copy, 0, 0, "Left", "Up"));
 }
 
 fn onPopupMenu(icon: ?*gtk.GtkStatusIcon, button: gtk.guint, activate_time: gtk.guint, user_data: ?*anyopaque) callconv(.c) void {
+    _ = icon;
     _ = button;
     _ = activate_time;
-    const entry: *Entry = @ptrCast(@alignCast(user_data orelse return));
+    const uid = @intFromPtr(user_data);
+    if (uid == 0) return;
+    var id_buf: [128]u8 = undefined;
+    var heap_id: ?[]u8 = null;
+    defer if (heap_id) |h| gpa.free(h);
+
+    lock.acquire();
+    const entry = findByUidLocked(uid) orelse {
+        lock.release();
+        return;
+    };
+    const id_copy = copyId(entry.id, &id_buf, &heap_id) orelse {
+        lock.release();
+        return;
+    };
+    const em = emitter;
+    lock.release();
+
     // Report the click first (upstream sends `Click` for the right button too) …
-    emitter.emit(emitter.ctx, tray.TrayEvent.click(entry.id, 0, 0, "Right", "Up"));
-    // … then show the menu, if any.
-    if (entry.menu) |popup_menu| {
-        gtk.gtk_widget_show_all(popup_menu);
-        gtk.gtk_menu_popup_at_pointer(@ptrCast(popup_menu), null);
+    em.emit(em.ctx, tray.TrayEvent.click(id_copy, 0, 0, "Right", "Up"));
+
+    // … then re-lookup in case the emitter removed this tray, and hold a ref across popup.
+    lock.acquire();
+    const popup_menu: ?*gtk.GtkWidget = if (findByUidLocked(uid)) |live| blk: {
+        if (live.menu) |pm| {
+            _ = gtk.g_object_ref(@ptrCast(pm));
+            break :blk pm;
+        }
+        break :blk null;
+    } else null;
+    lock.release();
+
+    if (popup_menu) |pm| {
+        defer gtk.g_object_unref(@ptrCast(pm));
+        gtk.gtk_widget_show_all(pm);
+        gtk.gtk_menu_popup_at_pointer(@ptrCast(pm), null);
     }
-    _ = icon;
 }
 
 /// `Icon.native` → a freedesktop icon name; a `JsImage` path is used verbatim.
@@ -100,35 +164,51 @@ fn createIcon(options: tray.TrayIconOptions) Error!?*gtk.GtkStatusIcon {
                     defer gpa.free(z);
                     if (gtk.gtk_status_icon_new_from_file(z)) |status_icon| return status_icon;
                 },
-                // Raw bytes / `plugin:resources` icons need a PNG decode step that lives in
-                // `zts_webview`; the tray falls back to the platform placeholder icon instead.
                 .bytes, .resource => {},
             },
         }
     }
-    // Do not fall back to a named theme icon ("image-missing"): a minimal sysroot / CI image
-    // without the Adwaita icon cache makes GTK abort inside `ensure_surface_for_gicon`. An empty
-    // status icon is invisible but never crashes; the app can set an icon later.
     return gtk.gtk_status_icon_new();
 }
 
-fn freeEntry(entry: *Entry) void {
+fn updateStatusIcon(icon: *gtk.GtkStatusIcon, maybe_icon: ?menu.Icon, clear_icon: bool) Error!void {
+    if (maybe_icon) |spec| {
+        switch (spec) {
+            .native => |native| {
+                if (iconName(.{ .native = native })) |name| {
+                    const z = cstr.allocZ(gpa, name) catch return error.OutOfMemory;
+                    defer gpa.free(z);
+                    gtk.gtk_status_icon_set_from_icon_name(icon, z.ptr);
+                }
+            },
+            .image => |image| switch (image) {
+                .path => |path| {
+                    if (path.len == 0) {
+                        gtk.gtk_status_icon_set_from_pixbuf(icon, null);
+                        return;
+                    }
+                    const z = cstr.allocZ(gpa, path) catch return error.OutOfMemory;
+                    defer gpa.free(z);
+                    gtk.gtk_status_icon_set_from_file(icon, z.ptr);
+                },
+                .bytes, .resource => {},
+            },
+        }
+        return;
+    }
+    if (clear_icon) gtk.gtk_status_icon_set_from_pixbuf(icon, null);
+}
+
+fn destroyEntry(entry: *Entry) void {
+    if (entry.icon) |icon| gtk.g_object_unref(@ptrCast(icon));
+    if (entry.menu) |popup_menu| menu_gtk.destroyContextMenu(popup_menu);
     gpa.free(entry.id);
     if (entry.tooltip) |t| gpa.free(t);
     if (entry.title) |t| gpa.free(t);
-}
-
-/// Releases every native object owned by `entry`, then the entry itself.
-fn destroyEntry(entry: *Entry) void {
-    if (entry.icon) |icon| gtk.g_object_unref(@ptrCast(icon));
-    if (entry.menu) |popup_menu| gtk.gtk_widget_destroy(popup_menu);
-    freeEntry(entry);
     gpa.destroy(entry);
 }
 
 fn buildMenu(snapshot: menu.Snapshot) Error!*gtk.GtkWidget {
-    // The menu builder has its own (larger) error set; anything it rejects here is a defective
-    // menu definition, which the tray surfaces as a generic backend failure.
     return menu_gtk.buildContextMenu(snapshot.entries) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Unavailable => error.Unavailable,
@@ -136,85 +216,178 @@ fn buildMenu(snapshot: menu.Snapshot) Error!*gtk.GtkWidget {
     };
 }
 
-fn apply(entry: *Entry, options: tray.TrayIconOptions, snapshot: ?menu.Snapshot) Error!void {
-    const icon = entry.icon orelse (try createIcon(options)) orelse return error.Unavailable;
-    entry.icon = icon;
-
-    // Allocate the replacement before releasing the old value. Freeing first and then returning
-    // an error leaves a dangling pointer in the entry, which `destroyEntry` would free twice.
-    if (options.tooltip) |tooltip| {
-        const copy = gpa.dupe(u8, tooltip) catch return error.OutOfMemory;
-        if (entry.tooltip) |old| gpa.free(old);
-        entry.tooltip = copy;
-        const z = cstr.allocZ(gpa, tooltip) catch return error.OutOfMemory;
+fn applyWidgetProps(icon: *gtk.GtkStatusIcon, options: tray.TrayIconOptions, is_create: bool, visible: bool) Error!void {
+    if (!is_create and options.update_mask.icon) {
+        try updateStatusIcon(icon, options.icon, options.clear_icon);
+    }
+    if ((is_create or options.update_mask.tooltip) and options.tooltip != null) {
+        const z = cstr.allocZ(gpa, options.tooltip.?) catch return error.OutOfMemory;
         defer gpa.free(z);
         gtk.gtk_status_icon_set_tooltip_text(icon, z);
     }
-    if (options.title) |title| {
-        const copy = gpa.dupe(u8, title) catch return error.OutOfMemory;
-        if (entry.title) |old| gpa.free(old);
-        entry.title = copy;
-        const z = cstr.allocZ(gpa, title) catch return error.OutOfMemory;
+    if ((is_create or options.update_mask.title) and options.title != null) {
+        const z = cstr.allocZ(gpa, options.title.?) catch return error.OutOfMemory;
         defer gpa.free(z);
         gtk.gtk_status_icon_set_title(icon, z);
     }
-    if (snapshot) |menu_snapshot| {
-        const next = try buildMenu(menu_snapshot);
-        if (entry.menu) |old| gtk.gtk_widget_destroy(old);
-        entry.menu = next;
-    }
-    gtk.gtk_status_icon_set_visible(icon, @intFromBool(entry.visible));
+    gtk.gtk_status_icon_set_visible(icon, @intFromBool(visible));
 }
 
 fn create(_: ?*anyopaque, id: []const u8, options: tray.TrayIconOptions, snapshot: ?menu.Snapshot) Error!void {
     if (!gtk.ensureInit()) return error.Unavailable;
-    if (find(id) != null) return update(null, id, options, snapshot);
+    lock.acquire();
+    const exists = findLocked(id) != null;
+    lock.release();
+    if (exists) return update(null, id, options, snapshot);
 
     const owned = gpa.dupe(u8, id) catch return error.OutOfMemory;
     errdefer gpa.free(owned);
     const entry = gpa.create(Entry) catch return error.OutOfMemory;
-    entry.* = .{ .id = owned };
-    // Publish the entry only after `apply` succeeded; an `errdefer` that frees it while the
-    // global registry still points at it is a use-after-free (the old code did exactly that).
-    errdefer {
+    var entry_owned = true;
+    errdefer if (entry_owned) {
         if (entry.icon) |icon| gtk.g_object_unref(@ptrCast(icon));
-        if (entry.menu) |popup_menu| gtk.gtk_widget_destroy(popup_menu);
+        if (entry.menu) |popup_menu| menu_gtk.destroyContextMenu(popup_menu);
+        if (entry.tooltip) |t| gpa.free(t);
+        if (entry.title) |t| gpa.free(t);
         gpa.destroy(entry);
-    }
+    };
+
+    lock.acquire();
+    const uid = next_uid;
+    next_uid += 1;
+    lock.release();
+
+    entry.* = .{ .uid = uid, .id = owned };
+    if (options.tooltip) |tooltip| entry.tooltip = gpa.dupe(u8, tooltip) catch return error.OutOfMemory;
+    if (options.title) |title| entry.title = gpa.dupe(u8, title) catch return error.OutOfMemory;
+    if (snapshot) |menu_snapshot| entry.menu = try buildMenu(menu_snapshot);
 
     const icon = (try createIcon(options)) orelse return error.Unavailable;
     entry.icon = icon;
-    _ = gtk.g_signal_connect_data(@ptrCast(icon), "activate", @ptrCast(&onActivate), @ptrCast(entry), null, 0);
-    _ = gtk.g_signal_connect_data(@ptrCast(icon), "popup-menu", @ptrCast(&onPopupMenu), @ptrCast(entry), null, 0);
-    try apply(entry, options, snapshot);
-    icons.append(gpa, entry) catch return error.OutOfMemory;
+    try applyWidgetProps(icon, options, true, entry.visible);
+    _ = gtk.g_signal_connect_data(@ptrCast(icon), "activate", @ptrCast(&onActivate), @ptrFromInt(uid), null, 0);
+    _ = gtk.g_signal_connect_data(@ptrCast(icon), "popup-menu", @ptrCast(&onPopupMenu), @ptrFromInt(uid), null, 0);
+
+    lock.acquire();
+    if (findLocked(id) != null) {
+        lock.release();
+        entry_owned = false;
+        destroyEntry(entry);
+        return update(null, id, options, snapshot);
+    }
+    icons.append(gpa, entry) catch {
+        lock.release();
+        return error.OutOfMemory;
+    };
+    entry_owned = false;
+    lock.release();
 }
 
 fn update(_: ?*anyopaque, id: []const u8, options: tray.TrayIconOptions, snapshot: ?menu.Snapshot) Error!void {
     if (!gtk.ensureInit()) return error.Unavailable;
-    const entry = find(id) orelse return error.NotFound;
-    try apply(entry, options, snapshot);
+    lock.acquire();
+    const found = findLocked(id) orelse {
+        lock.release();
+        return error.NotFound;
+    };
+    const uid = found.uid;
+    const icon = found.icon orelse {
+        lock.release();
+        return error.Unavailable;
+    };
+    _ = gtk.g_object_ref(@ptrCast(icon));
+    lock.release();
+    defer gtk.g_object_unref(@ptrCast(icon));
+
+    var new_tooltip: ?[]u8 = null;
+    errdefer if (new_tooltip) |t| gpa.free(t);
+    var new_title: ?[]u8 = null;
+    errdefer if (new_title) |t| gpa.free(t);
+    var new_menu: ?*gtk.GtkWidget = null;
+    errdefer if (new_menu) |m| menu_gtk.destroyContextMenu(m);
+
+    if (options.update_mask.tooltip) {
+        if (options.tooltip) |t| new_tooltip = gpa.dupe(u8, t) catch return error.OutOfMemory;
+    }
+    if (options.update_mask.title) {
+        if (options.title) |t| new_title = gpa.dupe(u8, t) catch return error.OutOfMemory;
+    }
+    const want_clear_menu = snapshot == null and options.update_mask.menu and options.clear_menu;
+    if (snapshot) |menu_snapshot| {
+        if (options.update_mask.menu) new_menu = try buildMenu(menu_snapshot);
+    }
+
+    var old_tooltip: ?[]const u8 = null;
+    var old_title: ?[]const u8 = null;
+    var old_menu: ?*gtk.GtkWidget = null;
+
+    lock.acquire();
+    const live = findByUidLocked(uid) orelse {
+        lock.release();
+        return error.NotFound;
+    };
+    if (new_tooltip) |t| {
+        old_tooltip = live.tooltip;
+        live.tooltip = t;
+        new_tooltip = null;
+    }
+    if (new_title) |t| {
+        old_title = live.title;
+        live.title = t;
+        new_title = null;
+    }
+    if (new_menu) |m| {
+        old_menu = live.menu;
+        live.menu = m;
+        new_menu = null;
+    } else if (want_clear_menu) {
+        old_menu = live.menu;
+        live.menu = null;
+    }
+    const visible = live.visible;
+    lock.release();
+
+    if (old_tooltip) |t| gpa.free(t);
+    if (old_title) |t| gpa.free(t);
+    if (old_menu) |m| menu_gtk.destroyContextMenu(m);
+
+    try applyWidgetProps(icon, options, false, visible);
 }
 
 fn remove(_: ?*anyopaque, id: []const u8) Error!void {
     if (!gtk.ensureInit()) return error.Unavailable;
+    var removed: ?*Entry = null;
+    lock.acquire();
     for (icons.items, 0..) |entry, i| {
         if (!std.mem.eql(u8, entry.id, id)) continue;
-        destroyEntry(entry);
-        _ = icons.orderedRemove(i);
-        return;
+        removed = icons.orderedRemove(i);
+        break;
     }
+    lock.release();
+    if (removed) |entry| destroyEntry(entry);
 }
 
 fn setVisible(_: ?*anyopaque, id: []const u8, visible: bool) Error!void {
     if (!gtk.ensureInit()) return error.Unavailable;
-    const entry = find(id) orelse return error.NotFound;
+    lock.acquire();
+    const entry = findLocked(id) orelse {
+        lock.release();
+        return error.NotFound;
+    };
     entry.visible = visible;
-    if (entry.icon) |icon| gtk.gtk_status_icon_set_visible(icon, @intFromBool(visible));
+    const icon = entry.icon;
+    if (icon) |ic| _ = gtk.g_object_ref(@ptrCast(ic));
+    lock.release();
+    if (icon) |ic| {
+        defer gtk.g_object_unref(@ptrCast(ic));
+        gtk.gtk_status_icon_set_visible(ic, @intFromBool(visible));
+    }
 }
 
 fn setEmitterImpl(_: ?*anyopaque, next: tray.Emitter) void {
+    lock.acquire();
     emitter = next;
+    lock.release();
 }
 
 const vtable = tray.Backend.VTable{
@@ -231,15 +404,30 @@ pub fn backend() tray.Backend {
 
 /// Test helper: the live `GtkStatusIcon` for `id`.
 pub fn statusIconFor(id: []const u8) ?*gtk.GtkStatusIcon {
-    const entry = find(id) orelse return null;
+    lock.acquire();
+    defer lock.release();
+    const entry = findLocked(id) orelse return null;
     return entry.icon;
+}
+
+/// Test helper: the live popup `GtkMenu` attached to `id`, if any.
+pub fn menuFor(id: []const u8) ?*gtk.GtkWidget {
+    lock.acquire();
+    defer lock.release();
+    const entry = findLocked(id) orelse return null;
+    return entry.menu;
 }
 
 pub fn resetForTesting() void {
     menu_gtk.popdown();
-    for (icons.items) |entry| destroyEntry(entry);
-    icons.clearRetainingCapacity();
+    lock.acquire();
+    var old_icons = icons;
+    icons = .empty;
     emitter = .{};
+    next_uid = 1;
+    lock.release();
+    for (old_icons.items) |entry| destroyEntry(entry);
+    old_icons.deinit(gpa);
 }
 
 // ============================================================================
@@ -258,7 +446,6 @@ test "gtk tray creates one status icon per id and applies tooltip / title / visi
     try backend_.create("main", options, null);
     try backend_.create("second", .{ .id = "second" }, null);
 
-    // Two icons, distinct handles (the `*Entry` handed to GTK survives the second insert).
     const first = statusIconFor("main") orelse return error.NoStatusIcon;
     const second = statusIconFor("second") orelse return error.NoStatusIcon;
     try testing.expect(first != second);
@@ -304,4 +491,49 @@ test "gtk tray reports clicks through the emitter and attaches the menu snapshot
     try testing.expectEqual(@as(usize, 1), Recorder.count);
     try testing.expectEqualStrings("main", Recorder.last_id);
     try testing.expectEqualStrings("Click", Recorder.last_type);
+}
+
+test "gtk tray supports icon update, preserve, clear, clear_menu, and re-entrant popup remove" {
+    if (!gtk.ensureInit()) return error.SkipZigTest;
+    resetForTesting();
+    defer resetForTesting();
+
+    const backend_ = backend();
+    const entries = [_]menu.Entry{
+        .{ .kind = .item, .id = "quit", .text = "Quit", .depth = 0 },
+    };
+    try backend_.create("main", .{ .id = "main", .tooltip = "init" }, .{ .entries = &entries });
+    try testing.expect(menuFor("main") != null);
+
+    // Icon update: preserve when icon == null & clear_icon == false; update native; clear explicitly.
+    try backend_.update("main", .{ .icon = null, .clear_icon = false }, null);
+    try backend_.update("main", .{
+        .icon = .{ .native = .Add },
+        .update_mask = .{ .icon = true, .tooltip = false, .title = false, .menu_on_left_click = false, .menu = false },
+    }, null);
+    try backend_.update("main", .{
+        .icon = null,
+        .clear_icon = true,
+        .clear_menu = true,
+        .update_mask = .{ .icon = true, .tooltip = false, .title = false, .menu_on_left_click = false, .menu = true },
+    }, null);
+    try testing.expect(menuFor("main") == null);
+
+    // Re-attach menu and remove inside popup-menu emitter callback without UAF.
+    const Remover = struct {
+        var count: usize = 0;
+        fn onEvent(_: ?*anyopaque, event: tray.TrayEvent) void {
+            count += 1;
+            backend().remove(event.id) catch {};
+        }
+    };
+    Remover.count = 0;
+    backend_.setEmitter(.{ .emit = Remover.onEvent });
+    try backend_.update("main", .{
+        .update_mask = .{ .icon = false, .tooltip = false, .title = false, .menu_on_left_click = false, .menu = true },
+    }, .{ .entries = &entries });
+    const icon = statusIconFor("main") orelse return error.NoStatusIcon;
+    gtk.g_signal_emit_by_name(@ptrCast(icon), "popup-menu", @as(gtk.guint, 3), @as(gtk.guint, 0));
+    try testing.expectEqual(@as(usize, 1), Remover.count);
+    try testing.expect(statusIconFor("main") == null);
 }

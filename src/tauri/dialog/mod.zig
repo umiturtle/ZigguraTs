@@ -168,26 +168,54 @@ pub const MessageDialogButtons = struct {
         return out[0..n];
     }
 
-    /// Serializes as `{ ok, cancel, yes, no }` for the JS side.
+    /// Serializes using serde's externally tagged `MessageDialogButtons` shape.
     pub fn jsonStringify(self: MessageDialogButtons, jw: anytype) !void {
-        if (std.meta.eql(self, default_ok)) return jw.writeAll("\"Ok\"");
-        if (std.meta.eql(self, default_ok_cancel)) return jw.writeAll("\"OkCancel\"");
-        if (std.meta.eql(self, default_yes_no)) return jw.writeAll("\"YesNo\"");
-        if (std.meta.eql(self, default_yes_no_cancel)) return jw.writeAll("\"YesNoCancel\"");
+        if (std.meta.eql(self, default_ok)) return jw.write("Ok");
+        if (std.meta.eql(self, default_ok_cancel)) return jw.write("OkCancel");
+        if (std.meta.eql(self, default_yes_no)) return jw.write("YesNo");
+        if (std.meta.eql(self, default_yes_no_cancel)) return jw.write("YesNoCancel");
 
-        if (self.ok != null and self.cancel != null and self.yes == null and self.no == null) {
-            try jw.writeAll("{\"OkCancelCustom\":[");
-            try jw.print("\"{s}\",\"{s}\"", .{ self.ok.?, self.cancel.? });
-            return jw.writeAll("]}");
+        if (self.ok) |ok_label| {
+            if (self.cancel) |cancel_label| {
+                if (self.yes == null and self.no == null) {
+                    try jw.beginObject();
+                    try jw.objectField("OkCancelCustom");
+                    try jw.beginArray();
+                    try jw.write(ok_label);
+                    try jw.write(cancel_label);
+                    try jw.endArray();
+                    return jw.endObject();
+                }
+            }
+            try jw.beginObject();
+            try jw.objectField("OkCustom");
+            try jw.write(ok_label);
+            return jw.endObject();
         }
-        if (self.yes != null and self.no != null and self.cancel != null and self.ok == null) {
-            try jw.writeAll("{\"YesNoCancelCustom\":[");
-            try jw.print("\"{s}\",\"{s}\",\"{s}\"", .{ self.yes.?, self.no.?, self.cancel.? });
-            return jw.writeAll("]}");
+        if (self.yes) |yes_label| {
+            if (self.no) |no_label| {
+                if (self.cancel) |cancel_label| {
+                    try jw.beginObject();
+                    try jw.objectField("YesNoCancelCustom");
+                    try jw.beginArray();
+                    try jw.write(yes_label);
+                    try jw.write(no_label);
+                    try jw.write(cancel_label);
+                    try jw.endArray();
+                    return jw.endObject();
+                }
+            }
         }
-        try jw.writeAll("{\"OkCustom\":");
-        try jw.print("\"{s}\"", .{self.ok.?});
-        return jw.writeAll("}");
+        if (self.cancel) |cancel_label| {
+            try jw.beginObject();
+            try jw.objectField("OkCancelCustom");
+            try jw.beginArray();
+            try jw.write("Ok");
+            try jw.write(cancel_label);
+            try jw.endArray();
+            return jw.endObject();
+        }
+        return jw.write("Ok");
     }
 
     /// Accepts the presets, a `{ label, variant }` object, or a plain string.
@@ -483,13 +511,13 @@ pub const Commands = struct {
         try state.grant(selection.paths, args.options.directory and args.options.recursive);
 
         var aw: std.Io.Writer.Allocating = .init(ctx.scratch);
-        defer aw.deinit();
+        errdefer aw.deinit();
         if (args.options.multiple) {
             try writeJsonPathList(&aw.writer, selection.paths);
         } else {
             core.html_escape.writeJsonString(&aw.writer, selection.paths[0], false) catch return error.OutOfMemory;
         }
-        return rpc.RawJson.init(aw.written());
+        return rpc.RawJson.init(aw.toOwnedSlice() catch return error.OutOfMemory);
     }
 
     /// `save()` — returns `string` or `null`.
@@ -499,9 +527,9 @@ pub const Commands = struct {
         try state.grant(selection.paths, false);
 
         var aw: std.Io.Writer.Allocating = .init(ctx.scratch);
-        defer aw.deinit();
+        errdefer aw.deinit();
         core.html_escape.writeJsonString(&aw.writer, selection.paths[0], false) catch return error.OutOfMemory;
-        return rpc.RawJson.init(aw.written());
+        return rpc.RawJson.init(aw.toOwnedSlice() catch return error.OutOfMemory);
     }
 
     /// `message()` — returns the id of the pressed button (`"Ok"` / `"Cancel"` / custom label).
@@ -893,4 +921,23 @@ test "clipboard errors surface as HTTP 400 with a stable code" {
     defer r.deinit();
     try testing.expectEqual(@as(u16, 400), r.resp.http_code);
     try testing.expectEqualStrings("{\"code\":\"Unavailable\"}", r.body());
+}
+
+test "MessageDialogButtons.jsonStringify escapes custom labels and handles partial fields" {
+    const cases = [_]struct { buttons: MessageDialogButtons, expected: []const u8 }{
+        .{ .buttons = .default_ok, .expected = "\"Ok\"" },
+        .{ .buttons = .default_ok_cancel, .expected = "\"OkCancel\"" },
+        .{ .buttons = .{ .ok = "Say \"Hi\" \\ now" }, .expected = "{\"OkCustom\":\"Say \\\"Hi\\\" \\\\ now\"}" },
+        .{ .buttons = .{ .ok = "Go", .cancel = "No\"pe" }, .expected = "{\"OkCancelCustom\":[\"Go\",\"No\\\"pe\"]}" },
+        .{ .buttons = .{ .yes = "Y", .no = "N", .cancel = "C\\?" }, .expected = "{\"YesNoCancelCustom\":[\"Y\",\"N\",\"C\\\\?\"]}" },
+        .{ .buttons = .{}, .expected = "\"Ok\"" },
+        .{ .buttons = .{ .cancel = "Abort" }, .expected = "{\"OkCancelCustom\":[\"Ok\",\"Abort\"]}" },
+    };
+    for (cases) |c| {
+        var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer aw.deinit();
+        var jw: std.json.Stringify = .{ .writer = &aw.writer };
+        try c.buttons.jsonStringify(&jw);
+        try testing.expectEqualStrings(c.expected, aw.written());
+    }
 }

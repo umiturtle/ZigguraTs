@@ -24,11 +24,12 @@ const tray = @import("zts_tauri").tray;
 const menu = @import("zts_tauri").menu;
 const menu_windows = @import("../menu/native_windows.zig");
 const win = @import("../native_win32.zig");
+const cstr = @import("../native_cstr.zig");
 
 const Error = tray.TrayError;
 
 /// Process-lifetime allocations: a tray icon lives until the tray is removed (or the process ends).
-const gpa = std.heap.page_allocator;
+const gpa = std.heap.c_allocator;
 
 // ============================================================================
 // Win32 surface (hand-declared: no `@cImport`)
@@ -101,7 +102,6 @@ const NOTIFYICONDATAW = extern struct {
 };
 
 comptime {
-    // The 32-bit layout differs (`cbSize` is 956 there); we only target x86_64 Windows.
     if (@sizeOf(usize) == 8 and @sizeOf(NOTIFYICONDATAW) != 976) {
         @compileError("NOTIFYICONDATAW must be 976 bytes on x86_64");
     }
@@ -176,18 +176,15 @@ extern "kernel32" fn GetModuleHandleW(name: ?[*:0]const u16) callconv(CALL) HINS
 // ============================================================================
 
 const Entry = struct {
-    id: []const u8, // owned
-    /// 1-based id inside `NOTIFYICONDATAW.uID` (also the `wParam` of the callback message).
+    id: []const u8,
     uid: u32,
     icon: ?HICON = null,
-    /// `true` when *we* created the `HICON` and must destroy it (a stock icon is shared).
     icon_owned: bool = false,
     attached: ?menu_windows.Detached = null,
     visible: bool = true,
-    /// The shell accepted `NIM_ADD` (false on a runner without `explorer.exe`).
     shell: bool = false,
-    tooltip: ?[]const u8 = null, // owned
-    title: ?[]const u8 = null, // owned
+    tooltip: ?[]const u8 = null,
+    title: ?[]const u8 = null,
     menu_on_left_click: bool = false,
 
     fn deinit(self: *Entry) void {
@@ -202,48 +199,46 @@ const Entry = struct {
     }
 };
 
+var lock: cstr.SpinLock = .{};
 var entries: std.ArrayListUnmanaged(*Entry) = .empty;
 var emitter: tray.Emitter = .{};
-/// Message-only window shared by every tray; created lazily by the first `create`.
 var message_window: HWND = null;
 var next_uid: u32 = 1;
 
-fn find(id: []const u8) ?*Entry {
+fn findLocked(id: []const u8) ?*Entry {
     for (entries.items) |entry| {
         if (std.mem.eql(u8, entry.id, id)) return entry;
     }
     return null;
 }
 
-fn findByUid(uid: u32) ?*Entry {
+fn findByUidLocked(uid: u32) ?*Entry {
     for (entries.items) |entry| {
         if (entry.uid == uid) return entry;
     }
     return null;
 }
 
-fn emit(entry: *Entry, kind: []const u8, button: ?[]const u8, state: ?[]const u8) void {
-    emitter.emit(emitter.ctx, .{
-        .type = kind,
-        .id = entry.id,
-        .button = button,
-        .button_state = state,
-    });
+fn copyId(id: []const u8, buf: *[128]u8, heap_out: *?[]u8) ?[]const u8 {
+    if (id.len <= buf.len) {
+        @memcpy(buf[0..id.len], id);
+        return buf[0..id.len];
+    }
+    const duped = gpa.dupe(u8, id) catch return null;
+    heap_out.* = duped;
+    return duped;
 }
 
 // ============================================================================
 // Message-only window
 // ============================================================================
 
-fn showMenu(entry: *Entry, hwnd: HWND) void {
+fn showMenuWith(attached: menu_windows.Detached, hwnd: HWND) void {
     var point: POINT = .{ .x = 0, .y = 0 };
     if (GetCursorPos(&point) == 0) return;
-
-    const attached: *menu_windows.Detached = if (entry.attached) |*attached| attached else return;
-    // Without the foreground the popup does not dismiss when the user clicks elsewhere.
     _ = SetForegroundWindow(hwnd);
     const chosen = TrackPopupMenu(
-        attached.hmenu,
+        attached.handle(),
         TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
         point.x,
         point.y,
@@ -251,7 +246,6 @@ fn showMenu(entry: *Entry, hwnd: HWND) void {
         hwnd,
         null,
     );
-    // `TrackPopupMenu` swallows the next mouse message unless the queue is poked.
     _ = PostMessageW(hwnd, WM_NULL, 0, 0);
     if (chosen > 0) {
         if (attached.idForCommand(@intCast(chosen))) |id| menu_windows.fire(id);
@@ -261,24 +255,57 @@ fn showMenu(entry: *Entry, hwnd: HWND) void {
 fn wndProc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) callconv(CALL) LRESULT {
     switch (msg) {
         callback_message => {
-            const entry = findByUid(@intCast(wparam)) orelse return 0;
-            switch (@as(UINT, @intCast(lparam & 0xFFFF))) {
-                NIN_SELECT, WM_LBUTTONUP => {
-                    emit(entry, "Click", "Left", "Up");
-                    if (entry.menu_on_left_click and entry.attached != null) showMenu(entry, hwnd);
-                },
-                WM_LBUTTONDBLCLK => emit(entry, "DoubleClick", "Left", null),
-                WM_RBUTTONUP => {
-                    emit(entry, "Click", "Right", "Up");
-                    if (entry.attached != null) showMenu(entry, hwnd);
-                },
-                WM_MOUSEMOVE => emit(entry, "Move", null, null),
-                else => {},
+            const uid = std.math.cast(u32, wparam) orelse return 0;
+            const mouse_msg: UINT = @intCast(lparam & 0xFFFF);
+            const ev: struct { kind: []const u8, button: ?[]const u8, state: ?[]const u8 } = switch (mouse_msg) {
+                NIN_SELECT, WM_LBUTTONUP => .{ .kind = "Click", .button = "Left", .state = "Up" },
+                WM_LBUTTONDBLCLK => .{ .kind = "DoubleClick", .button = "Left", .state = null },
+                WM_RBUTTONUP => .{ .kind = "Click", .button = "Right", .state = "Up" },
+                WM_MOUSEMOVE => .{ .kind = "Move", .button = null, .state = null },
+                else => return 0,
+            };
+
+            var id_buf: [128]u8 = undefined;
+            var heap_id: ?[]u8 = null;
+            defer if (heap_id) |h| gpa.free(h);
+
+            lock.acquire();
+            const entry = findByUidLocked(uid) orelse {
+                lock.release();
+                return 0;
+            };
+            const id_copy = copyId(entry.id, &id_buf, &heap_id) orelse {
+                lock.release();
+                return 0;
+            };
+            const em = emitter;
+            lock.release();
+
+            em.emit(em.ctx, .{ .type = ev.kind, .id = id_copy, .button = ev.button, .button_state = ev.state });
+
+            const is_right = mouse_msg == WM_RBUTTONUP;
+            const is_left = mouse_msg == NIN_SELECT or mouse_msg == WM_LBUTTONUP;
+            if (is_right or is_left) {
+                lock.acquire();
+                var retained: ?menu_windows.Detached = null;
+                if (findByUidLocked(uid)) |live| {
+                    const want_menu = is_right or (is_left and live.menu_on_left_click);
+                    if (want_menu) {
+                        if (live.attached) |attached| retained = attached.retain();
+                    }
+                }
+                lock.release();
+                if (retained) |*r| {
+                    defer r.deinit();
+                    showMenuWith(r.*, hwnd);
+                }
             }
             return 0;
         },
         WM_DESTROY, WM_NCDESTROY => {
+            lock.acquire();
             if (hwnd == message_window) message_window = null;
+            lock.release();
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         },
         else => return DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -286,7 +313,12 @@ fn wndProc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) callconv(CALL)
 }
 
 fn ensureMessageWindow() Error!HWND {
-    if (message_window) |hwnd| return hwnd;
+    lock.acquire();
+    if (message_window) |hwnd| {
+        lock.release();
+        return hwnd;
+    }
+    lock.release();
 
     const class_name = win.utf8ToUtf16ZAlloc(gpa, "ZtsTrayMessageWindow") catch return error.OutOfMemory;
     defer gpa.free(class_name);
@@ -303,13 +335,20 @@ fn ensureMessageWindow() Error!HWND {
         .lpszMenuName = null,
         .lpszClassName = class_name.ptr,
     };
-    // A redundant registration (second test in the same process) fails harmlessly.
     _ = RegisterClassW(&wc);
 
     const parent: HWND = @ptrFromInt(@as(usize, @bitCast(HWND_MESSAGE)));
     const hwnd = CreateWindowExW(0, class_name.ptr, null, 0, 0, 0, 0, 0, parent, null, wc.hInstance, null) orelse
         return error.Failed;
+
+    lock.acquire();
+    if (message_window) |existing| {
+        lock.release();
+        _ = DestroyWindow(hwnd);
+        return existing;
+    }
     message_window = hwnd;
+    lock.release();
     return hwnd;
 }
 
@@ -323,7 +362,10 @@ fn fill(entry: *const Entry, hwnd: HWND) NOTIFYICONDATAW {
     data.hWnd = hwnd;
     data.uID = entry.uid;
     data.uCallbackMessage = callback_message;
-    data.uFlags = NIF_MESSAGE;
+    // Always include NIF_STATE so setVisible(true) explicitly clears NIS_HIDDEN.
+    data.uFlags = NIF_MESSAGE | NIF_STATE;
+    data.dwState = if (entry.visible) 0 else NIS_HIDDEN;
+    data.dwStateMask = NIS_HIDDEN;
     if (entry.icon) |icon| {
         data.uFlags |= NIF_ICON;
         data.hIcon = icon;
@@ -332,104 +374,55 @@ fn fill(entry: *const Entry, hwnd: HWND) NOTIFYICONDATAW {
         data.uFlags |= NIF_TIP;
         copyTip(&data.szTip, tooltip);
     }
-    if (!entry.visible) {
-        data.uFlags |= NIF_STATE;
-        data.dwState = NIS_HIDDEN;
-        data.dwStateMask = NIS_HIDDEN;
-    }
     return data;
 }
 
-/// Copies `text` into the fixed `szTip` buffer, backing off a byte at a time so a multi-byte
-/// sequence is never split (a tooltip is truncated, never overrun or dropped).
 fn copyTip(dest: []u16, text: []const u8) void {
-    var len = @min(text.len, dest.len - 1);
-    while (len > 0) : (len -= 1) {
-        if (std.unicode.utf8ToUtf16Le(dest[0..len], text[0..len])) |_| return else |_| {}
+    _ = win.copyUtf8ToUtf16ZFixed(dest, text);
+}
+
+fn syncData(uid: u32, data: NOTIFYICONDATAW, was_shell: bool) void {
+    const message: DWORD = if (was_shell) NIM_MODIFY else NIM_ADD;
+    if (Shell_NotifyIconW(message, &data) != 0) {
+        lock.acquire();
+        if (findByUidLocked(uid)) |live| live.shell = true;
+        lock.release();
     }
 }
 
-/// `NIM_MODIFY` once the shell holds the icon, `NIM_ADD` otherwise (re-tried when headless).
-fn sync(entry: *Entry) void {
-    const hwnd = message_window orelse return;
-    const data = fill(entry, hwnd);
-    const message: DWORD = if (entry.shell) NIM_MODIFY else NIM_ADD;
-    if (Shell_NotifyIconW(message, &data) != 0) entry.shell = true;
-}
-
-fn shellDelete(entry: *Entry) void {
-    const hwnd = message_window orelse return;
-    if (!entry.shell) return;
-    const data = fill(entry, hwnd);
-    _ = Shell_NotifyIconW(NIM_DELETE, &data);
-    entry.shell = false;
-}
-
 fn stockIcon() HICON {
-    // Win32 has no per-item icon set: `IDI_APPLICATION` is always available and is what a tray
-    // without an explicit icon shows upstream too.
     return LoadIconW(null, @ptrFromInt(IDI_APPLICATION));
 }
 
-/// `NativeIcon` → an `HICON`. Win32 has no per-name stock-icon table worth speaking of, so every
-/// named icon resolves to the application icon instead of failing the whole tray.
-fn namedIcon(native: menu.NativeIcon) HICON {
-    _ = native;
-    return stockIcon();
-}
+const ResolvedIcon = struct { icon: HICON, owned: bool };
 
-fn applyIcon(entry: *Entry, icon: ?menu.Icon) void {
+fn resolveIcon(icon: ?menu.Icon) ResolvedIcon {
     var next_icon: HICON = null;
     var owned = false;
-
     if (icon) |spec| {
         switch (spec) {
-            .native => |native| next_icon = namedIcon(native),
+            .native => next_icon = stockIcon(),
             .image => |image| switch (image) {
                 .path => |path| {
                     if (path.len > 0) {
-                        const z = win.utf8ToUtf16ZAlloc(gpa, path) catch null;
-                        if (z) |wide| {
+                        if (win.utf8ToUtf16ZAlloc(gpa, path)) |wide| {
                             defer gpa.free(wide);
                             next_icon = LoadImageW(null, wide.ptr, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE);
                             owned = next_icon != null;
-                        }
+                        } else |_| {}
                     }
                 },
                 .bytes => |bytes| {
                     if (bytes.len > 0) {
-                        // Handles ICO (and PNG-compressed icons on Vista+); anything else leaves
-                        // `next_icon` null and the stock icon is used instead of a broken tray.
-                        next_icon = CreateIconFromResourceEx(
-                            bytes.ptr,
-                            @intCast(bytes.len),
-                            1,
-                            0x00030000,
-                            0,
-                            0,
-                            LR_DEFAULTSIZE,
-                        );
+                        next_icon = CreateIconFromResourceEx(bytes.ptr, @intCast(bytes.len), 1, 0x00030000, 0, 0, LR_DEFAULTSIZE);
                         owned = next_icon != null;
                     }
                 },
-                // `plugin:resources` images are not reachable from the tray backend: fail closed
-                // by keeping the stock icon rather than pretending the image was applied.
                 .resource => {},
             },
         }
     }
-
-    if (entry.icon_owned) {
-        if (entry.icon) |old| _ = DestroyIcon(old);
-    }
-    entry.icon = next_icon orelse stockIcon();
-    entry.icon_owned = owned;
-}
-
-fn replaceOwned(slot: *?[]const u8, value: []const u8) Error!void {
-    const copy = gpa.dupe(u8, value) catch return error.OutOfMemory;
-    if (slot.*) |old| gpa.free(old);
-    slot.* = copy;
+    return .{ .icon = next_icon orelse stockIcon(), .owned = owned };
 }
 
 fn mapMenuError(err: menu.MenuError) Error {
@@ -441,74 +434,192 @@ fn mapMenuError(err: menu.MenuError) Error {
     };
 }
 
-fn apply(entry: *Entry, options: tray.TrayIconOptions, snapshot: ?menu.Snapshot) Error!void {
-    if (options.tooltip) |tooltip| try replaceOwned(&entry.tooltip, tooltip);
-    if (options.title) |title| {
-        try replaceOwned(&entry.title, title);
-        // Win32 trays have no title field; fold it into the tooltip so it stays visible.
-        if (options.tooltip == null) try replaceOwned(&entry.tooltip, title);
+const Prepared = struct {
+    tooltip: ?[]u8 = null,
+    title: ?[]u8 = null,
+    title_tip: ?[]u8 = null,
+    attached: ?menu_windows.Detached = null,
+    clear_menu: bool = false,
+    resolved_icon: ?ResolvedIcon = null,
+
+    fn deinitUnused(self: *Prepared) void {
+        if (self.tooltip) |t| gpa.free(t);
+        if (self.title) |t| gpa.free(t);
+        if (self.title_tip) |t| gpa.free(t);
+        if (self.attached) |*a| a.deinit();
+        if (self.resolved_icon) |ri| {
+            if (ri.owned) if (ri.icon) |ic| {
+                _ = DestroyIcon(ic);
+            };
+        }
     }
+};
 
-    entry.menu_on_left_click = options.show_menu_on_left_click orelse options.menu_on_left_click orelse false;
+fn prepareOptions(options: tray.TrayIconOptions, snapshot: ?menu.Snapshot, is_create: bool) Error!Prepared {
+    var p: Prepared = .{};
+    errdefer p.deinitUnused();
 
+    if ((is_create or options.update_mask.tooltip) and options.tooltip != null) {
+        p.tooltip = gpa.dupe(u8, options.tooltip.?) catch return error.OutOfMemory;
+    }
+    if ((is_create or options.update_mask.title) and options.title != null) {
+        p.title = gpa.dupe(u8, options.title.?) catch return error.OutOfMemory;
+        if (options.tooltip == null) {
+            p.title_tip = gpa.dupe(u8, options.title.?) catch return error.OutOfMemory;
+        }
+    }
     if (snapshot) |menu_snapshot| {
-        const built = menu_windows.buildDetached(menu_snapshot) catch |err| return mapMenuError(err);
-        if (entry.attached) |*old| old.deinit();
-        entry.attached = built;
+        if (is_create or options.update_mask.menu) {
+            p.attached = menu_windows.buildDetached(menu_snapshot) catch |err| return mapMenuError(err);
+        }
+    } else if (!is_create and options.update_mask.menu and options.clear_menu) {
+        p.clear_menu = true;
     }
+    const want_icon = is_create or (options.update_mask.icon and (options.icon != null or options.clear_icon));
+    if (want_icon) p.resolved_icon = resolveIcon(options.icon);
+    return p;
+}
 
-    // `icon_as_template` is macOS-only; Win32 has no template images, so it is accepted and ignored.
-    applyIcon(entry, options.icon);
-    sync(entry);
+fn commitPreparedLocked(entry: *Entry, options: tray.TrayIconOptions, p: *Prepared, is_create: bool) Prepared {
+    var old: Prepared = .{};
+    if (p.tooltip) |tip| {
+        old.tooltip = if (entry.tooltip) |t| @constCast(t) else null;
+        entry.tooltip = tip;
+        p.tooltip = null;
+    }
+    if (p.title) |t| {
+        old.title = if (entry.title) |prev| @constCast(prev) else null;
+        entry.title = t;
+        p.title = null;
+    }
+    if (p.title_tip) |tip| {
+        if (is_create or entry.tooltip == null or options.update_mask.tooltip) {
+            old.tooltip = if (entry.tooltip) |t| @constCast(t) else null;
+            entry.tooltip = tip;
+            p.title_tip = null;
+        }
+    }
+    if (is_create or options.update_mask.menu_on_left_click) {
+        entry.menu_on_left_click = options.show_menu_on_left_click orelse options.menu_on_left_click orelse false;
+    }
+    if (p.attached) |next| {
+        old.attached = entry.attached;
+        entry.attached = next;
+        p.attached = null;
+    } else if (p.clear_menu) {
+        old.attached = entry.attached;
+        entry.attached = null;
+    }
+    if (p.resolved_icon) |ri| {
+        old.resolved_icon = .{ .icon = entry.icon, .owned = entry.icon_owned };
+        entry.icon = ri.icon;
+        entry.icon_owned = ri.owned;
+        p.resolved_icon = null;
+    }
+    return old;
 }
 
 fn create(_: ?*anyopaque, id: []const u8, options: tray.TrayIconOptions, snapshot: ?menu.Snapshot) Error!void {
-    if (find(id) != null) return update(null, id, options, snapshot);
-    _ = try ensureMessageWindow();
+    lock.acquire();
+    const exists = findLocked(id) != null;
+    lock.release();
+    if (exists) return update(null, id, options, snapshot);
 
+    const hwnd = try ensureMessageWindow();
+    var p = try prepareOptions(options, snapshot, true);
+    errdefer p.deinitUnused();
+
+    var entry_owns_id = false;
     const owned = gpa.dupe(u8, id) catch return error.OutOfMemory;
-    const entry = gpa.create(Entry) catch {
-        gpa.free(owned);
-        return error.OutOfMemory;
-    };
-    entry.* = .{ .id = owned, .uid = next_uid };
-    next_uid += 1;
+    errdefer if (!entry_owns_id) gpa.free(owned);
+    const entry = gpa.create(Entry) catch return error.OutOfMemory;
 
+    lock.acquire();
+    if (findLocked(id) != null) {
+        lock.release();
+        gpa.destroy(entry);
+        gpa.free(owned);
+        p.deinitUnused();
+        return update(null, id, options, snapshot);
+    }
+    const uid = next_uid;
+    next_uid += 1;
+    entry.* = .{ .id = owned, .uid = uid };
+    entry_owns_id = true;
+    _ = commitPreparedLocked(entry, options, &p, true);
     entries.append(gpa, entry) catch {
-        // Not registered yet, so `deinit` (which destroys the icon and menu) is enough.
+        lock.release();
         entry.deinit();
         return error.OutOfMemory;
     };
-    apply(entry, options, snapshot) catch |err| {
-        _ = entries.pop();
-        entry.deinit();
-        return err;
-    };
+    const data = fill(entry, hwnd);
+    lock.release();
+    p.deinitUnused();
+
+    syncData(uid, data, false);
 }
 
 fn update(_: ?*anyopaque, id: []const u8, options: tray.TrayIconOptions, snapshot: ?menu.Snapshot) Error!void {
-    const entry = find(id) orelse return error.NotFound;
-    try apply(entry, options, snapshot);
+    lock.acquire();
+    const exists = findLocked(id) != null;
+    lock.release();
+    if (!exists) return error.NotFound;
+
+    var p = try prepareOptions(options, snapshot, false);
+    defer p.deinitUnused();
+
+    lock.acquire();
+    const entry = findLocked(id) orelse {
+        lock.release();
+        return error.NotFound;
+    };
+    var old = commitPreparedLocked(entry, options, &p, false);
+    const uid = entry.uid;
+    const was_shell = entry.shell;
+    const hwnd = message_window;
+    const maybe_data = if (hwnd != null) fill(entry, hwnd) else null;
+    lock.release();
+
+    old.deinitUnused();
+    if (maybe_data) |data| syncData(uid, data, was_shell);
 }
 
 fn remove(_: ?*anyopaque, id: []const u8) Error!void {
+    var removed: ?*Entry = null;
+    var delete_data: ?NOTIFYICONDATAW = null;
+
+    lock.acquire();
     for (entries.items, 0..) |entry, i| {
         if (!std.mem.eql(u8, entry.id, id)) continue;
-        shellDelete(entry);
-        entry.deinit();
-        _ = entries.orderedRemove(i);
-        return;
+        removed = entries.orderedRemove(i);
+        if (entry.shell and message_window != null) delete_data = fill(entry, message_window);
+        break;
     }
+    lock.release();
+
+    if (delete_data) |data| _ = Shell_NotifyIconW(NIM_DELETE, &data);
+    if (removed) |entry| entry.deinit();
 }
 
 fn setVisible(_: ?*anyopaque, id: []const u8, visible: bool) Error!void {
-    const entry = find(id) orelse return error.NotFound;
+    lock.acquire();
+    const entry = findLocked(id) orelse {
+        lock.release();
+        return error.NotFound;
+    };
     entry.visible = visible;
-    sync(entry);
+    const uid = entry.uid;
+    const was_shell = entry.shell;
+    const maybe_data = if (message_window != null) fill(entry, message_window) else null;
+    lock.release();
+
+    if (maybe_data) |data| syncData(uid, data, was_shell);
 }
 
 fn setEmitterImpl(_: ?*anyopaque, next: tray.Emitter) void {
+    lock.acquire();
     emitter = next;
+    lock.release();
 }
 
 const vtable = tray.Backend.VTable{
@@ -529,52 +640,79 @@ pub fn backend() tray.Backend {
 
 /// The message-only window every tray reports through (created by the first `create`).
 pub fn window() ?HWND {
+    lock.acquire();
+    defer lock.release();
     return message_window;
 }
 
 pub fn windowFor(id: []const u8) ?HWND {
-    if (find(id) == null) return null;
+    lock.acquire();
+    defer lock.release();
+    if (findLocked(id) == null) return null;
     return message_window;
 }
 
 pub fn uidFor(id: []const u8) ?u32 {
-    const entry = find(id) orelse return null;
+    lock.acquire();
+    defer lock.release();
+    const entry = findLocked(id) orelse return null;
     return entry.uid;
 }
 
 pub fn isVisible(id: []const u8) ?bool {
-    const entry = find(id) orelse return null;
+    lock.acquire();
+    defer lock.release();
+    const entry = findLocked(id) orelse return null;
     return entry.visible;
 }
 
 pub fn shellAccepted(id: []const u8) ?bool {
-    const entry = find(id) orelse return null;
+    lock.acquire();
+    defer lock.release();
+    const entry = findLocked(id) orelse return null;
     return entry.shell;
 }
 
 pub fn tooltipFor(id: []const u8) ?[]const u8 {
-    const entry = find(id) orelse return null;
+    lock.acquire();
+    defer lock.release();
+    const entry = findLocked(id) orelse return null;
     return entry.tooltip;
 }
 
 pub fn menuItemCount(id: []const u8) ?c_int {
-    const entry = find(id) orelse return null;
-    const attached = entry.attached orelse return null;
-    return GetMenuItemCount(attached.hmenu);
+    lock.acquire();
+    var retained: ?menu_windows.Detached = null;
+    if (findLocked(id)) |entry| {
+        if (entry.attached) |attached| retained = attached.retain();
+    }
+    lock.release();
+    if (retained) |*r| {
+        defer r.deinit();
+        return GetMenuItemCount(r.handle());
+    }
+    return null;
 }
 
 pub fn resetForTesting() void {
-    for (entries.items) |entry| {
-        shellDelete(entry);
-        entry.deinit();
-    }
-    entries.clearRetainingCapacity();
+    lock.acquire();
+    var old_entries = entries;
+    entries = .empty;
+    const old_hwnd = message_window;
+    message_window = null;
     emitter = .{};
     next_uid = 1;
-    if (message_window) |hwnd| {
-        _ = DestroyWindow(hwnd);
-        message_window = null;
+    lock.release();
+
+    for (old_entries.items) |entry| {
+        if (entry.shell and old_hwnd != null) {
+            const data = fill(entry, old_hwnd);
+            _ = Shell_NotifyIconW(NIM_DELETE, &data);
+        }
+        entry.deinit();
     }
+    old_entries.deinit(gpa);
+    if (old_hwnd) |hwnd| _ = DestroyWindow(hwnd);
 }
 
 // ============================================================================
@@ -583,7 +721,6 @@ pub fn resetForTesting() void {
 
 const testing = std.testing;
 
-/// Collects what the emitter receives; every backend test re-checks this global.
 const Recorder = struct {
     var count: usize = 0;
     var last_id: []const u8 = "";
@@ -627,7 +764,6 @@ test "win32 tray registers one icon per id and tracks visibility" {
     try testing.expect(uidFor("second") != null);
     try testing.expectError(error.NotFound, native.setVisible("nope", true));
 
-    // Re-creating the removed id gives it a fresh shell id.
     try native.create("main", .{ .id = "main" }, null);
     try testing.expect(uidFor("main").? != uidFor("second").?);
 }
@@ -645,8 +781,6 @@ test "win32 tray callback message reaches the emitter, with the menu attached" {
         .{ .kind = .item, .id = "quit", .text = "Quit" },
     };
     try native.create("main", .{ .id = "main", .title = "Z-Ts" }, .{ .entries = &items });
-    // No menu: a right click is safe to send here, because with a menu the same message would
-    // enter `TrackPopupMenu`'s modal loop (there is no user on a CI runner to dismiss it).
     try native.create("bare", .{ .id = "bare" }, null);
 
     try testing.expectEqual(@as(?c_int, 2), menuItemCount("main"));
@@ -656,14 +790,12 @@ test "win32 tray callback message reaches the emitter, with the menu attached" {
     const uid = uidFor("main").?;
     try testing.expect(hwnd == windowFor("bare").?);
 
-    // Exactly what the shell posts: the callback message with the mouse event in `lParam`.
     _ = SendMessageW(hwnd, callback_message, uid, WM_LBUTTONUP);
     try testing.expectEqual(@as(usize, 1), Recorder.count);
     try testing.expectEqualStrings("main", Recorder.last_id);
     try testing.expectEqualStrings("Click", Recorder.last_type);
     try testing.expectEqualStrings("Left", Recorder.last_button);
 
-    // `NOTIFYICON_VERSION_4` sends `NIN_SELECT` for the same gesture.
     _ = SendMessageW(hwnd, callback_message, uid, NIN_SELECT);
     try testing.expectEqual(@as(usize, 2), Recorder.count);
 
@@ -676,7 +808,6 @@ test "win32 tray callback message reaches the emitter, with the menu attached" {
     try testing.expectEqualStrings("bare", Recorder.last_id);
     try testing.expectEqualStrings("Right", Recorder.last_button);
 
-    // An unknown shell id (a stale icon of an already-removed tray) must not reach the emitter.
     _ = SendMessageW(hwnd, callback_message, 9999, WM_LBUTTONUP);
     try testing.expectEqual(@as(usize, 4), Recorder.count);
 
@@ -694,12 +825,101 @@ test "win32 tray icons: stock, raw bytes and the fail-closed fallback" {
     try native.create("main", .{ .id = "main" }, null);
     try testing.expect(menuItemCount("main") == null);
 
-    // A stock icon maps onto `IDI_APPLICATION`, so the tray always has an `HICON`.
     try native.update("main", .{ .id = "main", .icon = .{ .native = .About } }, null);
-    // Bytes that are not an icon must not crash and must fall back to the stock icon.
     try native.update("main", .{ .id = "main", .icon = .{ .image = .{ .bytes = "not an icon" } } }, null);
     try native.update("main", .{ .id = "main", .icon = .{ .image = .{ .path = "/nonexistent/zts.png" } } }, null);
-    // A `resource` icon is not resolvable here: the stock icon stays (fail-closed, never a crash).
     try native.update("main", .{ .id = "main", .icon = .{ .image = .{ .resource = 7 } } }, null);
     try testing.expect(uidFor("main") != null);
+}
+
+test "win32 tray fill clears NIS_HIDDEN on setVisible(true)" {
+    resetForTesting();
+    defer resetForTesting();
+
+    const native = backend();
+    try native.create("main", .{ .id = "main" }, null);
+    const hwnd = windowFor("main").?;
+
+    try native.setVisible("main", false);
+    lock.acquire();
+    const hidden_data = fill(findLocked("main").?, hwnd);
+    lock.release();
+    try testing.expect(hidden_data.uFlags & NIF_STATE != 0);
+    try testing.expectEqual(NIS_HIDDEN, hidden_data.dwState);
+    try testing.expectEqual(NIS_HIDDEN, hidden_data.dwStateMask);
+
+    try native.setVisible("main", true);
+    lock.acquire();
+    const visible_data = fill(findLocked("main").?, hwnd);
+    lock.release();
+    try testing.expect(visible_data.uFlags & NIF_STATE != 0);
+    try testing.expectEqual(@as(DWORD, 0), visible_data.dwState);
+    try testing.expectEqual(NIS_HIDDEN, visible_data.dwStateMask);
+}
+
+test "win32 tray preserves HICON across tooltip-only updates and clears icon/menu on explicit flags" {
+    resetForTesting();
+    defer resetForTesting();
+
+    const native = backend();
+    const items = [_]menu.Entry{.{ .kind = .item, .id = "a", .text = "A" }};
+    try native.create("main", .{ .id = "main", .tooltip = "old" }, .{ .entries = &items });
+
+    const sentinel_icon: HICON = @ptrFromInt(0x1234);
+    lock.acquire();
+    const entry = findLocked("main").?;
+    entry.icon = sentinel_icon;
+    entry.icon_owned = false;
+    lock.release();
+
+    try native.update("main", .{
+        .tooltip = "new",
+        .update_mask = .{ .icon = false, .tooltip = true, .title = false, .menu_on_left_click = false, .menu = false },
+    }, null);
+    lock.acquire();
+    try testing.expectEqual(sentinel_icon, findLocked("main").?.icon);
+    lock.release();
+    try testing.expectEqualStrings("new", tooltipFor("main").?);
+
+    try native.update("main", .{ .icon = null, .clear_icon = false }, null);
+    lock.acquire();
+    try testing.expectEqual(sentinel_icon, findLocked("main").?.icon);
+    lock.release();
+
+    try native.update("main", .{
+        .icon = null,
+        .clear_icon = true,
+        .clear_menu = true,
+        .update_mask = .{ .icon = true, .tooltip = false, .title = false, .menu_on_left_click = false, .menu = true },
+    }, null);
+    lock.acquire();
+    try testing.expectEqual(stockIcon(), findLocked("main").?.icon);
+    lock.release();
+    try testing.expect(menuItemCount("main") == null);
+}
+
+test "win32 tray allows re-entrant remove inside emitter callback without UAF" {
+    resetForTesting();
+    defer resetForTesting();
+
+    const Remover = struct {
+        var fired: usize = 0;
+        fn onEvent(_: ?*anyopaque, event: tray.TrayEvent) void {
+            fired += 1;
+            backend().remove(event.id) catch {};
+        }
+    };
+    Remover.fired = 0;
+    const native = backend();
+    native.setEmitter(.{ .emit = Remover.onEvent });
+
+    const items = [_]menu.Entry{.{ .kind = .item, .id = "quit", .text = "Quit" }};
+    try native.create("reent", .{ .id = "reent" }, .{ .entries = &items });
+    const hwnd = windowFor("reent").?;
+    const uid = uidFor("reent").?;
+
+    // Must emit, remove the entry, and skip TrackPopupMenu cleanly without UAF.
+    _ = SendMessageW(hwnd, callback_message, uid, WM_RBUTTONUP);
+    try testing.expectEqual(@as(usize, 1), Remover.fired);
+    try testing.expect(uidFor("reent") == null);
 }

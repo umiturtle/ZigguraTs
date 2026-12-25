@@ -224,10 +224,15 @@ pub const Mock = struct {
         const key = if (window) |w| try self.allocator.dupe(u8, w) else try self.allocator.dupe(u8, "");
         errdefer self.allocator.free(key);
         const entries = try cloneEntries(self.allocator, snapshot.entries);
-        if (try self.window_menus.fetchPut(self.allocator, key, entries)) |old| {
-            self.allocator.free(old.key);
-            freeEntries(self.allocator, old.value);
+        const gop = self.window_menus.getOrPut(self.allocator, key) catch |err| {
+            freeEntries(self.allocator, entries);
+            return err;
+        };
+        if (gop.found_existing) {
+            self.allocator.free(key);
+            freeEntries(self.allocator, gop.value_ptr.*);
         }
+        gop.value_ptr.* = entries;
         self.apply_count += 1;
     }
 

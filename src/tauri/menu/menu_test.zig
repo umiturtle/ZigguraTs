@@ -347,3 +347,132 @@ test "menu stub backend fails closed when no native toolkit is compiled in" {
     try testing.expectError(error.Unavailable, state.backend.applyAppMenu(.{ .entries = entries }));
     try testing.expectError(error.Unavailable, state.backend.popup(null, .{ .entries = entries }, null));
 }
+
+test "repeated set_text and set_icon replace owned buffers without leaking or dangling on scratch reset" {
+    var f = try Fixture.create();
+    defer f.destroy();
+
+    const item = try f.create_("{\"kind\":\"MenuItem\",\"options\":{\"text\":\"initial\",\"icon\":\"/tmp/a.png\"}}");
+    defer testing.allocator.free(item.id);
+    const node = f.state.lookup(item.rid, .MenuItem).?;
+
+    // Reset the RPC arena after every call and verify the node kept independent heap copies.
+    const labels = [_][]const u8{ "first", "second", "third", "final-label" };
+    const icons = [_][]const u8{ "/tmp/1.png", "/tmp/2.png", "/tmp/3.png", "/tmp/final.png" };
+    for (labels, icons) |label, icon_path| {
+        const text_payload = try json("{{\"rid\":{d},\"kind\":\"MenuItem\",\"text\":\"{s}\"}}", .{ item.rid, label });
+        defer testing.allocator.free(text_payload);
+        try f.ok("plugin:menu|set_text", text_payload);
+
+        const icon_payload = try json("{{\"rid\":{d},\"kind\":\"MenuItem\",\"icon\":\"{s}\"}}", .{ item.rid, icon_path });
+        defer testing.allocator.free(icon_payload);
+        try f.ok("plugin:menu|set_icon", icon_payload);
+
+        _ = f.arena.reset(.free_all);
+        try testing.expectEqualStrings(label, node.text);
+        try testing.expectEqualStrings(icon_path, node.icon.?.image.path);
+    }
+
+    // Clearing the icon frees its buffer cleanly.
+    const clear_payload = try json("{{\"rid\":{d},\"kind\":\"MenuItem\",\"icon\":null}}", .{item.rid});
+    defer testing.allocator.free(clear_payload);
+    try f.ok("plugin:menu|set_icon", clear_payload);
+    try testing.expect(node.icon == null);
+    try testing.expect(node.icon_buf == null);
+}
+
+test "duplicate explicit menu id replaces channel key without leaking" {
+    var f = try Fixture.create();
+    defer f.destroy();
+
+    const first = try f.create_("{\"kind\":\"MenuItem\",\"options\":{\"text\":\"One\",\"id\":\"dup\"},\"handler\":\"__CHANNEL__:101\"}");
+    defer testing.allocator.free(first.id);
+    const second = try f.create_("{\"kind\":\"MenuItem\",\"options\":{\"text\":\"Two\",\"id\":\"dup\"},\"handler\":\"__CHANNEL__:202\"}");
+    defer testing.allocator.free(second.id);
+
+    const root = try f.create_("{\"kind\":\"Menu\"}");
+    defer testing.allocator.free(root.id);
+    const set_as = try json("{{\"rid\":{d}}}", .{root.rid});
+    defer testing.allocator.free(set_as);
+    try f.ok("plugin:menu|set_as_app_menu", set_as);
+
+    f.mock.click("dup");
+    try testing.expectEqual(@as(usize, 1), f.host.eval_log.items.len);
+    try testing.expect(std.mem.indexOf(u8, f.host.eval_log.items[0], "runCallback(202,") != null);
+}
+
+test "scoped refresh skips detached menus, unrelated windows, and notifies tray observer with root_rid" {
+    var f = try Fixture.create();
+    defer f.destroy();
+
+    const Observer = struct {
+        count: usize = 0,
+        last_rid: u53 = 0,
+
+        fn onMutate(ctx: ?*anyopaque, _: Allocator, root_rid: u53) menu.MenuError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.count += 1;
+            self.last_rid = root_rid;
+        }
+    };
+    var obs: Observer = .{};
+    f.state.setTrayObserver(.{ .ctx = &obs, .call = Observer.onMutate });
+    defer f.state.clearTrayObserver(&obs);
+
+    const app_item = try f.create_("{\"kind\":\"MenuItem\",\"options\":{\"text\":\"App\"}}");
+    defer testing.allocator.free(app_item.id);
+    const app_root = try f.create_("{\"kind\":\"Menu\"}");
+    defer testing.allocator.free(app_root.id);
+    const add_app = try json("{{\"rid\":{d},\"kind\":\"Menu\",\"items\":[[{d},\"MenuItem\"]]}}", .{ app_root.rid, app_item.rid });
+    defer testing.allocator.free(add_app);
+    try f.ok("plugin:menu|append", add_app);
+    const set_app = try json("{{\"rid\":{d}}}", .{app_root.rid});
+    defer testing.allocator.free(set_app);
+    try f.ok("plugin:menu|set_as_app_menu", set_app);
+
+    const win_a_item = try f.create_("{\"kind\":\"MenuItem\",\"options\":{\"text\":\"A\"}}");
+    defer testing.allocator.free(win_a_item.id);
+    const win_a_root = try f.create_("{\"kind\":\"Menu\"}");
+    defer testing.allocator.free(win_a_root.id);
+    const add_a = try json("{{\"rid\":{d},\"kind\":\"Menu\",\"items\":[[{d},\"MenuItem\"]]}}", .{ win_a_root.rid, win_a_item.rid });
+    defer testing.allocator.free(add_a);
+    try f.ok("plugin:menu|append", add_a);
+    const set_a = try json("{{\"rid\":{d},\"window\":\"win-a\"}}", .{win_a_root.rid});
+    defer testing.allocator.free(set_a);
+    try f.ok("plugin:menu|set_as_window_menu", set_a);
+
+    const win_b_item = try f.create_("{\"kind\":\"MenuItem\",\"options\":{\"text\":\"B\"}}");
+    defer testing.allocator.free(win_b_item.id);
+    const win_b_root = try f.create_("{\"kind\":\"Menu\"}");
+    defer testing.allocator.free(win_b_root.id);
+    const add_b = try json("{{\"rid\":{d},\"kind\":\"Menu\",\"items\":[[{d},\"MenuItem\"]]}}", .{ win_b_root.rid, win_b_item.rid });
+    defer testing.allocator.free(add_b);
+    try f.ok("plugin:menu|append", add_b);
+    const set_b = try json("{{\"rid\":{d},\"window\":\"win-b\"}}", .{win_b_root.rid});
+    defer testing.allocator.free(set_b);
+    try f.ok("plugin:menu|set_as_window_menu", set_b);
+
+    const detached = try f.create_("{\"kind\":\"MenuItem\",\"options\":{\"text\":\"Detached\"}}");
+    defer testing.allocator.free(detached.id);
+
+    // Detached mutation triggers zero backend applies.
+    const before_detached = f.mock.apply_count;
+    const set_detached = try json("{{\"rid\":{d},\"kind\":\"MenuItem\",\"text\":\"StillDetached\"}}", .{detached.rid});
+    defer testing.allocator.free(set_detached);
+    try f.ok("plugin:menu|set_text", set_detached);
+    try testing.expectEqual(before_detached, f.mock.apply_count);
+    try testing.expectEqual(detached.rid, obs.last_rid);
+
+    // Mutating win-b applies exactly once (win-b only; not app_menu or win-a).
+    const before_b = f.mock.apply_count;
+    const obs_before_b = obs.count;
+    const set_b_text = try json("{{\"rid\":{d},\"kind\":\"MenuItem\",\"text\":\"B2\"}}", .{win_b_item.rid});
+    defer testing.allocator.free(set_b_text);
+    try f.ok("plugin:menu|set_text", set_b_text);
+    try testing.expectEqual(before_b + 1, f.mock.apply_count);
+    try testing.expectEqualStrings("B2", f.mock.window_menus.get("win-b").?[0].text);
+    try testing.expectEqualStrings("A", f.mock.window_menus.get("win-a").?[0].text);
+    try testing.expectEqualStrings("App", f.mock.app_menu.?[0].text);
+    try testing.expectEqual(obs_before_b + 1, obs.count);
+    try testing.expectEqual(win_b_root.rid, obs.last_rid);
+}

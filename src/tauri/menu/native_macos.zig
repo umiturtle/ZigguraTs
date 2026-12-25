@@ -19,12 +19,14 @@ const Allocator = std.mem.Allocator;
 
 const menu = @import("zts_tauri").menu;
 const wire = menu.snapshot_wire;
+const cstr = @import("../native_cstr.zig");
 
 const Error = menu.MenuError;
 
 /// Process-lifetime allocations: a menu lives until the process (or the window) goes away, which
-/// is AppKit's own model. `page_allocator` keeps this independent of the host's allocator.
-const gpa = std.heap.page_allocator;
+/// is AppKit's own model. `c_allocator` keeps this independent of the host's allocator without
+/// wasting a full page per tiny allocation.
+const gpa = std.heap.c_allocator;
 
 pub const max_depth = wire.max_depth;
 
@@ -58,6 +60,8 @@ extern "c" fn zts_native_free(ptr: ?*anyopaque) void;
 
 /// One `NSMenu` handle plus the wire it currently renders (`command` → `MenuId`).
 const Menu = struct {
+    /// Monotonic token passed to ObjC (`@ptrFromInt(uid)`) so stale callbacks never deref freed memory.
+    uid: usize,
     /// `null` = the application menu bar.
     label: ?[]const u8,
     handle: *anyopaque,
@@ -66,13 +70,24 @@ const Menu = struct {
     window: ?*anyopaque = null,
 };
 
+var lock: cstr.SpinLock = .{};
+var next_uid: usize = 1;
 var menus: std.ArrayListUnmanaged(*Menu) = .empty;
-/// Menus with no attachment (the tray owns them); kept apart from `menus` so `findMenu(null)`
+/// Menus with no attachment (the tray owns them); kept apart from `menus` so `findMenuLocked(null)`
 /// keeps meaning "the application menu bar".
 var detached: std.ArrayListUnmanaged(*Menu) = .empty;
+/// Stack-local popup menus tracked only while `zts_menu_popup` is active.
+var popups: std.ArrayListUnmanaged(*Menu) = .empty;
 var activator: menu.Activator = .{};
 
-fn findMenu(label: ?[]const u8) ?*Menu {
+fn nextUidLocked() usize {
+    const uid = next_uid;
+    next_uid +%= 1;
+    if (next_uid == 0) next_uid = 1;
+    return uid;
+}
+
+fn findMenuLocked(label: ?[]const u8) ?*Menu {
     for (menus.items) |m| {
         const matches = if (label) |l| (m.label != null and std.mem.eql(u8, m.label.?, l)) else m.label == null;
         if (matches) return m;
@@ -80,29 +95,109 @@ fn findMenu(label: ?[]const u8) ?*Menu {
     return null;
 }
 
+fn findByUidLocked(uid: usize) ?*Menu {
+    for (menus.items) |m| {
+        if (m.uid == uid) return m;
+    }
+    for (detached.items) |m| {
+        if (m.uid == uid) return m;
+    }
+    for (popups.items) |m| {
+        if (m.uid == uid) return m;
+    }
+    return null;
+}
+
+fn removePopupLocked(target: *Menu) void {
+    for (popups.items, 0..) |m, i| {
+        if (m != target) continue;
+        _ = popups.orderedRemove(i);
+        return;
+    }
+}
+
+fn destroyMenu(m: *Menu) void {
+    zts_menu_free(m.handle);
+    if (m.wire) |*w| w.deinit();
+    if (m.label) |l| gpa.free(l);
+    gpa.destroy(m);
+}
+
 /// AppKit `action:` receiver → the core's `Activator`.
 fn onActivate(ctx: ?*anyopaque, command: u16) callconv(.c) void {
-    const m: *Menu = @ptrCast(@alignCast(ctx orelse return));
-    const w = m.wire orelse return;
-    const id = w.idForCommand(command) orelse return;
-    activator.call(activator.ctx, id);
+    const uid: usize = @intFromPtr(ctx orelse return);
+    if (uid == 0) return;
+
+    var stack_buf: [128]u8 = undefined;
+    var heap_buf: ?[]u8 = null;
+    defer if (heap_buf) |buf| gpa.free(buf);
+
+    lock.acquire();
+    const m = findByUidLocked(uid) orelse {
+        lock.release();
+        return;
+    };
+    const w = m.wire orelse {
+        lock.release();
+        return;
+    };
+    const id = w.idForCommand(command) orelse {
+        lock.release();
+        return;
+    };
+    const id_copy: []const u8 = if (id.len <= stack_buf.len) blk: {
+        @memcpy(stack_buf[0..id.len], id);
+        break :blk stack_buf[0..id.len];
+    } else blk: {
+        const dup = gpa.dupe(u8, id) catch {
+            lock.release();
+            return;
+        };
+        heap_buf = dup;
+        break :blk dup;
+    };
+    const act = activator;
+    lock.release();
+
+    act.call(act.ctx, id_copy);
 }
 
 fn ensureMenu(label: ?[]const u8) Error!*Menu {
-    if (findMenu(label)) |m| return m;
+    lock.acquire();
+    if (findMenuLocked(label)) |m| {
+        lock.release();
+        return m;
+    }
+    const uid = nextUidLocked();
+    lock.release();
 
     const copy = if (label) |l| (gpa.dupe(u8, l) catch return error.OutOfMemory) else null;
     errdefer if (copy) |c| gpa.free(c);
 
     const m = gpa.create(Menu) catch return error.OutOfMemory;
     errdefer gpa.destroy(m);
-    m.* = .{ .label = copy, .handle = undefined };
-    m.handle = zts_menu_new(onActivate, m) orelse return error.Unavailable;
+    const handle = zts_menu_new(onActivate, @ptrFromInt(uid)) orelse return error.Unavailable;
+    errdefer zts_menu_free(handle);
+    m.* = .{ .uid = uid, .label = copy, .handle = handle };
 
-    menus.append(gpa, m) catch {
-        zts_menu_free(m.handle);
-        return error.OutOfMemory;
-    };
+    var duplicate: ?*Menu = null;
+    lock.acquire();
+    if (findMenuLocked(label)) |existing| {
+        duplicate = existing;
+    } else {
+        menus.append(gpa, m) catch {
+            lock.release();
+            return error.OutOfMemory;
+        };
+    }
+    lock.release();
+
+    if (duplicate) |existing| {
+        zts_menu_free(handle);
+        gpa.destroy(m);
+        if (copy) |c| gpa.free(c);
+        return existing;
+    }
     return m;
 }
 
@@ -113,49 +208,81 @@ fn applyTo(m: *Menu, snapshot: menu.Snapshot) Error!void {
         next.deinit();
         return error.Failed;
     }
-    if (m.wire) |*old| old.deinit();
+
+    lock.acquire();
+    var old = m.wire;
     m.wire = next;
-    zts_menu_set_activator(m.handle, onActivate, m);
+    const uid = m.uid;
+    const handle = m.handle;
+    lock.release();
+
+    if (old) |*prev| prev.deinit();
+    zts_menu_set_activator(handle, onActivate, @ptrFromInt(uid));
 }
 
 fn applyApp(_: ?*anyopaque, snapshot: menu.Snapshot) Error!void {
     const m = try ensureMenu(null);
     try applyTo(m, snapshot);
-    zts_menu_set_app(m.handle);
+    lock.acquire();
+    const handle = m.handle;
+    lock.release();
+    zts_menu_set_app(handle);
 }
 
 fn applyWindow(_: ?*anyopaque, window: ?[]const u8, snapshot: menu.Snapshot) Error!void {
     const label = window orelse return applyApp(null, snapshot);
     const m = try ensureMenu(label);
     try applyTo(m, snapshot);
-    if (m.window) |ns_window| zts_menu_set_window(m.handle, ns_window);
+    lock.acquire();
+    const ns_window = m.window;
+    const handle = m.handle;
+    lock.release();
+    if (ns_window) |w| zts_menu_set_window(handle, w);
 }
 
 fn popup(_: ?*anyopaque, window: ?[]const u8, snapshot: menu.Snapshot, at: ?menu.Position) Error!void {
     var w = try wire.build(gpa, snapshot, .macos);
     defer w.deinit();
 
+    lock.acquire();
     const view: ?*anyopaque = blk: {
         const label = window orelse break :blk null;
-        const m = findMenu(label) orelse break :blk null;
+        const m = findMenuLocked(label) orelse break :blk null;
         break :blk m.window;
     };
+    const uid = nextUidLocked();
+    lock.release();
 
     // A throwaway handle: the popup blocks until dismissed, so nothing has to outlive this call.
-    // The stack-local `Menu` gives the C callback the wire it needs to map `command` → `MenuId`.
-    var temp: Menu = .{ .label = null, .handle = undefined, .wire = w, .window = view };
-    const handle = zts_menu_new(onActivate, &temp) orelse return error.Unavailable;
+    // The stack-local `Menu` is registered in `popups` so `onActivate` maps `command` → `MenuId`.
+    var temp: Menu = .{ .uid = uid, .label = null, .handle = undefined, .wire = w, .window = view };
+    const handle = zts_menu_new(onActivate, @ptrFromInt(uid)) orelse return error.Unavailable;
     defer zts_menu_free(handle);
     temp.handle = handle;
 
     if (zts_menu_apply(handle, w.entries.ptr, w.entries.len) != 0) return error.Failed;
+
+    lock.acquire();
+    popups.append(gpa, &temp) catch {
+        lock.release();
+        return error.OutOfMemory;
+    };
+    lock.release();
+    defer {
+        lock.acquire();
+        removePopupLocked(&temp);
+        lock.release();
+    }
+
     const position = at orelse menu.Position{ .x = 0, .y = 0 };
     const shown = zts_menu_popup(handle, view, position.x, position.y, if (at != null) 1 else 0);
     if (shown == 0) return error.Unavailable;
 }
 
 fn setActivatorImpl(_: ?*anyopaque, next: menu.Activator) void {
+    lock.acquire();
     activator = next;
+    lock.release();
 }
 
 const vtable = menu.Backend.VTable{
@@ -179,32 +306,44 @@ pub fn backend() menu.Backend {
 pub fn registerWindow(label: []const u8, ns_window: ?*anyopaque) Error!void {
     const handle = ns_window orelse return error.Unsupported;
     const m = try ensureMenu(label);
+    lock.acquire();
     m.window = handle;
-    if (m.wire != null) zts_menu_set_window(m.handle, handle);
+    const has_wire = m.wire != null;
+    const menu_handle = m.handle;
+    lock.release();
+    if (has_wire) zts_menu_set_window(menu_handle, handle);
 }
 
 /// Forgets a window (the `NSWindow` itself belongs to the host).
 pub fn unregisterWindow(label: []const u8) void {
+    var removed: ?*Menu = null;
+    lock.acquire();
     for (menus.items, 0..) |m, i| {
         if (m.label == null or !std.mem.eql(u8, m.label.?, label)) continue;
-        zts_menu_free(m.handle);
-        if (m.wire) |*w| w.deinit();
-        gpa.free(m.label.?);
-        gpa.destroy(m);
-        _ = menus.orderedRemove(i);
-        return;
+        removed = menus.orderedRemove(i);
+        break;
     }
+    lock.release();
+    if (removed) |m| destroyMenu(m);
 }
 
 /// The `NSMenu *` currently rendered for `label` (`null` = the app menu), if any.
 pub fn menuFor(label: ?[]const u8) ?*anyopaque {
-    const m = findMenu(label) orelse return null;
-    return zts_menu_root(m.handle);
+    lock.acquire();
+    const m = findMenuLocked(label) orelse {
+        lock.release();
+        return null;
+    };
+    const handle = m.handle;
+    lock.release();
+    return zts_menu_root(handle);
 }
 
 /// The opaque handle behind `label` (tests drive activations through it).
 pub fn handleFor(label: ?[]const u8) ?*anyopaque {
-    const m = findMenu(label) orelse return null;
+    lock.acquire();
+    defer lock.release();
+    const m = findMenuLocked(label) orelse return null;
     return m.handle;
 }
 
@@ -219,29 +358,38 @@ pub fn handleFor(label: ?[]const u8) ?*anyopaque {
 /// The returned handle must be released with `freeDetached`; the `NSMenu *` itself is
 /// `nsMenuOf(handle)`.
 pub fn buildDetached(snapshot: menu.Snapshot) Error!*anyopaque {
+    lock.acquire();
+    const uid = nextUidLocked();
+    lock.release();
+
     const m = gpa.create(Menu) catch return error.OutOfMemory;
     errdefer gpa.destroy(m);
-    m.* = .{ .label = null, .handle = undefined };
-    m.handle = zts_menu_new(onActivate, m) orelse return error.Unavailable;
+    m.* = .{ .uid = uid, .label = null, .handle = undefined };
+    m.handle = zts_menu_new(onActivate, @ptrFromInt(uid)) orelse return error.Unavailable;
     errdefer zts_menu_free(m.handle);
     try applyTo(m, snapshot);
+    errdefer if (m.wire) |*w| w.deinit();
+    lock.acquire();
     detached.append(gpa, m) catch {
-        zts_menu_free(m.handle);
+        lock.release();
         return error.OutOfMemory;
     };
+    lock.release();
     return m.handle;
 }
 
+/// Releases a detached menu handle returned by `buildDetached`.
 pub fn freeDetached(handle: ?*anyopaque) void {
     const target = handle orelse return;
+    var removed: ?*Menu = null;
+    lock.acquire();
     for (detached.items, 0..) |m, i| {
         if (m.handle != target) continue;
-        zts_menu_free(m.handle);
-        if (m.wire) |*w| w.deinit();
-        gpa.destroy(m);
-        _ = detached.orderedRemove(i);
-        return;
+        removed = detached.orderedRemove(i);
+        break;
     }
+    lock.release();
+    if (removed) |m| destroyMenu(m);
 }
 
 /// The `NSMenu *` behind a handle from `buildDetached` / `handleFor`.
@@ -251,20 +399,18 @@ pub fn nsMenuOf(handle: ?*anyopaque) ?*anyopaque {
 
 /// Clears the process-global registry (tests keep the fixtures isolated).
 pub fn resetForTesting() void {
-    for (menus.items) |m| {
-        zts_menu_free(m.handle);
-        if (m.wire) |*w| w.deinit();
-        if (m.label) |l| gpa.free(l);
-        gpa.destroy(m);
-    }
-    menus.clearRetainingCapacity();
-    for (detached.items) |m| {
-        zts_menu_free(m.handle);
-        if (m.wire) |*w| w.deinit();
-        gpa.destroy(m);
-    }
-    detached.clearRetainingCapacity();
+    lock.acquire();
+    var old_menus = menus;
+    menus = .empty;
+    var old_detached = detached;
+    detached = .empty;
     activator = .{};
+    lock.release();
+
+    for (old_menus.items) |m| destroyMenu(m);
+    old_menus.deinit(gpa);
+    for (old_detached.items) |m| destroyMenu(m);
+    old_detached.deinit(gpa);
 }
 
 // ============================================================================
@@ -355,11 +501,19 @@ test "cocoa activation reports the MenuId through the bridge object" {
     defer resetForTesting();
 
     const Recorder = struct {
-        var ids = [_][]const u8{ "", "", "", "" };
+        var bufs: [4][64]u8 = undefined;
+        var lens: [4]usize = .{ 0, 0, 0, 0 };
         var count: usize = 0;
         fn record(_: ?*anyopaque, id: []const u8) void {
-            if (count < ids.len) ids[count] = id;
+            if (count < bufs.len) {
+                const n = @min(id.len, bufs[count].len);
+                @memcpy(bufs[count][0..n], id[0..n]);
+                lens[count] = n;
+            }
             count += 1;
+        }
+        fn idAt(idx: usize) []const u8 {
+            return bufs[idx][0..lens[idx]];
         }
     };
     Recorder.count = 0;
@@ -374,10 +528,10 @@ test "cocoa activation reports the MenuId through the bridge object" {
     const handle = handleFor(null) orelse return error.NotAttached;
     try testing.expectEqual(@as(c_int, 1), zts_menu_fire(handle, 1));
     try testing.expectEqual(@as(usize, 1), Recorder.count);
-    try testing.expectEqualStrings("save", Recorder.ids[0]);
+    try testing.expectEqualStrings("save", Recorder.idAt(0));
 
     try testing.expectEqual(@as(c_int, 1), zts_menu_fire(handle, 2));
-    try testing.expectEqualStrings("grid", Recorder.ids[1]);
+    try testing.expectEqualStrings("grid", Recorder.idAt(1));
 
     // An unknown command is simply not found.
     try testing.expectEqual(@as(c_int, 0), zts_menu_fire(handle, 99));
@@ -409,6 +563,56 @@ test "cocoa per-window menus attach to the registered NSWindow" {
 
     unregisterWindow("main");
     try testing.expect(menuFor("main") == null);
+}
+
+test "cocoa popup accepts a registered NSWindow handle without selector crash" {
+    if (zts_menu_init() == 0) return error.SkipZigTest;
+    resetForTesting();
+    defer resetForTesting();
+
+    const window = zts_menu_window_new(320, 200) orelse return error.SkipZigTest;
+    defer zts_menu_window_free(window);
+    try registerWindow("main", window);
+
+    // Use an empty snapshot so AppKit converts NSWindow -> contentView and computes coordinates
+    // without entering a blocking modal tracking loop in headless CI.
+    const empty = [_]menu.Entry{};
+    backend().popup("main", .{ .entries = &empty }, .{ .x = 12, .y = 24 }) catch |err| switch (err) {
+        error.Unavailable => {},
+        else => return err,
+    };
+}
+
+test "cocoa menu activation allows re-entrant window removal without deadlock or UAF" {
+    if (zts_menu_init() == 0) return error.SkipZigTest;
+    resetForTesting();
+    defer resetForTesting();
+
+    const Reentrant = struct {
+        var buf: [64]u8 = undefined;
+        var len: usize = 0;
+        var count: usize = 0;
+        fn call(_: ?*anyopaque, id: []const u8) void {
+            const n = @min(id.len, buf.len);
+            @memcpy(buf[0..n], id[0..n]);
+            len = n;
+            count += 1;
+            unregisterWindow("reent");
+        }
+    };
+    Reentrant.count = 0;
+    Reentrant.len = 0;
+    backend().setActivator(.{ .call = Reentrant.call });
+
+    const entries = [_]menu.Entry{
+        .{ .kind = .item, .id = "close-self", .text = "Close", .depth = 0 },
+    };
+    try backend().applyWindowMenu("reent", .{ .entries = &entries });
+    const handle = handleFor("reent") orelse return error.NotAttached;
+    try testing.expectEqual(@as(c_int, 1), zts_menu_fire(handle, 1));
+    try testing.expectEqual(@as(usize, 1), Reentrant.count);
+    try testing.expectEqualStrings("close-self", Reentrant.buf[0..Reentrant.len]);
+    try testing.expect(handleFor("reent") == null);
 }
 
 test "the app menu handle is reusable and the backend fails closed without AppKit" {

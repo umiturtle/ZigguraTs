@@ -52,6 +52,10 @@ pub const Predefined = item.Predefined;
 pub const JsImage = item.JsImage;
 /// `tauri::menu::Icon` — untagged between a stock icon name and a `JsImage`.
 pub const Icon = item.Icon;
+/// An `Icon` paired with the heap buffer backing its `.image.path` or `.image.bytes`, if any.
+pub const ClonedIcon = item.ClonedIcon;
+/// Deep-copies `icon` into `allocator` so slices decoded from transient RPC arenas never dangle.
+pub const cloneIcon = item.cloneIcon;
 /// `MenuItemPayloadKind` — untagged: either `[rid, kind]` (an existing resource) or an inline
 /// options object. `zts_rpc` cannot express "array **or** object", so decoding is manual.
 pub const Spec = item.Spec;
@@ -98,6 +102,8 @@ pub const flatten = state.flatten;
 /// A menu tree node, stored inside the shared `plugin:resources` table so the JS side addresses it by
 /// handle (`rid`). Only menus mutate this; backends see `Snapshot`s instead.
 pub const Node = state.Node;
+/// Observer notified after a menu tree mutation so trays refresh only matching menus.
+pub const TrayObserver = state.TrayObserver;
 /// `plugin:menu` state: the owned `Node` trees, the handle table that connects them to
 /// `plugin:resources`, and the active `Backend`. Every public command starts here.
 pub const MenuState = state.MenuState;

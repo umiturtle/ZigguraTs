@@ -64,18 +64,35 @@ pub const TrayIconOptions = struct {
     menu_on_left_click: ?bool = null,
     /// Deprecated upstream alias of `menu_on_left_click`; kept for wire compatibility.
     show_menu_on_left_click: ?bool = null,
+    /// Explicitly clears the tray icon on update (distinct from `icon == null` meaning unchanged).
+    clear_icon: bool = false,
+    /// Explicitly detaches the tray menu on update (distinct from `menu == null` meaning unchanged).
+    clear_menu: bool = false,
+    /// Bitmask indicating which fields should be applied during an `update` call.
+    update_mask: UpdateMask = .{},
+
+    /// Bitmask telling a tray backend which fields changed in an `update` call.
+    pub const UpdateMask = packed struct(u8) {
+        /// The icon image or template flag changed.
+        icon: bool = true,
+        /// The hover tooltip changed.
+        tooltip: bool = true,
+        /// The title next to the icon changed.
+        title: bool = true,
+        /// The left-click menu behavior changed.
+        menu_on_left_click: bool = true,
+        /// The attached menu handle or snapshot changed.
+        menu: bool = true,
+        /// Reserved padding bits.
+        _pad: u3 = 0,
+        /// Mask with every updatable field enabled.
+        pub const all: UpdateMask = .{};
+    };
 
     /// Decodes the options object `plugin:tray|new` receives.
     pub fn decodeZtsJson(allocator: Allocator, raw: []const u8) rpc.DecodeError!TrayIconOptions {
-        const value = std.json.parseFromSliceLeaky(std.json.Value, allocator, raw, .{}) catch |err| return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => error.UnexpectedToken,
-        };
-        const obj = switch (value) {
-            .object => |o| o,
-            else => return error.UnexpectedToken,
-        };
-
+        const value = std.json.parseFromSliceLeaky(std.json.Value, allocator, raw, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.UnexpectedToken;
+        const obj = if (value == .object) value.object else return error.UnexpectedToken;
         var out: TrayIconOptions = .{};
         var it = obj.iterator();
         while (it.next()) |entry| {
@@ -85,14 +102,9 @@ pub const TrayIconOptions = struct {
                 out.id = stringOf(v) orelse return error.UnexpectedToken;
             } else if (std.mem.eql(u8, key, "menu")) {
                 if (v == .null) continue;
-                const tuple = switch (v) {
-                    .array => |a| a,
-                    else => return error.UnexpectedToken,
-                };
+                const tuple = if (v == .array) v.array else return error.UnexpectedToken;
                 if (tuple.items.len != 2) return error.UnexpectedToken;
-                const rid = u53Of(tuple.items[0]) orelse return error.UnexpectedToken;
-                const kind = itemKindOf(tuple.items[1]) orelse return error.UnknownField;
-                out.menu = .{ rid, kind };
+                out.menu = .{ u53Of(tuple.items[0]) orelse return error.UnexpectedToken, itemKindOf(tuple.items[1]) orelse return error.UnknownField };
             } else if (std.mem.eql(u8, key, "icon")) {
                 out.icon = if (v == .null) null else (menu.Icon.fromValue(v) orelse return error.UnexpectedToken);
             } else if (std.mem.eql(u8, key, "tooltip")) {
@@ -156,23 +168,16 @@ pub const TrayEvent = struct {
     }
 };
 
-// ============================================================================
-// Backend vtable
-// ============================================================================
-
-/// Receiver for tray interactions (click / double-click / hover). The native backend reports the
-/// raw `TrayEvent`; the core forwards it into the tray's `Channel<TrayEvent>`.
+/// Receiver for tray interactions (click / double-click / hover).
 pub const Emitter = struct {
     /// Opaque pointer passed back to `emit`.
     ctx: ?*anyopaque = null,
     /// Delivers a `TrayEvent` to the JS `Channel<TrayEvent>`.
     emit: *const fn (ctx: ?*anyopaque, event: TrayEvent) void = noop,
-
     fn noop(_: ?*anyopaque, _: TrayEvent) void {}
 };
 
-/// A native tray backend (AppKit `NSStatusItem`, Win32 `Shell_NotifyIcon`, GTK `StatusIcon`) plus the
-/// function table `TrayState` drives. `Mock` records calls so all three OSes run the same assertions.
+/// Native tray backend vtable (`NSStatusItem`, `Shell_NotifyIcon`, `GtkStatusIcon`).
 pub const Backend = struct {
     /// Opaque pointer handed back to every vtable entry.
     ctx: ?*anyopaque = null,
@@ -181,11 +186,11 @@ pub const Backend = struct {
 
     /// The operations a native tray backend must provide.
     pub const VTable = struct {
-        /// Creates (or replaces) the tray `id`. `menu` is the flattened menu to attach, if any.
+        /// Creates (or replaces) the tray `id`. `menu_snapshot` is the flattened menu, if any.
         create: *const fn (ctx: ?*anyopaque, id: []const u8, options: TrayIconOptions, menu_snapshot: ?menu.Snapshot) TrayError!void,
-        /// Applies `options` to an existing tray (`null` members mean "unchanged" where the toolkit
-        /// supports it; the core always passes the full current state).
+        /// Applies `options` to an existing tray.
         update: *const fn (ctx: ?*anyopaque, id: []const u8, options: TrayIconOptions, menu_snapshot: ?menu.Snapshot) TrayError!void,
+        /// Removes the tray `id`.
         remove: *const fn (ctx: ?*anyopaque, id: []const u8) TrayError!void,
         /// Shows / hides the icon without touching the rest of the tray state.
         set_visible: *const fn (ctx: ?*anyopaque, id: []const u8, visible: bool) TrayError!void,
@@ -197,7 +202,7 @@ pub const Backend = struct {
     pub fn create(self: Backend, id: []const u8, options: TrayIconOptions, snapshot: ?menu.Snapshot) TrayError!void {
         return self.vtable.create(self.ctx, id, options, snapshot);
     }
-    /// Applies the full current options to an existing tray.
+    /// Applies options to an existing tray.
     pub fn update(self: Backend, id: []const u8, options: TrayIconOptions, snapshot: ?menu.Snapshot) TrayError!void {
         return self.vtable.update(self.ctx, id, options, snapshot);
     }
@@ -215,7 +220,7 @@ pub const Backend = struct {
     }
 };
 
-/// Fallback backend, identical in spirit to `menu.StubBackend`.
+/// Fallback backend: every operation reports `error.Unavailable`.
 pub const StubBackend = struct {
     /// The fallback table: every operation reports `error.Unavailable`.
     pub const vtable = Backend.VTable{
@@ -237,17 +242,15 @@ pub const StubBackend = struct {
     }
 };
 
-// ============================================================================
-// State
-// ============================================================================
-
-/// `plugin:tray` state: the live trays, the shared menu tree they attach to, and the resource table
-/// that gives the JS side its handles.
+/// `plugin:tray` state: live trays, attached menu state, and resource table handles.
 pub const TrayState = struct {
     /// Allocator that owns the recorded options.
     allocator: Allocator,
     /// IO reactor used for the state mutex.
     io: Io,
+    /// Synchronizes `trays`, `channels`, and `next_id`. Never hold `mu` while calling
+    /// `resources.*`, `menu_state.*`, `backend.*`, or `channel.send`.
+    mu: Io.Mutex = .init,
     /// Shared `plugin:resources` table: the JS side addresses a tray by handle.
     resources: *ResourceTable,
     /// Menu tree the trays attach to.
@@ -267,6 +270,7 @@ pub const TrayState = struct {
         options: OwnedOptions,
         /// `plugin:resources` handle handed to JS (`get_by_id` must return the *same* one).
         rid: u53 = 0,
+        /// Whether the tray icon is currently visible.
         visible: bool = true,
     };
 
@@ -278,49 +282,79 @@ pub const TrayState = struct {
         call_ctx: ?core.CallContext = null,
     };
 
-    /// `TrayIconOptions` with every string copied into `TrayState.allocator`.
+    /// `TrayIconOptions` with every string and icon payload copied into `TrayState.allocator`.
     pub const OwnedOptions = struct {
+        /// Tray id slice backed by `id_buf`.
         id: []const u8 = "",
+        /// Whether a menu handle is attached.
         has_menu: bool = false,
+        /// Resource id of the attached menu.
         menu_rid: u53 = 0,
+        /// Kind of the attached menu resource.
         menu_kind: menu.ItemKind = .Menu,
+        /// Icon override, with slice payloads backed by `icon_buf`.
         icon: ?menu.Icon = null,
+        /// Hover tooltip backed by `tooltip_buf`.
         tooltip: ?[]const u8 = null,
+        /// Title backed by `title_buf`.
         title: ?[]const u8 = null,
+        /// Temporary directory path backed by `temp_dir_path_buf`.
         temp_dir_path: ?[]const u8 = null,
+        /// Whether macOS treats the icon as a template image.
         icon_as_template: ?bool = null,
+        /// Whether a left click opens the tray menu.
         menu_on_left_click: ?bool = null,
+        /// Deprecated alias of `menu_on_left_click`.
         show_menu_on_left_click: ?bool = null,
-        owned: std.ArrayListUnmanaged([]u8) = .empty,
+        /// Owned heap buffer backing `id`.
+        id_buf: ?[]u8 = null,
+        /// Owned heap buffer backing `tooltip`.
+        tooltip_buf: ?[]u8 = null,
+        /// Owned heap buffer backing `title`.
+        title_buf: ?[]u8 = null,
+        /// Owned heap buffer backing `temp_dir_path`.
+        temp_dir_path_buf: ?[]u8 = null,
+        /// Owned heap buffer backing `icon.image.path` or `icon.image.bytes`.
+        icon_buf: ?[]u8 = null,
 
+        /// Frees every owned buffer held by this options record.
         pub fn deinit(self: *OwnedOptions, allocator: Allocator) void {
-            for (self.owned.items) |s| allocator.free(s);
-            self.owned.deinit(allocator);
+            inline for (.{ "id_buf", "tooltip_buf", "title_buf", "temp_dir_path_buf", "icon_buf" }) |name| {
+                if (@field(self, name)) |b| allocator.free(b);
+            }
+            self.* = .{};
         }
 
-        fn adopt(self: *OwnedOptions, allocator: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
-            const copy = try allocator.dupe(u8, bytes);
-            errdefer allocator.free(copy);
-            try self.owned.append(allocator, copy);
+        fn replaceOpt(allocator: Allocator, slot: *?[]u8, value: ?[]const u8) Allocator.Error!?[]const u8 {
+            const copy: ?[]u8 = if (value) |bytes| try allocator.dupe(u8, bytes) else null;
+            if (slot.*) |old| allocator.free(old);
+            slot.* = copy;
             return copy;
         }
 
+        fn replaceIcon(self: *OwnedOptions, allocator: Allocator, icon: ?menu.Icon) Allocator.Error!void {
+            const cloned = try menu.cloneIcon(allocator, icon);
+            if (self.icon_buf) |old| allocator.free(old);
+            self.icon_buf = cloned.buf;
+            self.icon = cloned.icon;
+        }
+
+        /// Copies `options` into an owned record backed by `allocator`.
         pub fn from(allocator: Allocator, options: TrayIconOptions) Allocator.Error!OwnedOptions {
-            var out: OwnedOptions = .{};
+            var out: OwnedOptions = .{
+                .has_menu = options.menu != null,
+                .menu_rid = if (options.menu) |m| m[0] else 0,
+                .menu_kind = if (options.menu) |m| m[1] else .Menu,
+                .icon_as_template = options.icon_as_template,
+                .menu_on_left_click = options.menu_on_left_click,
+                .show_menu_on_left_click = options.show_menu_on_left_click,
+            };
             errdefer out.deinit(allocator);
-            if (options.id) |id| out.id = try out.adopt(allocator, id);
-            if (options.menu) |m| {
-                out.has_menu = true;
-                out.menu_rid = m[0];
-                out.menu_kind = m[1];
-            }
-            out.icon = options.icon;
-            if (options.tooltip) |v| out.tooltip = try out.adopt(allocator, v);
-            if (options.title) |v| out.title = try out.adopt(allocator, v);
-            if (options.temp_dir_path) |v| out.temp_dir_path = try out.adopt(allocator, v);
-            out.icon_as_template = options.icon_as_template;
-            out.menu_on_left_click = options.menu_on_left_click;
-            out.show_menu_on_left_click = options.show_menu_on_left_click;
+            if (try replaceOpt(allocator, &out.id_buf, options.id)) |s| out.id = s;
+            try out.replaceIcon(allocator, options.icon);
+            out.tooltip = try replaceOpt(allocator, &out.tooltip_buf, options.tooltip);
+            out.title = try replaceOpt(allocator, &out.title_buf, options.title);
+            out.temp_dir_path = try replaceOpt(allocator, &out.temp_dir_path_buf, options.temp_dir_path);
             return out;
         }
 
@@ -342,13 +376,7 @@ pub const TrayState = struct {
 
     /// Creates empty state that draws through `StubBackend`.
     pub fn init(allocator: Allocator, io: Io, resources: *ResourceTable, menu_state: *menu.MenuState) TrayState {
-        return .{
-            .allocator = allocator,
-            .io = io,
-            .resources = resources,
-            .menu_state = menu_state,
-            .backend = .{ .vtable = &StubBackend.vtable },
-        };
+        return .{ .allocator = allocator, .io = io, .resources = resources, .menu_state = menu_state, .backend = .{ .vtable = &StubBackend.vtable } };
     }
 
     /// Returns a copy of `self` that draws through `backend`.
@@ -358,8 +386,9 @@ pub const TrayState = struct {
         return copy;
     }
 
-    /// Removes every tray from the backend and frees the recorded options.
+    /// Detaches from `menu_state` and frees the recorded tray options and channels.
     pub fn deinit(self: *TrayState) void {
+        self.menu_state.clearTrayObserver(self);
         var it = self.trays.iterator();
         while (it.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
@@ -371,24 +400,25 @@ pub const TrayState = struct {
         self.channels.deinit(self.allocator);
     }
 
-    /// Snapshot of the tray's menu, or `null` when the tray has none.
-    fn menuSnapshot(self: *TrayState, scratch: Allocator, record: *TrayRecord) TrayError!?menu.Snapshot {
-        if (!record.options.has_menu) return null;
-        const node = self.menu_state.lookup(record.options.menu_rid, record.options.menu_kind) orelse return null;
-        const entries = menu.flatten(scratch, node) catch return error.OutOfMemory;
-        return .{ .entries = entries };
+    fn menuSnapshot(self: *TrayState, scratch: Allocator, menu_rid: u53, menu_kind: menu.ItemKind) TrayError!?menu.Snapshot {
+        const entries = self.menu_state.snapshotFor(scratch, menu_rid, menu_kind) catch return error.OutOfMemory;
+        return .{ .entries = entries orelse return null };
     }
 
     /// Called by native backends (and the `Mock`) when the user interacts with a tray icon.
     pub fn emit(self: *TrayState, scratch: Allocator, event: TrayEvent) void {
-        const entry = self.channels.getPtr(event.id) orelse return;
+        self.mu.lockUncancelable(self.io);
+        const ptr = self.channels.getPtr(event.id) orelse return self.mu.unlock(self.io);
+        var entry: EventChannel = ptr.*;
+        if (!ptr.channel.closed) ptr.channel.next_index += 1;
+        self.mu.unlock(self.io);
         const call_ctx = entry.call_ctx orelse return;
         entry.channel.send(call_ctx.host, call_ctx.window_id, scratch, event) catch {};
     }
 
-    /// Points the backend's interaction receiver at this state (before every apply).
     fn syncEmitter(self: *TrayState) void {
         self.backend.setEmitter(.{ .ctx = self, .emit = emitterThunk });
+        self.menu_state.setTrayObserver(.{ .ctx = self, .call = menuObserverThunk });
     }
 
     fn emitterThunk(ctx: ?*anyopaque, event: TrayEvent) void {
@@ -396,39 +426,79 @@ pub const TrayState = struct {
         self.emit(self.allocator, event);
     }
 
-    /// Re-pushes every tray menu after a `plugin:menu` mutation.
-    pub fn refreshMenus(self: *TrayState, scratch: Allocator) TrayError!void {
-        self.syncEmitter();
+    fn menuObserverThunk(ctx: ?*anyopaque, scratch: Allocator, menu_rid: u53) menu.MenuError!void {
+        const self: *TrayState = @ptrCast(@alignCast(ctx orelse return));
+        self.refreshMenuForRid(scratch, menu_rid) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.Failed;
+    }
+
+    const RefreshTarget = struct { id: []const u8, menu_rid: u53, menu_kind: menu.ItemKind, opts: TrayIconOptions };
+
+    fn refreshMatching(self: *TrayState, scratch: Allocator, target_rid: ?u53) TrayError!void {
+        var targets: std.ArrayListUnmanaged(RefreshTarget) = .empty;
+        self.mu.lockUncancelable(self.io);
+        var err_out: ?TrayError = null;
         var it = self.trays.iterator();
         while (it.next()) |entry| {
-            if (!entry.value_ptr.options.has_menu) continue;
-            const snapshot = try self.menuSnapshot(scratch, entry.value_ptr);
-            try self.backend.update(entry.key_ptr.*, entry.value_ptr.options.toOptions(), snapshot);
+            const opts = entry.value_ptr.options;
+            if (!opts.has_menu) continue;
+            if (target_rid) |rid| if (opts.menu_rid != rid) continue;
+            const id_copy = scratch.dupe(u8, entry.key_ptr.*) catch {
+                err_out = error.OutOfMemory;
+                break;
+            };
+            const snap_opts = OwnedOptions.from(scratch, opts.toOptions()) catch {
+                err_out = error.OutOfMemory;
+                break;
+            };
+            var wire_opts = snap_opts.toOptions();
+            wire_opts.update_mask = .{ .icon = false, .tooltip = false, .title = false, .menu_on_left_click = false, .menu = true };
+            targets.append(scratch, .{ .id = id_copy, .menu_rid = opts.menu_rid, .menu_kind = opts.menu_kind, .opts = wire_opts }) catch {
+                err_out = error.OutOfMemory;
+                break;
+            };
         }
+        self.mu.unlock(self.io);
+        if (err_out) |e| return e;
+        if (targets.items.len == 0) return;
+        self.syncEmitter();
+        for (targets.items) |t| try self.backend.update(t.id, t.opts, try self.menuSnapshot(scratch, t.menu_rid, t.menu_kind));
+    }
+
+    /// Re-pushes only trays whose attached menu matches `menu_rid`.
+    pub fn refreshMenuForRid(self: *TrayState, scratch: Allocator, menu_rid: u53) TrayError!void {
+        return self.refreshMatching(scratch, menu_rid);
+    }
+
+    /// Re-pushes every tray menu after a `plugin:menu` mutation.
+    pub fn refreshMenus(self: *TrayState, scratch: Allocator) TrayError!void {
+        return self.refreshMatching(scratch, null);
     }
 };
 
-// ============================================================================
-// Mock backend
-// ============================================================================
-
-/// Recording backend used by tests: every `create` / `update` / `remove` / `set_visible` call is
-/// appended, so a test can assert the sequence instead of a rendered picture.
+/// Recording backend used by tests.
 pub const Mock = struct {
     /// Which backend entry was called.
     pub const CallKind = enum { create, update, remove, set_visible };
-
     /// One recorded backend call, with owned copies of everything the backend saw.
     pub const Call = struct {
         /// The entry point that was called.
         kind: CallKind,
         /// Tray id the call targeted.
         id: []const u8,
-        /// `null` when the tray has no menu; otherwise the flattened menu ids.
+        /// Flattened menu ids (`len == 0` when no menu snapshot was passed).
         menu_ids: []const []const u8,
+        /// Recorded tooltip, if any.
         tooltip: ?[]const u8 = null,
+        /// Recorded title, if any.
         title: ?[]const u8 = null,
+        /// Recorded visibility flag for `set_visible`.
         visible: ?bool = null,
+        /// Update bitmask observed by the backend.
+        update_mask: TrayIconOptions.UpdateMask = .{},
+        /// Whether `clear_icon` was set on this call.
+        clear_icon: bool = false,
+        /// Whether `clear_menu` was set on this call.
+        clear_menu: bool = false,
     };
 
     /// Allocator that owns the recorded ids, tooltips and titles.
@@ -462,62 +532,33 @@ pub const Mock = struct {
 
     /// The most recent call, or `null` when nothing has been applied yet.
     pub fn lastCall(self: *Mock) ?Call {
-        if (self.calls.items.len == 0) return null;
-        return self.calls.items[self.calls.items.len - 1];
+        return if (self.calls.items.len == 0) null else self.calls.items[self.calls.items.len - 1];
     }
 
-    const vtable = Backend.VTable{
-        .create = create,
-        .update = update,
-        .remove = remove,
-        .set_visible = setVisible,
-        .set_emitter = setEmitter,
-    };
-
+    const vtable = Backend.VTable{ .create = create, .update = update, .remove = remove, .set_visible = setVisible, .set_emitter = setEmitter };
     fn setEmitter(ctx: ?*anyopaque, emitter: Emitter) void {
         const self: *Mock = @ptrCast(@alignCast(ctx.?));
         self.emitter = emitter;
     }
-
-    /// Simulates a user interaction with tray `id` (native backends do the same).
+    /// Simulates a user interaction with tray `id`.
     pub fn interact(self: *Mock, event: TrayEvent) void {
         if (self.emitter) |emitter| emitter.emit(emitter.ctx, event);
     }
-
     fn create(ctx: ?*anyopaque, id: []const u8, options: TrayIconOptions, snapshot: ?menu.Snapshot) TrayError!void {
         return record(ctx, .create, id, options, snapshot);
     }
-
     fn update(ctx: ?*anyopaque, id: []const u8, options: TrayIconOptions, snapshot: ?menu.Snapshot) TrayError!void {
         return record(ctx, .update, id, options, snapshot);
     }
-
     fn remove(ctx: ?*anyopaque, id: []const u8) TrayError!void {
         const self: *Mock = @ptrCast(@alignCast(ctx.?));
-        try self.calls.append(self.allocator, .{
-            .kind = .remove,
-            .id = try self.allocator.dupe(u8, id),
-            .menu_ids = try self.allocator.alloc([]const u8, 0),
-        });
+        try self.calls.append(self.allocator, .{ .kind = .remove, .id = try self.allocator.dupe(u8, id), .menu_ids = try self.allocator.alloc([]const u8, 0) });
     }
-
     fn setVisible(ctx: ?*anyopaque, id: []const u8, visible: bool) TrayError!void {
         const self: *Mock = @ptrCast(@alignCast(ctx.?));
-        try self.calls.append(self.allocator, .{
-            .kind = .set_visible,
-            .id = try self.allocator.dupe(u8, id),
-            .menu_ids = try self.allocator.alloc([]const u8, 0),
-            .visible = visible,
-        });
+        try self.calls.append(self.allocator, .{ .kind = .set_visible, .id = try self.allocator.dupe(u8, id), .menu_ids = try self.allocator.alloc([]const u8, 0), .visible = visible });
     }
-
-    fn record(
-        ctx: ?*anyopaque,
-        kind: CallKind,
-        id: []const u8,
-        options: TrayIconOptions,
-        snapshot: ?menu.Snapshot,
-    ) TrayError!void {
+    fn record(ctx: ?*anyopaque, kind: CallKind, id: []const u8, options: TrayIconOptions, snapshot: ?menu.Snapshot) TrayError!void {
         const self: *Mock = @ptrCast(@alignCast(ctx.?));
         const ids = try self.allocator.alloc([]const u8, if (snapshot) |s| s.entries.len else 0);
         errdefer self.allocator.free(ids);
@@ -528,244 +569,267 @@ pub const Mock = struct {
             .menu_ids = ids,
             .tooltip = if (options.tooltip) |t| try self.allocator.dupe(u8, t) else null,
             .title = if (options.title) |t| try self.allocator.dupe(u8, t) else null,
+            .update_mask = options.update_mask,
+            .clear_icon = options.clear_icon,
+            .clear_menu = options.clear_menu,
         });
     }
 };
 
-// ============================================================================
-// RPC commands
-// ============================================================================
-
-/// The `plugin:tray|*` RPC namespace (`create`, `update`, `remove`, …). Mounted by
-/// `withCorePlugins()`; every command resolves its tray through `TrayState`.
+/// The `plugin:tray|*` RPC namespace (`create`, `update`, `remove`, …).
 pub const Commands = struct {
     /// Every command in this namespace starts with this prefix.
     pub const rpc_prefix = "plugin:tray|";
     /// The state type `zts_rpc` resolves per app; identical to `TrayState` here.
     pub const RpcState = TrayState;
-
     const Created = struct { u53, []const u8 };
 
     fn callCtx(ctx: *rpc.Ctx) ?core.CallContext {
-        const ptr = ctx.getEnv(core.CallContext) orelse return null;
-        return ptr.*;
+        return if (ctx.getEnv(core.CallContext)) |ptr| ptr.* else null;
     }
 
     /// `TrayIcon.new({ options, handler })` — returns `[rid, id]`.
-    pub fn new(ctx: *rpc.Ctx, state: *TrayState, args: struct {
-        options: TrayIconOptions = .{},
-        handler: ?Channel(TrayEvent) = null,
-    }) TrayError!Created {
+    pub fn new(ctx: *rpc.Ctx, state: *TrayState, args: struct { options: TrayIconOptions = .{}, handler: ?Channel(TrayEvent) = null }) TrayError!Created {
         var options = args.options;
         if (options.id == null) {
-            options.id = std.fmt.allocPrint(ctx.scratch, "{d}", .{state.next_id}) catch return error.OutOfMemory;
+            state.mu.lockUncancelable(state.io);
+            const seq = state.next_id;
             state.next_id += 1;
+            state.mu.unlock(state.io);
+            options.id = std.fmt.allocPrint(ctx.scratch, "{d}", .{seq}) catch return error.OutOfMemory;
         }
         const id = options.id.?;
-
         var owned = TrayState.OwnedOptions.from(state.allocator, options) catch return error.OutOfMemory;
-        errdefer owned.deinit(state.allocator);
+        var committed = false;
+        errdefer if (!committed) owned.deinit(state.allocator);
+
+        const snapshot = if (owned.has_menu) try state.menuSnapshot(ctx.scratch, owned.menu_rid, owned.menu_kind) else null;
+        state.syncEmitter();
+        try state.backend.create(id, owned.toOptions(), snapshot);
 
         const key = state.allocator.dupe(u8, id) catch return error.OutOfMemory;
-        errdefer state.allocator.free(key);
-        if (try state.trays.fetchPut(state.allocator, key, .{ .options = owned })) |old| {
-            state.allocator.free(old.key);
-            var previous = old.value.options;
-            previous.deinit(state.allocator);
-        }
-
-        const record = state.trays.getPtr(id).?;
-        const snapshot = try state.menuSnapshot(ctx.scratch, record);
-        state.syncEmitter();
-        try state.backend.create(id, record.options.toOptions(), snapshot);
-
-        if (args.handler) |handler| {
-            const ch_key = state.allocator.dupe(u8, id) catch return error.OutOfMemory;
-            errdefer state.allocator.free(ch_key);
-            try state.channels.put(state.allocator, ch_key, .{
-                .channel = handler,
-                .call_ctx = callCtx(ctx),
-            });
-        }
-
+        errdefer if (!committed) state.allocator.free(key);
+        const ch_key: ?[]u8 = if (args.handler != null) (state.allocator.dupe(u8, id) catch return error.OutOfMemory) else null;
+        errdefer if (!committed) if (ch_key) |ck| state.allocator.free(ck);
         const handle_id = state.allocator.dupe(u8, id) catch return error.OutOfMemory;
         const rid = state.resources.insertOwned(TrayHandle, .{ .allocator = state.allocator, .id = handle_id }) catch {
             state.allocator.free(handle_id);
             return error.OutOfMemory;
         };
-        if (state.trays.getPtr(id)) |entry_record| {
-            if (entry_record.rid != 0) state.resources.closeRid(entry_record.rid) catch {};
-            entry_record.rid = rid;
+        errdefer if (!committed) state.resources.closeRid(rid) catch {};
+
+        state.mu.lockUncancelable(state.io);
+        state.trays.ensureUnusedCapacity(state.allocator, 1) catch {
+            state.mu.unlock(state.io);
+            return error.OutOfMemory;
+        };
+        if (args.handler != null) state.channels.ensureUnusedCapacity(state.allocator, 1) catch {
+            state.mu.unlock(state.io);
+            return error.OutOfMemory;
+        };
+        const tray_gop = state.trays.getOrPutAssumeCapacity(key);
+        var prev_tray_opts: ?TrayState.OwnedOptions = null;
+        var prev_rid: u53 = 0;
+        var free_new_key = false;
+        if (tray_gop.found_existing) {
+            prev_tray_opts = tray_gop.value_ptr.options;
+            prev_rid = tray_gop.value_ptr.rid;
+            free_new_key = true;
         }
+        tray_gop.value_ptr.* = .{ .options = owned, .rid = rid };
+
+        var free_ch_key: ?[]const u8 = null;
+        if (args.handler) |h| {
+            const ch_gop = state.channels.getOrPutAssumeCapacity(ch_key.?);
+            if (ch_gop.found_existing) free_ch_key = ch_key.?;
+            ch_gop.value_ptr.* = .{ .channel = h, .call_ctx = callCtx(ctx) };
+        } else if (state.channels.fetchRemove(id)) |old_ch| {
+            free_ch_key = old_ch.key;
+        }
+        committed = true;
+        state.mu.unlock(state.io);
+
+        if (free_new_key) state.allocator.free(key);
+        if (prev_tray_opts) |*previous| previous.deinit(state.allocator);
+        if (prev_rid != 0) state.resources.closeRid(prev_rid) catch {};
+        if (free_ch_key) |ck| state.allocator.free(ck);
         return .{ rid, id };
     }
 
     /// `get_by_id` — the handle for a tray id, or `null` when it is gone.
     pub fn get_by_id(ctx: *rpc.Ctx, state: *TrayState, args: struct { id: []const u8 }) TrayError!?u53 {
         _ = ctx;
-        const record = state.trays.getPtr(args.id) orelse return null;
-        return record.rid;
+        state.mu.lockUncancelable(state.io);
+        defer state.mu.unlock(state.io);
+        return if (state.trays.getPtr(args.id)) |record| record.rid else null;
     }
 
     /// `remove_by_id` — destroys the tray and its channel.
     pub fn remove_by_id(ctx: *rpc.Ctx, state: *TrayState, args: struct { id: []const u8 }) TrayError!void {
         _ = ctx;
-        if (state.trays.fetchRemove(args.id)) |entry| {
-            state.allocator.free(entry.key);
-            var options = entry.value.options;
-            options.deinit(state.allocator);
-        } else return error.NotFound;
-        if (state.channels.fetchRemove(args.id)) |entry| state.allocator.free(entry.key);
+        state.mu.lockUncancelable(state.io);
+        const removed_tray = state.trays.fetchRemove(args.id) orelse {
+            state.mu.unlock(state.io);
+            return error.NotFound;
+        };
+        const removed_ch = state.channels.fetchRemove(args.id);
+        state.mu.unlock(state.io);
+
+        state.allocator.free(removed_tray.key);
+        var options = removed_tray.value.options;
+        options.deinit(state.allocator);
+        if (removed_ch) |entry| state.allocator.free(entry.key);
         state.syncEmitter();
         try state.backend.remove(args.id);
     }
 
-    /// One state change applied to an existing tray. Values are passed explicitly (nested `fn`
-    /// cannot capture locals) and then re-pushed to the backend as a full snapshot.
+    /// One state change applied to an existing tray.
     pub const Mutation = union(enum) {
+        /// Replace or clear the icon.
         icon: ?menu.Icon,
+        /// Attach or detach a menu handle.
         menu: ?struct { u53, menu.ItemKind },
+        /// Replace or clear the tooltip.
         tooltip: ?[]const u8,
+        /// Replace or clear the title.
         title: ?[]const u8,
+        /// Replace or clear the temporary icon directory.
         temp_dir_path: ?[]const u8,
+        /// Toggle macOS template icon rendering.
         icon_as_template: bool,
+        /// Toggle opening the menu on left click.
         show_menu_on_left_click: bool,
+        /// Replace or clear the icon and its template flag together.
         icon_with_template: struct { icon: ?menu.Icon, as_template: bool },
     };
 
+    fn maskFor(mutation: Mutation) TrayIconOptions.UpdateMask {
+        var m = TrayIconOptions.UpdateMask{ .icon = false, .tooltip = false, .title = false, .menu_on_left_click = false, .menu = false };
+        switch (mutation) {
+            .icon, .icon_as_template, .icon_with_template => m.icon = true,
+            .menu => m.menu = true,
+            .tooltip => m.tooltip = true,
+            .title => m.title = true,
+            .show_menu_on_left_click => m.menu_on_left_click = true,
+            .temp_dir_path => {},
+        }
+        return m;
+    }
+
     fn update(ctx: *rpc.Ctx, state: *TrayState, id: []const u8, mutation: Mutation) TrayError!void {
-        const record = state.trays.getPtr(id) orelse return error.BadResourceId;
-        try apply(record, state.allocator, mutation);
-        const snapshot = try state.menuSnapshot(ctx.scratch, record);
+        state.mu.lockUncancelable(state.io);
+        const record = state.trays.getPtr(id) orelse {
+            state.mu.unlock(state.io);
+            return error.BadResourceId;
+        };
+        apply(record, state.allocator, mutation) catch |err| {
+            state.mu.unlock(state.io);
+            return err;
+        };
+        const snap_owned = TrayState.OwnedOptions.from(ctx.scratch, record.options.toOptions()) catch {
+            state.mu.unlock(state.io);
+            return error.OutOfMemory;
+        };
+        state.mu.unlock(state.io);
+
+        var opts = snap_owned.toOptions();
+        opts.update_mask = maskFor(mutation);
+        opts.clear_icon = switch (mutation) {
+            .icon => |i| i == null,
+            .icon_with_template => |v| v.icon == null,
+            else => false,
+        };
+        opts.clear_menu = (mutation == .menu and mutation.menu == null);
+        const snapshot = if (mutation == .menu and mutation.menu != null)
+            try state.menuSnapshot(ctx.scratch, mutation.menu.?[0], mutation.menu.?[1])
+        else
+            null;
         state.syncEmitter();
-        try state.backend.update(id, record.options.toOptions(), snapshot);
+        try state.backend.update(id, opts, snapshot);
     }
 
     fn apply(record: *TrayState.TrayRecord, alloc: Allocator, mutation: Mutation) TrayError!void {
+        const o = &record.options;
         switch (mutation) {
-            .icon => |icon| record.options.icon = icon,
+            .icon => |icon| o.replaceIcon(alloc, icon) catch return error.OutOfMemory,
             .menu => |m| {
-                if (m) |target| {
-                    record.options.has_menu = true;
-                    record.options.menu_rid = target[0];
-                    record.options.menu_kind = target[1];
-                } else record.options.has_menu = false;
+                o.has_menu = m != null;
+                if (m) |t| {
+                    o.menu_rid = t[0];
+                    o.menu_kind = t[1];
+                }
             },
-            .tooltip => |value| record.options.tooltip = try adoptOpt(&record.options, alloc, value),
-            .title => |value| record.options.title = try adoptOpt(&record.options, alloc, value),
-            .temp_dir_path => |value| record.options.temp_dir_path = try adoptOpt(&record.options, alloc, value),
-            .icon_as_template => |value| record.options.icon_as_template = value,
-            .show_menu_on_left_click => |value| record.options.show_menu_on_left_click = value,
-            .icon_with_template => |value| {
-                record.options.icon = value.icon;
-                record.options.icon_as_template = value.as_template;
+            .tooltip => |v| o.tooltip = TrayState.OwnedOptions.replaceOpt(alloc, &o.tooltip_buf, v) catch return error.OutOfMemory,
+            .title => |v| o.title = TrayState.OwnedOptions.replaceOpt(alloc, &o.title_buf, v) catch return error.OutOfMemory,
+            .temp_dir_path => |v| o.temp_dir_path = TrayState.OwnedOptions.replaceOpt(alloc, &o.temp_dir_path_buf, v) catch return error.OutOfMemory,
+            .icon_as_template => |v| o.icon_as_template = v,
+            .show_menu_on_left_click => |v| o.show_menu_on_left_click = v,
+            .icon_with_template => |v| {
+                o.replaceIcon(alloc, v.icon) catch return error.OutOfMemory;
+                o.icon_as_template = v.as_template;
             },
         }
     }
 
-    fn adoptOpt(options: *TrayState.OwnedOptions, alloc: Allocator, value: ?[]const u8) TrayError!?[]const u8 {
-        const bytes = value orelse return null;
-        return options.adopt(alloc, bytes) catch return error.OutOfMemory;
-    }
-
     fn idOf(state: *TrayState, rid: u53) TrayError![]const u8 {
-        const handle = state.resources.getPtr(TrayHandle, rid) catch return error.BadResourceId;
-        return handle.id;
+        return (state.resources.getPtr(TrayHandle, rid) catch return error.BadResourceId).id;
     }
 
     /// `set_icon` — replaces the icon image.
-    pub fn set_icon(ctx: *rpc.Ctx, state: *TrayState, args: struct {
-        rid: u53,
-        icon: menu.JsonArg = .{},
-    }) TrayError!void {
-        const id = try idOf(state, args.rid);
-        const icon = if (args.icon.value) |v| menu.Icon.fromValue(v) else null;
-        return update(ctx, state, id, .{ .icon = icon });
+    pub fn set_icon(ctx: *rpc.Ctx, state: *TrayState, args: struct { rid: u53, icon: menu.JsonArg = .{} }) TrayError!void {
+        return update(ctx, state, try idOf(state, args.rid), .{ .icon = if (args.icon.value) |v| menu.Icon.fromValue(v) else null });
     }
 
     /// `set_menu` — attaches (or detaches, with `null`) the tray's menu.
-    pub fn set_menu(ctx: *rpc.Ctx, state: *TrayState, args: struct {
-        rid: u53,
-        menu: menu.JsonArg = .{},
-    }) TrayError!void {
+    pub fn set_menu(ctx: *rpc.Ctx, state: *TrayState, args: struct { rid: u53, menu: menu.JsonArg = .{} }) TrayError!void {
         const id = try idOf(state, args.rid);
-        const target: ?struct { u53, menu.ItemKind } = blk: {
-            const value = args.menu.value orelse break :blk null;
-            const tuple = switch (value) {
-                .array => |a| a,
-                else => return error.Failed,
-            };
+        const target: ?struct { u53, menu.ItemKind } = if (args.menu.value) |value| blk: {
+            const tuple = if (value == .array) value.array else return error.Failed;
             if (tuple.items.len != 2) return error.Failed;
-            const mrid = u53Of(tuple.items[0]) orelse return error.Failed;
-            const kind = itemKindOf(tuple.items[1]) orelse return error.Failed;
-            break :blk .{ mrid, kind };
-        };
+            break :blk .{ u53Of(tuple.items[0]) orelse return error.Failed, itemKindOf(tuple.items[1]) orelse return error.Failed };
+        } else null;
         return update(ctx, state, id, .{ .menu = target });
     }
 
     /// `set_tooltip` — sets the hover text.
-    pub fn set_tooltip(ctx: *rpc.Ctx, state: *TrayState, args: struct {
-        rid: u53,
-        tooltip: ?[]const u8 = null,
-    }) TrayError!void {
-        const id = try idOf(state, args.rid);
-        return update(ctx, state, id, .{ .tooltip = args.tooltip });
+    pub fn set_tooltip(ctx: *rpc.Ctx, state: *TrayState, args: struct { rid: u53, tooltip: ?[]const u8 = null }) TrayError!void {
+        return update(ctx, state, try idOf(state, args.rid), .{ .tooltip = args.tooltip });
     }
 
     /// `set_title` — sets the text shown next to the icon on macOS.
-    pub fn set_title(ctx: *rpc.Ctx, state: *TrayState, args: struct {
-        rid: u53,
-        title: ?[]const u8 = null,
-    }) TrayError!void {
-        const id = try idOf(state, args.rid);
-        return update(ctx, state, id, .{ .title = args.title });
+    pub fn set_title(ctx: *rpc.Ctx, state: *TrayState, args: struct { rid: u53, title: ?[]const u8 = null }) TrayError!void {
+        return update(ctx, state, try idOf(state, args.rid), .{ .title = args.title });
     }
 
     /// `set_visible` — shows or hides the icon.
     pub fn set_visible(ctx: *rpc.Ctx, state: *TrayState, args: struct { rid: u53, visible: bool }) TrayError!void {
         _ = ctx;
         const id = try idOf(state, args.rid);
+        state.mu.lockUncancelable(state.io);
         if (state.trays.getPtr(id)) |record| record.visible = args.visible;
+        state.mu.unlock(state.io);
         state.syncEmitter();
         try state.backend.setVisible(id, args.visible);
     }
 
     /// `set_temp_dir_path` — where the backend may unpack an icon file.
-    pub fn set_temp_dir_path(ctx: *rpc.Ctx, state: *TrayState, args: struct {
-        rid: u53,
-        path: ?[]const u8 = null,
-    }) TrayError!void {
-        const id = try idOf(state, args.rid);
-        return update(ctx, state, id, .{ .temp_dir_path = args.path });
+    pub fn set_temp_dir_path(ctx: *rpc.Ctx, state: *TrayState, args: struct { rid: u53, path: ?[]const u8 = null }) TrayError!void {
+        return update(ctx, state, try idOf(state, args.rid), .{ .temp_dir_path = args.path });
     }
 
     /// `set_icon_as_template` — treats the icon as a macOS template image.
-    pub fn set_icon_as_template(ctx: *rpc.Ctx, state: *TrayState, args: struct {
-        rid: u53,
-        as_template: bool,
-    }) TrayError!void {
-        const id = try idOf(state, args.rid);
-        return update(ctx, state, id, .{ .icon_as_template = args.as_template });
+    pub fn set_icon_as_template(ctx: *rpc.Ctx, state: *TrayState, args: struct { rid: u53, as_template: bool }) TrayError!void {
+        return update(ctx, state, try idOf(state, args.rid), .{ .icon_as_template = args.as_template });
     }
 
     /// `set_icon_with_as_template` — replaces the icon and its template flag in one call.
-    pub fn set_icon_with_as_template(ctx: *rpc.Ctx, state: *TrayState, args: struct {
-        rid: u53,
-        icon: menu.JsonArg = .{},
-        as_template: bool,
-    }) TrayError!void {
-        const id = try idOf(state, args.rid);
-        const icon = if (args.icon.value) |v| menu.Icon.fromValue(v) else null;
-        return update(ctx, state, id, .{ .icon_with_template = .{ .icon = icon, .as_template = args.as_template } });
+    pub fn set_icon_with_as_template(ctx: *rpc.Ctx, state: *TrayState, args: struct { rid: u53, icon: menu.JsonArg = .{}, as_template: bool }) TrayError!void {
+        return update(ctx, state, try idOf(state, args.rid), .{ .icon_with_template = .{ .icon = if (args.icon.value) |v| menu.Icon.fromValue(v) else null, .as_template = args.as_template } });
     }
 
     /// `set_show_menu_on_left_click` — whether a left click opens the menu.
-    pub fn set_show_menu_on_left_click(ctx: *rpc.Ctx, state: *TrayState, args: struct {
-        rid: u53,
-        on_left: bool,
-    }) TrayError!void {
-        const id = try idOf(state, args.rid);
-        return update(ctx, state, id, .{ .show_menu_on_left_click = args.on_left });
+    pub fn set_show_menu_on_left_click(ctx: *rpc.Ctx, state: *TrayState, args: struct { rid: u53, on_left: bool }) TrayError!void {
+        return update(ctx, state, try idOf(state, args.rid), .{ .show_menu_on_left_click = args.on_left });
     }
 };
 
@@ -775,31 +839,18 @@ pub const TrayHandle = struct {
     allocator: Allocator,
     /// Wire tray id, so `tray.close()` can find the record again.
     id: []u8,
-
     /// Frees the tray id (called when the resource table drops the handle).
     pub fn deinit(self: *TrayHandle) void {
         self.allocator.free(self.id);
     }
 };
 
-// ============================================================================
-// JSON helpers
-// ============================================================================
-
 fn stringOf(value: std.json.Value) ?[]const u8 {
-    return switch (value) {
-        .string => |s| s,
-        else => null,
-    };
+    return if (value == .string) value.string else null;
 }
-
 fn boolOf(value: std.json.Value) ?bool {
-    return switch (value) {
-        .bool => |b| b,
-        else => null,
-    };
+    return if (value == .bool) value.bool else null;
 }
-
 fn u53Of(value: std.json.Value) ?u53 {
     return switch (value) {
         .integer => |n| if (n < 0) null else @intCast(n),
@@ -807,7 +858,6 @@ fn u53Of(value: std.json.Value) ?u53 {
         else => null,
     };
 }
-
 fn itemKindOf(value: std.json.Value) ?menu.ItemKind {
     const raw = stringOf(value) orelse return null;
     inline for (@typeInfo(menu.ItemKind).@"enum".field_names, 0..) |field_name, index| {
@@ -816,175 +866,6 @@ fn itemKindOf(value: std.json.Value) ?menu.ItemKind {
     return null;
 }
 
-// ============================================================================
-// Tests
-// ============================================================================
-
-const TestSchema = rpc.Schema(.{
-    .menu = menu.Commands,
-    .tray = Commands,
-    .resources = @import("../resources.zig").Commands,
-});
-
-const Fixture = struct {
-    resources: ResourceTable,
-    menu_mock: menu.Mock,
-    menu_state: menu.MenuState,
-    mock: Mock,
-    state: TrayState,
-    host: core.RecordingHost,
-    window: core.WindowId,
-    arena: std.heap.ArenaAllocator,
-
-    fn create() !*Fixture {
-        const self = try testing.allocator.create(Fixture);
-        errdefer testing.allocator.destroy(self);
-        self.arena = std.heap.ArenaAllocator.init(testing.allocator);
-        self.resources = ResourceTable.init(testing.allocator, testing.io);
-        self.menu_mock = menu.Mock.init(testing.allocator);
-        self.menu_state = menu.MenuState.init(testing.allocator, testing.io, &self.resources)
-            .withBackend(self.menu_mock.backend());
-        self.mock = Mock.init(testing.allocator);
-        self.state = TrayState.init(testing.allocator, testing.io, &self.resources, &self.menu_state)
-            .withBackend(self.mock.backend());
-        self.host = core.RecordingHost.init(testing.allocator);
-        self.window = try self.host.host().createWindow(.{ .title = "tray" });
-        return self;
-    }
-
-    fn destroy(self: *Fixture) void {
-        self.resources.deinit();
-        self.state.deinit();
-        self.mock.deinit();
-        self.menu_state.deinit();
-        self.menu_mock.deinit();
-        self.host.deinit();
-        self.arena.deinit();
-        testing.allocator.destroy(self);
-    }
-
-    fn invoke(self: *Fixture, command: []const u8, payload: []const u8) !core.OutgoingResponse {
-        _ = self.arena.reset(.retain_capacity);
-        var router = TestSchema.bind(.{
-            .menu = &self.menu_state,
-            .tray = &self.state,
-            .resources = &self.resources,
-        });
-        var handler = router.handler();
-        var call_ctx = core.CallContext{ .host = self.host.host(), .window_id = self.window };
-        var ctx = rpc.Ctx.init(testing.io, self.arena.allocator()).withEnv(&call_ctx);
-        return handler.dispatch(testing.allocator, &ctx, command, payload);
-    }
-
-    fn body(self: *Fixture, command: []const u8, payload: []const u8) ![]u8 {
-        var resp = try self.invoke(command, payload);
-        defer resp.deinit();
-        if (resp.status != .ok) std.debug.print("\n[tray] {d} {s}\n", .{ resp.http_code, resp.body.slice() });
-        try testing.expectEqual(core.IpcStatus.ok, resp.status);
-        return testing.allocator.dupe(u8, resp.body.slice());
-    }
-};
-
-test "plugin:tray|new records the tray, resolves its rid by id and forwards the menu snapshot" {
-    var f = try Fixture.create();
-    defer f.destroy();
-
-    // A tray that owns a menu with two items.
-    const menu_body = try f.body("plugin:menu|new", "{\"kind\":\"Menu\",\"options\":{\"items\":[{\"text\":\"Show\",\"id\":\"show\"},{\"text\":\"Quit\",\"id\":\"quit\"}]}}");
-    defer testing.allocator.free(menu_body);
-    var parsed = try std.json.parseFromSlice([2]std.json.Value, testing.allocator, menu_body, .{});
-    defer parsed.deinit();
-    const menu_rid: u53 = @intCast(parsed.value[0].integer);
-
-    const new_payload = try std.fmt.allocPrint(testing.allocator, "{{\"options\":{{\"id\":\"main\",\"tooltip\":\"Z-Ts\",\"menu\":[{d},\"Menu\"]}},\"handler\":\"__CHANNEL__:77\"}}", .{menu_rid});
-    defer testing.allocator.free(new_payload);
-    const created = try f.body("plugin:tray|new", new_payload);
-    defer testing.allocator.free(created);
-
-    const call = f.mock.lastCall().?;
-    try testing.expectEqualStrings("main", call.id);
-    try testing.expectEqualStrings("Z-Ts", call.tooltip.?);
-    try testing.expectEqual(@as(usize, 2), call.menu_ids.len);
-    try testing.expectEqualStrings("show", call.menu_ids[0]);
-
-    // `get_by_id` returns the rid handed out at creation (upstream returns the stored rid).
-    const rid_body = try f.body("plugin:tray|get_by_id", "{\"id\":\"main\"}");
-    defer testing.allocator.free(rid_body);
-    var created_parsed = try std.json.parseFromSlice([2]std.json.Value, testing.allocator, created, .{});
-    defer created_parsed.deinit();
-    const created_rid = try std.fmt.allocPrint(testing.allocator, "{d}", .{created_parsed.value[0].integer});
-    defer testing.allocator.free(created_rid);
-    try testing.expectEqualStrings(created_rid, rid_body);
-
-    // Tray events reach the `Channel<TrayIconEvent>` with `mapEvent`-compatible fields.
-    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
-    defer scratch.deinit();
-    f.state.emit(scratch.allocator(), TrayEvent.click("main", 10, 20, "Left", "Up"));
-    try testing.expectEqual(@as(usize, 1), f.host.eval_log.items.len);
-    try testing.expect(std.mem.indexOf(u8, f.host.eval_log.items[0], "\"type\":\"Click\"") != null);
-    try testing.expect(std.mem.indexOf(u8, f.host.eval_log.items[0], "\"position\":{\"x\":10") != null);
-    try testing.expect(std.mem.indexOf(u8, f.host.eval_log.items[0], "\"buttonState\":\"Up\"") != null);
-
-    // Removal notifies the backend and clears the id.
-    const removed = try f.body("plugin:tray|remove_by_id", "{\"id\":\"main\"}");
-    defer testing.allocator.free(removed);
-    try testing.expectEqualStrings("null", removed);
-    try testing.expectEqual(Mock.CallKind.remove, f.mock.lastCall().?.kind);
-
-    const gone = try f.body("plugin:tray|get_by_id", "{\"id\":\"main\"}");
-    defer testing.allocator.free(gone);
-    try testing.expectEqualStrings("null", gone);
-}
-
-test "plugin:tray setters update the owned options and re-push the menu snapshot" {
-    var f = try Fixture.create();
-    defer f.destroy();
-
-    const created = try f.body("plugin:tray|new", "{\"options\":{\"id\":\"t\"}}");
-    defer testing.allocator.free(created);
-    var parsed = try std.json.parseFromSlice([2]std.json.Value, testing.allocator, created, .{});
-    defer parsed.deinit();
-    const rid: u53 = @intCast(parsed.value[0].integer);
-
-    const set_tooltip = try std.fmt.allocPrint(testing.allocator, "{{\"rid\":{d},\"tooltip\":\"Hello\"}}", .{rid});
-    defer testing.allocator.free(set_tooltip);
-    const tooltip_body = try f.body("plugin:tray|set_tooltip", set_tooltip);
-    defer testing.allocator.free(tooltip_body);
-    try testing.expectEqualStrings("Hello", f.mock.lastCall().?.tooltip.?);
-
-    const set_visible = try std.fmt.allocPrint(testing.allocator, "{{\"rid\":{d},\"visible\":false}}", .{rid});
-    defer testing.allocator.free(set_visible);
-    const visible_body = try f.body("plugin:tray|set_visible", set_visible);
-    defer testing.allocator.free(visible_body);
-    try testing.expectEqual(Mock.CallKind.set_visible, f.mock.lastCall().?.kind);
-    try testing.expectEqual(false, f.mock.lastCall().?.visible.?);
-
-    // Unknown rid and unknown id are rejected rather than silently ignored.
-    {
-        var resp = try f.invoke("plugin:tray|set_title", "{\"rid\":999999,\"title\":\"x\"}");
-        defer resp.deinit();
-        try testing.expectEqual(core.IpcStatus.err, resp.status);
-    }
-}
-
-test "plugin:tray forwards native interactions into the tray's Channel<TrayEvent>" {
-    var f = try Fixture.create();
-    defer f.destroy();
-
-    const created = try f.body(
-        "plugin:tray|new",
-        "{\"options\":{\"id\":\"main\",\"tooltip\":\"Z-Ts\"},\"handler\":\"__CHANNEL__:7777\"}",
-    );
-    defer testing.allocator.free(created);
-
-    // `TrayState` installed itself as the interaction receiver before creating the icon, so a
-    // backend that reports a click (here via `Mock.interact`) lands in `Channel<TrayEvent>`.
-    try testing.expect(f.mock.emitter != null);
-    f.mock.interact(TrayEvent.click("main", 10, 20, "Left", "Up"));
-
-    try testing.expectEqual(@as(usize, 1), f.host.eval_log.items.len);
-    const script = f.host.eval_log.items[0];
-    try testing.expect(std.mem.indexOf(u8, script, "runCallback(7777,") != null);
-    try testing.expect(std.mem.indexOf(u8, script, "\"type\":\"Click\"") != null);
-    try testing.expect(std.mem.indexOf(u8, script, "\"position\":{\"x\":10") != null);
+test {
+    _ = @import("tray_test.zig");
 }

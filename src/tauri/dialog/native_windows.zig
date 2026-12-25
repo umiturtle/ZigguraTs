@@ -134,7 +134,7 @@ extern "c" fn CoCreateInstance(
 extern "c" fn CoTaskMemFree(mem: ?*anyopaque) void;
 extern "c" fn MessageBoxW(hwnd: HWND, text: ?[*:0]const u16, caption: ?[*:0]const u16, flags: u32) c_int;
 
-var com_ready: ?bool = null;
+threadlocal var com_ready: ?bool = null;
 
 fn ensureCom() bool {
     if (com_ready) |ready| return ready;
@@ -229,21 +229,28 @@ fn collect(
             var count: u32 = 0;
             if (!succeeded(items.vtable.GetCount(items, &count)) or count == 0) return .{};
 
-            const paths = allocator.alloc([]const u8, count) catch return error.OutOfMemory;
-            var filled: usize = 0;
+            var paths: std.ArrayListUnmanaged([]const u8) = .empty;
             errdefer {
-                for (paths[0..filled]) |p| allocator.free(p);
-                allocator.free(paths);
+                for (paths.items) |p| allocator.free(p);
+                paths.deinit(allocator);
             }
             var i: u32 = 0;
             while (i < count) : (i += 1) {
                 var item: ?*IShellItem = null;
                 if (!succeeded(items.vtable.GetItemAt(items, i, &item)) or item == null) continue;
                 defer _ = item.?.vtable.Release(item.?);
-                paths[filled] = try itemPath(allocator, item.?);
-                filled += 1;
+                const p = try itemPath(allocator, item.?);
+                paths.append(allocator, p) catch {
+                    allocator.free(p);
+                    return error.OutOfMemory;
+                };
             }
-            return .{ .paths = paths[0..filled] };
+            if (paths.items.len == 0) {
+                paths.deinit(allocator);
+                return .{};
+            }
+            const owned = paths.toOwnedSlice(allocator) catch return error.OutOfMemory;
+            return .{ .paths = owned };
         }
         // Fall through to the single-item path (some pickers return no array).
     }

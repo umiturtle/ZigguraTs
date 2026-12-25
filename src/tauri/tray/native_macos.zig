@@ -21,7 +21,7 @@ const cstr = @import("../native_cstr.zig");
 
 const Error = tray.TrayError;
 
-const gpa = std.heap.page_allocator;
+const gpa = std.heap.c_allocator;
 
 /// `ZtsTrayEventFn` in the shim: `type` 0 = Click / 1 = DoubleClick, `button` 0 = left / 1 = right.
 const EventFn = *const fn (ctx: ?*anyopaque, kind: c_int, button: c_int) callconv(.c) void;
@@ -36,6 +36,7 @@ extern "c" fn zts_tray_set_visible(raw: ?*anyopaque, visible: c_int) void;
 extern "c" fn zts_tray_set_image_path(raw: ?*anyopaque, path: ?[*:0]const u8, as_template: c_int) void;
 extern "c" fn zts_tray_set_image_bytes(raw: ?*anyopaque, data: ?*const anyopaque, len: usize, as_template: c_int) void;
 extern "c" fn zts_tray_set_native_image(raw: ?*anyopaque, native_icon: c_int, as_template: c_int) void;
+extern "c" fn zts_tray_set_template(raw: ?*anyopaque, as_template: c_int) void;
 
 extern "c" fn zts_tray_is_visible(raw: ?*anyopaque) c_int;
 extern "c" fn zts_tray_tooltip(raw: ?*anyopaque) ?[*:0]u8;
@@ -49,6 +50,8 @@ extern "c" fn zts_tray_click(raw: ?*anyopaque) c_int;
 extern "c" fn zts_native_free(ptr: ?*anyopaque) void;
 
 const Entry = struct {
+    /// Monotonic token passed to ObjC (`@ptrFromInt(uid)`) so stale callbacks never deref freed memory.
+    uid: usize,
     id: []const u8, // owned
     handle: *anyopaque,
     /// Menu handle from `menu/native_macos.zig buildDetached` (freed with the tray).
@@ -58,35 +61,88 @@ const Entry = struct {
     title: ?[]const u8 = null, // owned
 };
 
+var lock: cstr.SpinLock = .{};
+var next_uid: usize = 1;
 var trays: std.ArrayListUnmanaged(*Entry) = .empty;
 var emitter: tray.Emitter = .{};
 
-fn find(id: []const u8) ?*Entry {
+fn nextUidLocked() usize {
+    const uid = next_uid;
+    next_uid +%= 1;
+    if (next_uid == 0) next_uid = 1;
+    return uid;
+}
+
+fn findLocked(id: []const u8) ?*Entry {
     for (trays.items) |entry| {
         if (std.mem.eql(u8, entry.id, id)) return entry;
     }
     return null;
 }
 
+fn findByUidLocked(uid: usize) ?*Entry {
+    for (trays.items) |entry| {
+        if (entry.uid == uid) return entry;
+    }
+    return null;
+}
+
 fn onEvent(ctx: ?*anyopaque, kind: c_int, button: c_int) callconv(.c) void {
-    const entry: *Entry = @ptrCast(@alignCast(ctx orelse return));
+    const uid: usize = @intFromPtr(ctx orelse return);
+    if (uid == 0) return;
+
+    var stack_buf: [128]u8 = undefined;
+    var heap_buf: ?[]u8 = null;
+    defer if (heap_buf) |buf| gpa.free(buf);
+
+    lock.acquire();
+    const entry = findByUidLocked(uid) orelse {
+        lock.release();
+        return;
+    };
+    const id_copy: []const u8 = if (entry.id.len <= stack_buf.len) blk: {
+        @memcpy(stack_buf[0..entry.id.len], entry.id);
+        break :blk stack_buf[0..entry.id.len];
+    } else blk: {
+        const dup = gpa.dupe(u8, entry.id) catch {
+            lock.release();
+            return;
+        };
+        heap_buf = dup;
+        break :blk dup;
+    };
+    const em = emitter;
+    lock.release();
+
     const name = if (kind == 1) "DoubleClick" else "Click";
     const which = switch (button) {
         1 => "Right",
         2 => "Middle",
         else => "Left",
     };
-    emitter.emit(emitter.ctx, .{
+    em.emit(em.ctx, .{
         .type = name,
-        .id = entry.id,
+        .id = id_copy,
         .button = which,
         .button_state = if (kind == 1) null else "Up",
     });
 }
 
 fn replaceOwned(slot: *?[]const u8, value: []const u8) Error!void {
-    if (slot.*) |old| gpa.free(old);
-    slot.* = gpa.dupe(u8, value) catch return error.OutOfMemory;
+    const copy = gpa.dupe(u8, value) catch return error.OutOfMemory;
+    lock.acquire();
+    const old = slot.*;
+    slot.* = copy;
+    lock.release();
+    if (old) |prev| gpa.free(prev);
+}
+
+fn clearOwned(slot: *?[]const u8) void {
+    lock.acquire();
+    const old = slot.*;
+    slot.* = null;
+    lock.release();
+    if (old) |prev| gpa.free(prev);
 }
 
 fn withZ(value: []const u8) Error![:0]u8 {
@@ -95,12 +151,8 @@ fn withZ(value: []const u8) Error![:0]u8 {
 
 /// Applies the icon (`NativeIcon` / path / raw bytes). `resource` icons need the webview's
 /// `plugin:resources` table and are skipped (the tray keeps whatever image it had).
-fn applyIcon(entry: *Entry, icon: ?menu.Icon, as_template: bool) Error!void {
+fn applyIcon(entry: *Entry, image: menu.Icon, as_template: bool) Error!void {
     const template: c_int = @intFromBool(as_template);
-    const image = icon orelse {
-        zts_tray_set_image_path(entry.handle, null, template);
-        return;
-    };
     switch (image) {
         .native => |native| zts_tray_set_native_image(entry.handle, @intCast(@backingInt(native)), template),
         .image => |js| switch (js) {
@@ -125,25 +177,46 @@ fn applyIcon(entry: *Entry, icon: ?menu.Icon, as_template: bool) Error!void {
     }
 }
 
-fn apply(entry: *Entry, options: tray.TrayIconOptions, snapshot: ?menu.Snapshot) Error!void {
-    const as_template = options.icon_as_template orelse false;
-    try applyIcon(entry, options.icon, as_template);
-
-    if (options.tooltip) |tooltip| {
-        try replaceOwned(&entry.tooltip, tooltip);
-        const z = try withZ(tooltip);
-        defer gpa.free(z);
-        zts_tray_set_tooltip(entry.handle, z.ptr);
-    }
-    if (options.title) |title| {
-        try replaceOwned(&entry.title, title);
-        const z = try withZ(title);
-        defer gpa.free(z);
-        zts_tray_set_title(entry.handle, z.ptr);
+fn apply(entry: *Entry, options: tray.TrayIconOptions, snapshot: ?menu.Snapshot, is_create: bool) Error!void {
+    if (options.update_mask.icon) {
+        const as_template = options.icon_as_template orelse false;
+        if (options.icon) |image| {
+            try applyIcon(entry, image, as_template);
+        } else if (options.clear_icon) {
+            zts_tray_set_image_path(entry.handle, null, @intFromBool(as_template));
+        } else if (!is_create and options.icon_as_template != null) {
+            zts_tray_set_template(entry.handle, @intFromBool(as_template));
+        }
     }
 
-    const left_click_menu = options.show_menu_on_left_click orelse options.menu_on_left_click orelse false;
-    zts_tray_set_menu_on_left_click(entry.handle, @intFromBool(left_click_menu));
+    if (options.update_mask.tooltip) {
+        if (options.tooltip) |tooltip| {
+            try replaceOwned(&entry.tooltip, tooltip);
+            const z = try withZ(tooltip);
+            defer gpa.free(z);
+            zts_tray_set_tooltip(entry.handle, z.ptr);
+        } else if (!is_create) {
+            clearOwned(&entry.tooltip);
+            zts_tray_set_tooltip(entry.handle, null);
+        }
+    }
+
+    if (options.update_mask.title) {
+        if (options.title) |title| {
+            try replaceOwned(&entry.title, title);
+            const z = try withZ(title);
+            defer gpa.free(z);
+            zts_tray_set_title(entry.handle, z.ptr);
+        } else if (!is_create) {
+            clearOwned(&entry.title);
+            zts_tray_set_title(entry.handle, null);
+        }
+    }
+
+    if (is_create or options.update_mask.menu_on_left_click) {
+        const left_click_menu = options.show_menu_on_left_click orelse options.menu_on_left_click orelse false;
+        zts_tray_set_menu_on_left_click(entry.handle, @intFromBool(left_click_menu));
+    }
 
     if (snapshot) |menu_snapshot| {
         const built = menu_macos.buildDetached(menu_snapshot) catch |err| return switch (err) {
@@ -151,12 +224,28 @@ fn apply(entry: *Entry, options: tray.TrayIconOptions, snapshot: ?menu.Snapshot)
             error.Unavailable => error.Unavailable,
             else => error.Failed,
         };
-        if (entry.attached) |old| menu_macos.freeDetached(old);
+        lock.acquire();
+        const old = entry.attached;
         entry.attached = built;
-        zts_tray_set_menu(entry.handle, menu_macos.nsMenuOf(built));
+        const handle = entry.handle;
+        lock.release();
+        zts_tray_set_menu(handle, menu_macos.nsMenuOf(built));
+        if (old) |prev| menu_macos.freeDetached(prev);
+    } else if (options.update_mask.menu and options.clear_menu) {
+        lock.acquire();
+        const old = entry.attached;
+        entry.attached = null;
+        const handle = entry.handle;
+        lock.release();
+        zts_tray_set_menu(handle, null);
+        if (old) |prev| menu_macos.freeDetached(prev);
     }
 
-    zts_tray_set_visible(entry.handle, @intFromBool(entry.visible));
+    lock.acquire();
+    const visible = entry.visible;
+    const handle = entry.handle;
+    lock.release();
+    zts_tray_set_visible(handle, @intFromBool(visible));
 }
 
 fn destroyEntry(entry: *Entry) void {
@@ -169,53 +258,88 @@ fn destroyEntry(entry: *Entry) void {
 }
 
 fn create(_: ?*anyopaque, id: []const u8, options: tray.TrayIconOptions, snapshot: ?menu.Snapshot) Error!void {
-    if (find(id) != null) return update(null, id, options, snapshot);
+    lock.acquire();
+    const exists = findLocked(id) != null;
+    const uid = nextUidLocked();
+    lock.release();
+    if (exists) return update(null, id, options, snapshot);
 
-    const owned = gpa.dupe(u8, id) catch return error.OutOfMemory;
-    errdefer gpa.free(owned);
-    const entry = gpa.create(Entry) catch return error.OutOfMemory;
-    const menu_on_left_click = options.show_menu_on_left_click orelse options.menu_on_left_click orelse false;
-    const handle = zts_tray_new(onEvent, entry, @intFromBool(menu_on_left_click)) orelse {
-        gpa.destroy(entry);
-        return error.Unavailable;
-    };
-    entry.* = .{ .id = owned, .handle = handle };
-    // Publish the entry only after `apply` succeeded. Freeing it while `trays` still holds the
-    // pointer is a use-after-free, which is what the pre-fix code did on every apply error.
-    errdefer {
-        if (entry.attached) |attached| menu_macos.freeDetached(attached);
-        zts_tray_free(entry.handle);
-        gpa.destroy(entry);
+    var duplicate = false;
+    {
+        const owned = gpa.dupe(u8, id) catch return error.OutOfMemory;
+        errdefer gpa.free(owned);
+        const entry = gpa.create(Entry) catch return error.OutOfMemory;
+        errdefer gpa.destroy(entry);
+        const menu_on_left_click = options.show_menu_on_left_click orelse options.menu_on_left_click orelse false;
+        const handle = zts_tray_new(onEvent, @ptrFromInt(uid), @intFromBool(menu_on_left_click)) orelse return error.Unavailable;
+        entry.* = .{ .uid = uid, .id = owned, .handle = handle };
+        // Publish the entry only after `apply` succeeded. Freeing it while `trays` still holds the
+        // pointer is a use-after-free, which is what the pre-fix code did on every apply error.
+        errdefer {
+            if (entry.attached) |attached| menu_macos.freeDetached(attached);
+            if (entry.tooltip) |t| gpa.free(t);
+            if (entry.title) |t| gpa.free(t);
+            zts_tray_free(entry.handle);
+        }
+
+        // Publish only after `apply` succeeded (the same rule as the GTK backend): the errdefer
+        // above frees the entry on failure, and `trays` must never point at freed memory.
+        try apply(entry, options, snapshot, true);
+
+        lock.acquire();
+        if (findLocked(id) != null) {
+            lock.release();
+            duplicate = true;
+            destroyEntry(entry);
+        } else {
+            trays.append(gpa, entry) catch {
+                lock.release();
+                return error.OutOfMemory;
+            };
+            lock.release();
+        }
     }
-
-    // Publish only after `apply` succeeded (the same rule as the GTK backend): the errdefer
-    // above frees the entry on failure, and `trays` must never point at freed memory.
-    try apply(entry, options, snapshot);
-    trays.append(gpa, entry) catch return error.OutOfMemory;
+    if (duplicate) return update(null, id, options, snapshot);
 }
 
 fn update(_: ?*anyopaque, id: []const u8, options: tray.TrayIconOptions, snapshot: ?menu.Snapshot) Error!void {
-    const entry = find(id) orelse return error.NotFound;
-    try apply(entry, options, snapshot);
+    lock.acquire();
+    const entry = findLocked(id) orelse {
+        lock.release();
+        return error.NotFound;
+    };
+    lock.release();
+    try apply(entry, options, snapshot, false);
 }
 
 fn remove(_: ?*anyopaque, id: []const u8) Error!void {
+    var removed: ?*Entry = null;
+    lock.acquire();
     for (trays.items, 0..) |entry, i| {
         if (!std.mem.eql(u8, entry.id, id)) continue;
-        destroyEntry(entry);
-        _ = trays.orderedRemove(i);
-        return;
+        removed = trays.orderedRemove(i);
+        break;
     }
+    lock.release();
+    if (removed) |entry| destroyEntry(entry);
 }
 
 fn setVisible(_: ?*anyopaque, id: []const u8, visible: bool) Error!void {
-    const entry = find(id) orelse return error.NotFound;
+    lock.acquire();
+    const entry = findLocked(id) orelse {
+        lock.release();
+        return error.NotFound;
+    };
     entry.visible = visible;
-    zts_tray_set_visible(entry.handle, @intFromBool(visible));
+    const handle = entry.handle;
+    lock.release();
+    zts_tray_set_visible(handle, @intFromBool(visible));
 }
 
 fn setEmitterImpl(_: ?*anyopaque, next: tray.Emitter) void {
+    lock.acquire();
     emitter = next;
+    lock.release();
 }
 
 const vtable = tray.Backend.VTable{
@@ -226,6 +350,7 @@ const vtable = tray.Backend.VTable{
     .set_emitter = setEmitterImpl,
 };
 
+/// The AppKit `NSStatusItem` tray backend.
 pub fn backend() tray.Backend {
     return .{ .vtable = &vtable };
 }
@@ -234,15 +359,24 @@ pub fn backend() tray.Backend {
 // Introspection (tests, hosts)
 // ============================================================================
 
+/// Returns the opaque `NSStatusItem` wrapper handle for `id`, if registered.
 pub fn statusItemFor(id: []const u8) ?*anyopaque {
-    const entry = find(id) orelse return null;
+    lock.acquire();
+    defer lock.release();
+    const entry = findLocked(id) orelse return null;
     return entry.handle;
 }
 
+/// Clears all registered trays and resets the emitter (for isolated tests).
 pub fn resetForTesting() void {
-    for (trays.items) |entry| destroyEntry(entry);
-    trays.clearRetainingCapacity();
+    lock.acquire();
+    var old_trays = trays;
+    trays = .empty;
     emitter = .{};
+    lock.release();
+
+    for (old_trays.items) |entry| destroyEntry(entry);
+    old_trays.deinit(gpa);
 }
 
 // ============================================================================
@@ -296,17 +430,21 @@ test "cocoa tray reports clicks through the emitter and attaches its menu snapsh
 
     const Recorder = struct {
         var count: usize = 0;
-        var last_id: []const u8 = "";
+        var id_buf: [64]u8 = undefined;
+        var id_len: usize = 0;
         var last_type: []const u8 = "";
         var last_button: []const u8 = "";
         fn record(_: ?*anyopaque, event: tray.TrayEvent) void {
             count += 1;
-            last_id = event.id;
+            const n = @min(event.id.len, id_buf.len);
+            @memcpy(id_buf[0..n], event.id[0..n]);
+            id_len = n;
             last_type = event.type;
             last_button = event.button orelse "";
         }
     };
     Recorder.count = 0;
+    Recorder.id_len = 0;
     const backend_ = backend();
     backend_.setEmitter(.{ .emit = Recorder.record });
 
@@ -323,7 +461,7 @@ test "cocoa tray reports clicks through the emitter and attaches its menu snapsh
     // A real `target`/`action` dispatch, exactly what a click does.
     try testing.expectEqual(@as(c_int, 1), zts_tray_click(item));
     try testing.expectEqual(@as(usize, 1), Recorder.count);
-    try testing.expectEqualStrings("main", Recorder.last_id);
+    try testing.expectEqualStrings("main", Recorder.id_buf[0..Recorder.id_len]);
     try testing.expectEqualStrings("Click", Recorder.last_type);
     try testing.expectEqualStrings("Left", Recorder.last_button);
 
@@ -355,4 +493,56 @@ test "cocoa tray icons: path, raw bytes and the native (SF Symbol) table" {
     // Raw bytes that are not an image must not crash and must not leave a bogus image behind.
     try backend_.update("main", .{ .id = "main", .icon = .{ .image = .{ .bytes = "not an image" } } }, null);
     try testing.expectEqual(@as(c_int, 0), zts_tray_has_image(item));
+}
+
+test "cocoa tray update preserves icon when null and clears only when clear_icon is set" {
+    resetForTesting();
+    defer resetForTesting();
+
+    const backend_ = backend();
+    try backend_.create("main", .{ .id = "main", .icon = .{ .native = .About } }, null);
+    const item = statusItemFor("main") orelse return error.NoStatusItem;
+    try testing.expectEqual(@as(c_int, 1), zts_tray_has_image(item));
+
+    // `icon == null` without `clear_icon` leaves the existing icon in place.
+    try backend_.update("main", .{ .id = "main", .title = "Still has icon" }, null);
+    try testing.expectEqual(@as(c_int, 1), zts_tray_has_image(item));
+
+    // Toggling `icon_as_template` alone updates template flag without wiping the image.
+    try backend_.update("main", .{ .id = "main", .icon_as_template = true }, null);
+    try testing.expectEqual(@as(c_int, 1), zts_tray_has_image(item));
+    try testing.expectEqual(@as(c_int, 1), zts_tray_is_template(item));
+
+    // Explicit `clear_icon = true` clears the image.
+    try backend_.update("main", .{ .id = "main", .clear_icon = true }, null);
+    try testing.expectEqual(@as(c_int, 0), zts_tray_has_image(item));
+}
+
+test "cocoa tray click allows re-entrant removal without deadlock or UAF" {
+    resetForTesting();
+    defer resetForTesting();
+
+    const Reentrant = struct {
+        var id_buf: [64]u8 = undefined;
+        var id_len: usize = 0;
+        var count: usize = 0;
+        fn emit(_: ?*anyopaque, event: tray.TrayEvent) void {
+            const n = @min(event.id.len, id_buf.len);
+            @memcpy(id_buf[0..n], event.id[0..n]);
+            id_len = n;
+            count += 1;
+            backend().remove(event.id) catch {};
+        }
+    };
+    Reentrant.count = 0;
+    Reentrant.id_len = 0;
+    const backend_ = backend();
+    backend_.setEmitter(.{ .emit = Reentrant.emit });
+
+    try backend_.create("ephemeral", .{ .id = "ephemeral", .title = "Bye" }, null);
+    const item = statusItemFor("ephemeral") orelse return error.NoStatusItem;
+    try testing.expectEqual(@as(c_int, 1), zts_tray_click(item));
+    try testing.expectEqual(@as(usize, 1), Reentrant.count);
+    try testing.expectEqualStrings("ephemeral", Reentrant.id_buf[0..Reentrant.id_len]);
+    try testing.expect(statusItemFor("ephemeral") == null);
 }

@@ -23,11 +23,12 @@ const builtin = @import("builtin");
 const menu = @import("zts_tauri").menu;
 const wire = menu.snapshot_wire;
 const win = @import("../native_win32.zig");
+const cstr = @import("../native_cstr.zig");
 
 const Error = menu.MenuError;
 
 /// Process-lifetime allocations: an `HMENU` lives until the window (or the process) goes away.
-const gpa = std.heap.page_allocator;
+const gpa = std.heap.c_allocator;
 
 pub const max_depth = wire.max_depth;
 
@@ -131,12 +132,15 @@ fn loword(value: usize) u16 {
 // ============================================================================
 
 const Window = struct {
+    uid: usize,
     label: []const u8,
     /// Cleared when the `HWND` dies (`WM_NCDESTROY`), so a late backend call cannot use it.
     hwnd: ?HWND,
     menu: ?HMENU = null,
 };
 
+var lock: cstr.SpinLock = .{};
+var next_uid: usize = 1;
 var windows: std.ArrayListUnmanaged(*Window) = .empty;
 /// App-wide snapshot, replayed for windows that follow it (they all render their own `HMENU`).
 var app_entries: ?[]menu.Entry = null;
@@ -166,7 +170,6 @@ fn cloneEntries(entries: []const menu.Entry) Error![]menu.Entry {
         out[i] = entry;
         out[i].id = gpa.dupe(u8, entry.id) catch return error.OutOfMemory;
         out[i].text = gpa.dupe(u8, entry.text) catch return error.OutOfMemory;
-        // `AboutMetadata` owns strings that die with the node; nothing on Win32 reads them.
         if (entry.predefined) |p| switch (p) {
             .About => out[i].predefined = .{ .About = null },
             else => {},
@@ -176,16 +179,22 @@ fn cloneEntries(entries: []const menu.Entry) Error![]menu.Entry {
     return out;
 }
 
-fn findWindow(label: []const u8) ?*Window {
+fn findWindowLocked(label: []const u8) ?*Window {
     for (windows.items) |entry| {
         if (std.mem.eql(u8, entry.label, label)) return entry;
     }
     return null;
 }
 
-fn entriesFor(label: []const u8) ?[]menu.Entry {
-    if (window_entries.get(label)) |entries| return entries;
-    return app_entries;
+fn findWindowByUidLocked(uid: usize) ?*Window {
+    for (windows.items) |entry| {
+        if (entry.uid == uid) return entry;
+    }
+    return null;
+}
+
+fn entriesForLocked(label: []const u8) ?[]menu.Entry {
+    return window_entries.get(label) orelse app_entries;
 }
 
 /// The `MenuId` behind a Win32 command id, in the scope that built the menu.
@@ -200,8 +209,7 @@ fn menuIdForCommand(entries: []const menu.Entry, command: u16) ?[]const u8 {
 // HMENU construction
 // ============================================================================
 
-/// Builds an `HMENU` from a flattened snapshot. `popup` chooses `CreatePopupMenu` (context menus)
-/// over `CreateMenu` (menu bars); otherwise the two are identical.
+/// Builds an `HMENU` from a flattened snapshot. `as_popup` chooses `CreatePopupMenu` over `CreateMenu`.
 fn buildMenu(entries: []const menu.Entry, as_popup: bool) Error!HMENU {
     const root = if (as_popup) CreatePopupMenu() else CreateMenu();
     if (root == null) return error.Failed;
@@ -216,8 +224,6 @@ fn buildMenu(entries: []const menu.Entry, as_popup: bool) Error!HMENU {
     for (entries, 0..) |entry, i| {
         if (entry.depth > max_depth) return error.InvalidMenuDepth;
         const depth: usize = entry.depth;
-        // Only a `.submenu` opens a level; `entriesFor` cloned this snapshot verbatim, so the
-        // same "depth must not skip" rule the wire enforces applies here.
         const parent = shells[depth] orelse return error.InvalidMenuDepth;
 
         if (entry.predefined != null and entry.predefined.? == .Separator) {
@@ -248,7 +254,6 @@ fn buildMenu(entries: []const menu.Entry, as_popup: bool) Error!HMENU {
         if (entry.checked) flags |= MF_CHECKED;
         const command = try wire.commandId(i);
         if (AppendMenuW(parent, flags, command, text.ptr) == 0) return error.Failed;
-        // A leaf closes every deeper level: the next entry cannot be a child of it.
         var d = depth + 1;
         while (d <= max_depth) : (d += 1) shells[d] = null;
     }
@@ -258,10 +263,6 @@ fn buildMenu(entries: []const menu.Entry, as_popup: bool) Error!HMENU {
 }
 
 /// `&`-encoded label plus the right-aligned accelerator text (`"&New\tCtrl+N"`), as UTF-16.
-///
-/// Win32 has no per-item shortcut slot, so the text after `\t` is what Windows draws on the right
-/// of the row; the actual key press still has to be routed by the host's message loop
-/// (`TranslateAcceleratorW`, see `docs/architecture/tauri-menu-tray.md`).
 fn labelFor(entry: menu.Entry) Error![:0]u16 {
     const label = wire.labelFor(gpa, wire.textOf(entry), .windows) catch return error.OutOfMemory;
     defer gpa.free(label);
@@ -286,66 +287,150 @@ fn labelFor(entry: menu.Entry) Error![:0]u16 {
 
 fn subclassProc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM, uIdSubclass: usize, dwRefData: usize) callconv(CALL) LRESULT {
     _ = uIdSubclass;
-    const entry: *Window = @ptrFromInt(dwRefData);
     switch (msg) {
         WM_COMMAND => {
             const command = loword(wparam);
-            const entries = entriesFor(entry.label) orelse return DefSubclassProc(hwnd, msg, wparam, lparam);
-            if (menuIdForCommand(entries, command)) |id| {
-                activator.call(activator.ctx, id);
+            var id_buf: [128]u8 = undefined;
+            var heap_id: ?[]u8 = null;
+            var id_copy: []const u8 = "";
+            var act: menu.Activator = .{};
+            var found = false;
+
+            lock.acquire();
+            if (findWindowByUidLocked(dwRefData)) |entry| {
+                if (entriesForLocked(entry.label)) |entries| {
+                    if (menuIdForCommand(entries, command)) |id| {
+                        if (id.len <= id_buf.len) {
+                            @memcpy(id_buf[0..id.len], id);
+                            id_copy = id_buf[0..id.len];
+                            act = activator;
+                            found = true;
+                        } else if (gpa.dupe(u8, id)) |duped| {
+                            heap_id = duped;
+                            id_copy = duped;
+                            act = activator;
+                            found = true;
+                        } else |_| {}
+                    }
+                }
+            }
+            lock.release();
+
+            if (found) {
+                defer if (heap_id) |h| gpa.free(h);
+                act.call(act.ctx, id_copy);
                 return 0;
             }
             return DefSubclassProc(hwnd, msg, wparam, lparam);
         },
         WM_NCDESTROY => {
             _ = RemoveWindowSubclass(hwnd, subclassProc, subclass_id);
-            entry.hwnd = null;
+            lock.acquire();
+            if (findWindowByUidLocked(dwRefData)) |entry| entry.hwnd = null;
+            lock.release();
             return DefSubclassProc(hwnd, msg, wparam, lparam);
         },
         else => return DefSubclassProc(hwnd, msg, wparam, lparam),
     }
 }
 
-/// Replaces `window.menu` with a freshly built menu for its scope and installs it.
-fn rebuild(window: *Window) Error!void {
-    const hwnd = window.hwnd orelse return error.Unavailable;
-    const entries = entriesFor(window.label) orelse return;
+/// Rebuilds and installs the menu for `label` without holding `lock` across Win32 calls.
+fn rebuildForLabel(label: []const u8) Error!void {
+    lock.acquire();
+    const window = findWindowLocked(label) orelse {
+        lock.release();
+        return;
+    };
+    const hwnd = window.hwnd orelse {
+        lock.release();
+        return error.Unavailable;
+    };
+    const uid = window.uid;
+    const raw_entries = entriesForLocked(label) orelse {
+        lock.release();
+        return;
+    };
+    const entries_copy = cloneEntries(raw_entries) catch |err| {
+        lock.release();
+        return err;
+    };
+    lock.release();
+    defer freeEntries(entries_copy);
 
-    const built = try buildMenu(entries, false);
-    errdefer {
+    const built = try buildMenu(entries_copy, false);
+    if (SetMenu(hwnd, built) == 0) {
         _ = DestroyMenu(built);
+        return error.Failed;
     }
-    if (SetMenu(hwnd, built) == 0) return error.Failed;
     _ = DrawMenuBar(hwnd);
-    if (window.menu) |old| _ = DestroyMenu(old);
-    window.menu = built;
+
+    lock.acquire();
+    var to_destroy: ?HMENU = built;
+    if (findWindowByUidLocked(uid)) |live| {
+        to_destroy = live.menu;
+        live.menu = built;
+    }
+    lock.release();
+    if (to_destroy) |old| _ = DestroyMenu(old);
 }
 
 /// Registers a toplevel `HWND` so menus can be installed on it (applies any menu already set).
 pub fn registerWindow(label: []const u8, native: ?*anyopaque) Error!void {
     const hwnd: HWND = native orelse return error.Unsupported;
-    if (findWindow(label) != null) return; // idempotent
+    lock.acquire();
+    if (findWindowLocked(label) != null) {
+        lock.release();
+        return;
+    }
+    const uid = next_uid;
+    next_uid += 1;
+    lock.release();
 
+    var inserted = false;
     const owned = gpa.dupe(u8, label) catch return error.OutOfMemory;
-    errdefer gpa.free(owned);
-
+    errdefer if (!inserted) gpa.free(owned);
     const window = gpa.create(Window) catch return error.OutOfMemory;
-    errdefer gpa.destroy(window);
-    window.* = .{ .label = owned, .hwnd = hwnd };
+    errdefer if (!inserted) gpa.destroy(window);
+    window.* = .{ .uid = uid, .label = owned, .hwnd = hwnd };
 
-    if (SetWindowSubclass(hwnd, subclassProc, subclass_id, @intFromPtr(window)) == 0) return error.Failed;
-    windows.append(gpa, window) catch {
+    if (SetWindowSubclass(hwnd, subclassProc, subclass_id, uid) == 0) return error.Failed;
+    errdefer if (!inserted) {
         _ = RemoveWindowSubclass(hwnd, subclassProc, subclass_id);
-        return error.OutOfMemory;
     };
 
-    try rebuild(window);
+    lock.acquire();
+    if (findWindowLocked(label) != null) {
+        lock.release();
+        _ = RemoveWindowSubclass(hwnd, subclassProc, subclass_id);
+        gpa.destroy(window);
+        gpa.free(owned);
+        return;
+    }
+    windows.append(gpa, window) catch {
+        lock.release();
+        return error.OutOfMemory;
+    };
+    inserted = true;
+    lock.release();
+
+    try rebuildForLabel(label);
 }
 
 /// Forgets a window: detaches the menu and our subclass, then frees the `HMENU` we own.
 pub fn unregisterWindow(label: []const u8) void {
+    var removed: ?*Window = null;
+    var removed_entries: ?std.StringHashMapUnmanaged([]menu.Entry).KV = null;
+
+    lock.acquire();
     for (windows.items, 0..) |window, i| {
         if (!std.mem.eql(u8, window.label, label)) continue;
+        removed = windows.orderedRemove(i);
+        break;
+    }
+    removed_entries = window_entries.fetchRemove(label);
+    lock.release();
+
+    if (removed) |window| {
         if (window.hwnd) |hwnd| {
             _ = SetMenu(hwnd, null);
             _ = DrawMenuBar(hwnd);
@@ -354,10 +439,8 @@ pub fn unregisterWindow(label: []const u8) void {
         if (window.menu) |hmenu| _ = DestroyMenu(hmenu);
         gpa.free(window.label);
         gpa.destroy(window);
-        _ = windows.orderedRemove(i);
-        break;
     }
-    if (window_entries.fetchRemove(label)) |kv| {
+    if (removed_entries) |kv| {
         gpa.free(kv.key);
         freeEntries(kv.value);
     }
@@ -369,88 +452,128 @@ pub fn unregisterWindow(label: []const u8) void {
 
 fn applyApp(_: ?*anyopaque, snapshot: menu.Snapshot) Error!void {
     const stored = try cloneEntries(snapshot.entries);
-    errdefer freeEntries(stored);
+    var stored_owned = true;
+    errdefer if (stored_owned) freeEntries(stored);
 
+    const Target = struct { uid: usize, hwnd: HWND };
+    var targets: std.ArrayListUnmanaged(Target) = .empty;
+    defer targets.deinit(gpa);
+
+    lock.acquire();
     for (windows.items) |window| {
-        if (window_entries.get(window.label) != null) continue; // a window menu wins
-        const fresh = try cloneEntries(snapshot.entries);
-        defer freeEntries(fresh);
-        const built = try buildMenu(fresh, false);
-        const hwnd = window.hwnd orelse {
-            _ = DestroyMenu(built);
-            continue;
+        if (window_entries.get(window.label) != null) continue;
+        const hwnd = window.hwnd orelse continue;
+        targets.append(gpa, .{ .uid = window.uid, .hwnd = hwnd }) catch {
+            lock.release();
+            return error.OutOfMemory;
         };
-        if (SetMenu(hwnd, built) == 0) {
+    }
+    lock.release();
+
+    for (targets.items) |target| {
+        const built = try buildMenu(stored, false);
+        if (SetMenu(target.hwnd, built) == 0) {
             _ = DestroyMenu(built);
             return error.Failed;
         }
-        _ = DrawMenuBar(hwnd);
-        if (window.menu) |old| _ = DestroyMenu(old);
-        window.menu = built;
+        _ = DrawMenuBar(target.hwnd);
+
+        lock.acquire();
+        var to_destroy: ?HMENU = built;
+        if (findWindowByUidLocked(target.uid)) |live| {
+            to_destroy = live.menu;
+            live.menu = built;
+        }
+        lock.release();
+        if (to_destroy) |old| _ = DestroyMenu(old);
     }
 
-    if (app_entries) |old| freeEntries(old);
+    lock.acquire();
+    const old_app = app_entries;
     app_entries = stored;
+    stored_owned = false;
+    lock.release();
+    if (old_app) |old| freeEntries(old);
 }
 
 fn applyWindow(_: ?*anyopaque, window: ?[]const u8, snapshot: menu.Snapshot) Error!void {
     const label = window orelse return applyApp(null, snapshot);
 
     const stored = try cloneEntries(snapshot.entries);
-    errdefer freeEntries(stored);
-    const key = gpa.dupe(u8, label) catch return error.OutOfMemory;
-    errdefer gpa.free(key);
-    if (window_entries.fetchRemove(label)) |kv| {
-        gpa.free(kv.key);
-        freeEntries(kv.value);
-    }
-    window_entries.put(gpa, key, stored) catch return error.OutOfMemory;
+    var stored_owned = true;
+    errdefer if (stored_owned) freeEntries(stored);
 
-    if (findWindow(label)) |entry| try rebuild(entry);
+    var old_entries: ?[]menu.Entry = null;
+    lock.acquire();
+    if (window_entries.getPtr(label)) |val_ptr| {
+        old_entries = val_ptr.*;
+        val_ptr.* = stored;
+        stored_owned = false;
+        lock.release();
+    } else {
+        lock.release();
+        const key = gpa.dupe(u8, label) catch return error.OutOfMemory;
+        errdefer gpa.free(key);
+        lock.acquire();
+        const gop = window_entries.getOrPut(gpa, key) catch {
+            lock.release();
+            return error.OutOfMemory;
+        };
+        if (gop.found_existing) {
+            old_entries = gop.value_ptr.*;
+            gop.value_ptr.* = stored;
+            stored_owned = false;
+            lock.release();
+            gpa.free(key);
+        } else {
+            gop.value_ptr.* = stored;
+            stored_owned = false;
+            lock.release();
+        }
+    }
+    if (old_entries) |old| freeEntries(old);
+
+    try rebuildForLabel(label);
 }
 
 fn popup(_: ?*anyopaque, window: ?[]const u8, snapshot: menu.Snapshot, at: ?menu.Position) Error!void {
-    // `TrackPopupMenu` needs an owner window.
     const label = window orelse return error.Unsupported;
-    const entry = findWindow(label) orelse return error.Unavailable;
-    const hwnd = entry.hwnd orelse return error.Unavailable;
+    lock.acquire();
+    const entry = findWindowLocked(label) orelse {
+        lock.release();
+        return error.Unavailable;
+    };
+    const hwnd = entry.hwnd orelse {
+        lock.release();
+        return error.Unavailable;
+    };
+    lock.release();
 
     const stored = try cloneEntries(snapshot.entries);
     defer freeEntries(stored);
 
     const hmenu = try buildMenu(stored, true);
-    defer {
-        _ = DestroyMenu(hmenu);
-    }
+    defer _ = DestroyMenu(hmenu);
 
     var point: POINT = .{ .x = 0, .y = 0 };
     if (at) |position| {
-        // `Position` is logical top-left relative to the window's client area.
         point = .{ .x = @intFromFloat(@round(position.x)), .y = @intFromFloat(@round(position.y)) };
         _ = ClientToScreen(hwnd, &point);
     } else if (GetCursorPos(&point) == 0) {
         return error.Failed;
     }
 
-    // Without the foreground the menu does not dismiss when the user clicks elsewhere.
     _ = SetForegroundWindow(hwnd);
-
-    const chosen = TrackPopupMenu(
-        hmenu,
-        TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
-        point.x,
-        point.y,
-        0,
-        hwnd,
-        null,
-    );
+    const chosen = TrackPopupMenu(hmenu, TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD, point.x, point.y, 0, hwnd, null);
     if (chosen > 0) {
-        if (menuIdForCommand(stored, @intCast(chosen))) |id| activator.call(activator.ctx, id);
+        if (menuIdForCommand(stored, @intCast(chosen))) |id| fire(id);
     }
 }
 
 fn setActivatorImpl(_: ?*anyopaque, next: menu.Activator) void {
+    lock.acquire();
     activator = next;
+    lock.release();
 }
 
 const vtable = menu.Backend.VTable{
@@ -467,7 +590,9 @@ pub fn backend() menu.Backend {
 
 /// The `HMENU` currently installed on a registered window (tests / hosts).
 pub fn menuFor(label: []const u8) ?HMENU {
-    const window = findWindow(label) orelse return null;
+    lock.acquire();
+    defer lock.release();
+    const window = findWindowLocked(label) orelse return null;
     return window.menu;
 }
 
@@ -475,38 +600,81 @@ pub fn menuFor(label: []const u8) ?HMENU {
 // Detached menus (tray icons and hosts that own the `HMENU`)
 // ============================================================================
 
-/// A popup `HMENU` plus the snapshot it was built from (so a returned command id can be mapped
-/// back to its `MenuId`). Activations go through this module's `Activator`.
-pub const Detached = struct {
+const Inner = struct {
+    refs: std.atomic.Value(u32),
     hmenu: HMENU,
     entries: []menu.Entry,
+};
 
-    pub fn deinit(self: *Detached) void {
-        _ = DestroyMenu(self.hmenu);
-        freeEntries(self.entries);
-        self.* = undefined;
+/// A reference-counted popup `HMENU` plus the snapshot it was built from (so a returned command
+/// id can be mapped back to its `MenuId`). Activations go through this module's `Activator`.
+pub const Detached = struct {
+    /// Underlying Win32 popup menu handle.
+    hmenu: HMENU,
+    /// Shared reference-counted storage owning `hmenu` and its entries.
+    inner: *Inner,
+
+    /// Increments the reference count and returns a retained copy of this handle.
+    pub fn retain(self: Detached) Detached {
+        _ = self.inner.refs.fetchAdd(1, .monotonic);
+        return self;
     }
 
+    /// Releases one reference, destroying the `HMENU` and entries when the count hits zero.
+    pub fn deinit(self: *Detached) void {
+        const inner = self.inner;
+        self.* = undefined;
+        if (inner.refs.fetchSub(1, .acq_rel) == 1) {
+            _ = DestroyMenu(inner.hmenu);
+            freeEntries(inner.entries);
+            gpa.destroy(inner);
+        }
+    }
+
+    /// Maps a Win32 command id back to its wire `MenuId`, if present.
     pub fn idForCommand(self: Detached, command: u16) ?[]const u8 {
-        return menuIdForCommand(self.entries, command);
+        return menuIdForCommand(self.inner.entries, command);
+    }
+
+    /// Returns the underlying popup `HMENU` handle.
+    pub fn handle(self: Detached) HMENU {
+        return self.hmenu;
     }
 };
 
+/// Builds a reference-counted detached popup `HMENU` from `snapshot`.
 pub fn buildDetached(snapshot: menu.Snapshot) Error!Detached {
     const entries = try cloneEntries(snapshot.entries);
     errdefer freeEntries(entries);
+    const inner = gpa.create(Inner) catch return error.OutOfMemory;
+    errdefer gpa.destroy(inner);
     const hmenu = try buildMenu(entries, true);
-    return .{ .hmenu = hmenu, .entries = entries };
+    inner.* = .{ .refs = .init(1), .hmenu = hmenu, .entries = entries };
+    return .{ .hmenu = hmenu, .inner = inner };
 }
 
 /// Reports an activation to the menu backend's `Activator` (tray items use this).
 pub fn fire(id: []const u8) void {
-    activator.call(activator.ctx, id);
+    lock.acquire();
+    const act = activator;
+    lock.release();
+    act.call(act.ctx, id);
 }
 
 /// Clears the process-global registry (tests keep the fixtures isolated).
 pub fn resetForTesting() void {
-    for (windows.items) |window| {
+    lock.acquire();
+    var old_windows = windows;
+    windows = .empty;
+    const old_app = app_entries;
+    app_entries = null;
+    var old_map = window_entries;
+    window_entries = .empty;
+    activator = .{};
+    next_uid = 1;
+    lock.release();
+
+    for (old_windows.items) |window| {
         if (window.hwnd) |hwnd| {
             _ = SetMenu(hwnd, null);
             _ = RemoveWindowSubclass(hwnd, subclassProc, subclass_id);
@@ -515,16 +683,14 @@ pub fn resetForTesting() void {
         gpa.free(window.label);
         gpa.destroy(window);
     }
-    windows.clearRetainingCapacity();
-    if (app_entries) |old| freeEntries(old);
-    app_entries = null;
-    var it = window_entries.iterator();
+    old_windows.deinit(gpa);
+    if (old_app) |old| freeEntries(old);
+    var it = old_map.iterator();
     while (it.next()) |kv| {
         gpa.free(kv.key_ptr.*);
         freeEntries(kv.value_ptr.*);
     }
-    window_entries.clearRetainingCapacity();
-    activator = .{};
+    old_map.deinit(gpa);
 }
 
 // ============================================================================

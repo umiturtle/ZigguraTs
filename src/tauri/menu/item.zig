@@ -235,6 +235,37 @@ pub const Icon = union(enum) {
     }
 };
 
+/// An `Icon` paired with the heap buffer backing its `.image.path` or `.image.bytes`, if any.
+pub const ClonedIcon = struct {
+    /// Icon whose slice fields point into `buf` (or value/static data for `.native` / `.resource`).
+    icon: ?Icon = null,
+    /// Owned heap buffer backing `.image.path` or `.image.bytes`, or `null` when no copy was needed.
+    buf: ?[]u8 = null,
+};
+
+/// Deep-copies `icon` into `allocator` so slices decoded from transient RPC arenas never dangle.
+pub fn cloneIcon(allocator: Allocator, icon: ?Icon) Allocator.Error!ClonedIcon {
+    const src = icon orelse return .{};
+    return switch (src) {
+        .native => .{ .icon = src },
+        .image => |img| switch (img) {
+            .resource => .{ .icon = src },
+            .path => |p| if (p.len == 0)
+                .{ .icon = .{ .image = .{ .path = "" } } }
+            else blk: {
+                const copy = try allocator.dupe(u8, p);
+                break :blk .{ .icon = .{ .image = .{ .path = copy } }, .buf = copy };
+            },
+            .bytes => |b| if (b.len == 0)
+                .{ .icon = .{ .image = .{ .bytes = "" } } }
+            else blk: {
+                const copy = try allocator.dupe(u8, b);
+                break :blk .{ .icon = .{ .image = .{ .bytes = copy } }, .buf = copy };
+            },
+        },
+    };
+}
+
 /// `MenuItemPayloadKind` — untagged: either `[rid, kind]` (an existing resource) or an inline
 /// options object. `zts_rpc` cannot express "array **or** object", so decoding is manual.
 pub const Spec = struct {
