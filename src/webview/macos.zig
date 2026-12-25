@@ -54,7 +54,8 @@ const PendingToken = struct {
 /// In-flight / finished-but-uncollected `takeSnapshotWithConfiguration:` render.
 /// Heap-owned because WebKit can deliver the completion handler after the window was closed.
 const SnapshotSlot = struct {
-    backend: *MacOsBackend,
+    allocator: Allocator,
+    backend: ?*MacOsBackend,
     win_id: types.WindowId,
     bytes: ?[]u8 = null,
     done: bool = false,
@@ -63,15 +64,16 @@ const SnapshotSlot = struct {
     discard: bool = false,
 
     fn destroy(self: *SnapshotSlot) void {
-        const backend = self.backend;
-        for (backend.snapshots.items, 0..) |candidate, idx| {
-            if (candidate == self) {
-                _ = backend.snapshots.swapRemove(idx);
-                break;
+        if (self.backend) |backend| {
+            for (backend.snapshots.items, 0..) |candidate, idx| {
+                if (candidate == self) {
+                    _ = backend.snapshots.swapRemove(idx);
+                    break;
+                }
             }
         }
-        if (self.bytes) |b| backend.allocator.free(b);
-        backend.allocator.destroy(self);
+        if (self.bytes) |b| self.allocator.free(b);
+        self.allocator.destroy(self);
     }
 };
 
@@ -197,8 +199,13 @@ pub const MacOsBackend = struct {
             if (deadline_start.untilNow(self.io).raw.nanoseconds >= 250 * std.time.ns_per_ms) break;
             shim.zts_macos_drain_ms(self.handle, 10);
         }
-        while (self.snapshots.items.len > 0) {
-            self.snapshots.items[self.snapshots.items.len - 1].destroy();
+        for (self.snapshots.items) |slot| {
+            slot.backend = null;
+            if (slot.done or slot.failed) {
+                slot.destroy();
+            } else {
+                slot.discard = true;
+            }
         }
         self.snapshots.deinit(alloc);
 
@@ -497,7 +504,7 @@ pub const MacOsBackend = struct {
         }
 
         const slot = self.allocator.create(SnapshotSlot) catch return error.OutOfMemory;
-        slot.* = .{ .backend = self, .win_id = win_id };
+        slot.* = .{ .allocator = self.allocator, .backend = self, .win_id = win_id };
         self.snapshots.append(self.allocator, slot) catch {
             self.allocator.destroy(slot);
             return error.OutOfMemory;
@@ -541,7 +548,7 @@ pub const MacOsBackend = struct {
 
     fn onCaptureReady(userdata: ?*anyopaque, _: u64, bytes: ?*const anyopaque, len: usize) callconv(.c) void {
         const slot: *SnapshotSlot = @ptrCast(@alignCast(userdata orelse return));
-        if (slot.discard) {
+        if (slot.discard or slot.backend == null) {
             slot.destroy();
             return;
         }
@@ -555,11 +562,11 @@ pub const MacOsBackend = struct {
         }
 
         const src: [*]const u8 = @ptrCast(raw);
-        const copy = slot.backend.allocator.dupe(u8, src[0..len]) catch {
+        const copy = slot.allocator.dupe(u8, src[0..len]) catch {
             slot.failed = true;
             return;
         };
-        if (slot.bytes) |old| slot.backend.allocator.free(old);
+        if (slot.bytes) |old| slot.allocator.free(old);
         slot.bytes = copy;
         slot.done = true;
     }

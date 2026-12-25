@@ -139,7 +139,8 @@ fn onGdkConfigure(widget: *c.GtkWidget, event: *c.GdkEventConfigure, user_data: 
 /// Creates the `GtkWindow`, the `WebKitWebView` and the signal handlers.
 pub fn createWindow(self: *LinuxGtkBackend, cfg: types.WindowConfig) types.WebviewError!types.WindowId {
     const ucm = c.webkit_user_content_manager_new();
-    errdefer c.g_object_unref(ucm);
+    var registered = false;
+    errdefer if (!registered) c.g_object_unref(ucm);
 
     const raw_wv = c.g_object_new(
         c.webkit_web_view_get_type(),
@@ -237,21 +238,26 @@ pub fn createWindow(self: *LinuxGtkBackend, cfg: types.WindowConfig) types.Webvi
         if (toplevel) |t| c.gtk_widget_destroy(t) else c.gtk_widget_destroy(@ptrCast(wv));
         return error.OutOfMemory;
     };
+    registered = true;
+    errdefer {
+        if (self.windows.release(win_id)) |released| {
+            if (!released.destroyed_by_signal) {
+                if (released.toplevel) |t| c.gtk_widget_destroy(t) else c.gtk_widget_destroy(@ptrCast(released.webview));
+            }
+            c.g_object_unref(released.ucm);
+        } else |_| {}
+    }
 
     if (cfg.min_size != null or cfg.max_size != null) {
         window_state.applyGeometryHints(self, win_id) catch {};
     }
 
     const sig_slot = self.allocator.create(SignalSlot) catch {
-        _ = self.windows.release(win_id) catch {};
-        if (toplevel) |t| c.gtk_widget_destroy(t) else c.gtk_widget_destroy(@ptrCast(wv));
         return error.OutOfMemory;
     };
     sig_slot.* = .{ .allocator = self.allocator, .backend = self, .win_id = win_id, .refs = if (toplevel != null) 4 else 1 };
     self.signal_slots.append(self.allocator, sig_slot) catch {
         self.allocator.destroy(sig_slot);
-        _ = self.windows.release(win_id) catch {};
-        if (toplevel) |t| c.gtk_widget_destroy(t) else c.gtk_widget_destroy(@ptrCast(wv));
         return error.OutOfMemory;
     };
 

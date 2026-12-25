@@ -31,8 +31,15 @@
   - 独立クロスレビュー（Pass 1）で検出した `SignalSlot` 解放順 UAF/double-free（`linux.zig` / `linux_window.zig`）と 3 件の軽微指摘（`macos_shim.m` の `n < 0` 処理・1 MiB pre-alloc 上限、`windows_window_extras.zig` の `HWND_TOP` 復帰）を修正。
   - 独立クロスレビュー（Pass 2）で検出した `linux_window.zig` の重複 `c.g_object_unref(ucm)`（142 行目の `errdefer` と二重）を削除し、最終差分検証サブエージェントで **`VERDICT: APPROVED`** を取得。
   - `bash scripts/gate.sh` が **`ALL GATES PASSED`**（`idle-wakeup-linux-gtk` / `idle-wakeup-macos-cocoa` / `idle-wakeup-windows-win32` すべて PASS、`src/app_runtime.zig` 796 行 <= 800、`src/webview/macos_shim.m` 1658 行 <= 1659）。
+  - PR #143 レビューコメント 5 点（Must Fix 1・Should Fix 2・Nit 2）に並列 Author サブエージェントで対応完了：
+    1. `shutting_down` を `std.atomic.Value(bool)` 化し、`deinit` で `.release`、`onIdleWakeup` / `onBodyChunkRead` / `completeRequest`（`ui_thread_id` 先行判定）で `.acquire` 参照。
+    2. `linux_window.zig:createWindow` の登録前後で `errdefer` を分離し、`sig_slot` / `addInitScript` / `loadHtml` / `navigate` 失敗時の `ucm` 二重 `unref` を解消。
+    3. `windows_scheme.zig:readRequestBody` / `readBodyStream` をエラーユニオン化（`413` / `500` 応答）、`windows_scheme_test.zig` に seekable / non-seekable / OOM / 0-byte 等の単体テストを追加。
+    4. `macos_shim.m` の `NSInputStream` RunLoop モードを `NSRunLoopCommonModes` に変更。
+    5. `drainOnShutdown` 250 ms タイムアウト後の `SnapshotSlot`（Linux/macOS）・`AsyncBodyReader`（Linux）を `backend = null` で切り離し、`OwnedBodyHolder` は `*LinuxGtkBackend` 非保持の refcounted `stream_refs` へ移行。
+  - 再レビュー（独立サブエージェント）で **`VERDICT: APPROVED`**、`bash scripts/gate.sh` **`ALL GATES PASSED`**、ネイティブ Linux GTK ビルド成功を確認。
 - **作業中・直前の状態**:
-  - `feature/webview-uaf-eventloop-zerocopy` を Push し、`develop` 向け PR を作成して 3-OS CI を監視。
+  - PR #143 にレビュー修正コミットを Push し、返信コメント投稿の上 3-OS CI を監視。
 
 ---
 

@@ -183,7 +183,7 @@ static void ZtsCancelSchemeTaskStream(ZtsSchemeTask *holder) {
     NSInputStream *stream = holder.bodyStream;
     if (stream != nil) {
         stream.delegate = nil;
-        [stream removeFromRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
+        [stream removeFromRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
         [stream close];
         holder.bodyStream = nil;
     }
@@ -483,7 +483,7 @@ static void ZtsEmitFrame(ZtsWindowDelegate *delegate, int kind) {
             holder.bodyBuf = [NSMutableData dataWithCapacity:cap];
             holder.bodyStream = req.HTTPBodyStream;
             holder.bodyStream.delegate = holder;
-            [holder.bodyStream scheduleInRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
+            [holder.bodyStream scheduleInRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
             [holder.bodyStream open];
             return;
         }

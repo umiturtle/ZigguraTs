@@ -32,7 +32,8 @@ const scheme = @import("linux_scheme.zig");
 /// `LinuxGtkBackend.snapshots` with `done = true` for `takeCapture()`. The struct is heap-allocated
 /// because WebKit may deliver the callback after the window has been closed.
 const SnapshotSlot = struct {
-    backend: *LinuxGtkBackend,
+    allocator: Allocator,
+    backend: ?*LinuxGtkBackend,
     win_id: types.WindowId,
     buf: std.ArrayList(u8) = .empty,
     done: bool = false,
@@ -41,15 +42,17 @@ const SnapshotSlot = struct {
     discard: bool = false,
 
     fn destroy(self: *SnapshotSlot) void {
-        const backend = self.backend;
-        for (backend.snapshots.items, 0..) |candidate, idx| {
-            if (candidate == self) {
-                _ = backend.snapshots.swapRemove(idx);
-                break;
+        if (self.backend) |backend| {
+            for (backend.snapshots.items, 0..) |candidate, idx| {
+                if (candidate == self) {
+                    _ = backend.snapshots.swapRemove(idx);
+                    break;
+                }
             }
         }
-        self.buf.deinit(backend.allocator);
-        backend.allocator.destroy(self);
+        const alloc = self.allocator;
+        self.buf.deinit(alloc);
+        alloc.destroy(self);
     }
 };
 
@@ -71,8 +74,9 @@ pub const LinuxGtkBackend = struct {
     quit_requested: std.atomic.Value(bool) = .init(false),
     /// Whether an idle callback is already queued (coalesces wakeups).
     wakeup_scheduled: std.atomic.Value(bool) = .init(false),
-    /// URI-scheme requests currently being answered asynchronously.
-    active_streams: std.atomic.Value(usize) = .init(0),
+    /// Refcount for `stream_refs` itself plus URI-scheme response streams currently owned by WebKit.
+    /// Starts at 1 for the backend; `deinit` and `onFreeOwnedHolder` each decrement and free at 0.
+    stream_refs: *std.atomic.Value(usize),
 
     /// Live windows, keyed by handle.
     windows: foundation.HandlePool(window.LinuxWindow, .window) = .empty,
@@ -89,7 +93,7 @@ pub const LinuxGtkBackend = struct {
     /// Thread that owns the GTK main loop; enables zero-queue completion fast path.
     ui_thread_id: std.Thread.Id,
     /// Set at the start of `deinit()` so callbacks avoid touching torn-down state.
-    shutting_down: bool = false,
+    shutting_down: std.atomic.Value(bool) = .init(false),
 
     /// Receiver for page `postMessage`, if registered.
     message_handler: ?types.MessageHandler = null,
@@ -113,11 +117,16 @@ pub const LinuxGtkBackend = struct {
         const self = allocator.create(LinuxGtkBackend) catch return error.OutOfMemory;
         errdefer allocator.destroy(self);
 
+        const stream_refs = allocator.create(std.atomic.Value(usize)) catch return error.OutOfMemory;
+        errdefer allocator.destroy(stream_refs);
+        stream_refs.* = .init(1);
+
         const web_ctx = c.webkit_web_context_new();
         self.* = .{
             .allocator = allocator,
             .io = io,
             .web_context = web_ctx,
+            .stream_refs = stream_refs,
             .completions = pending_mod.CompletionQueue.init(allocator, io),
             .ui_thread_id = std.Thread.getCurrentId(),
             .force_software_render = detectSoftwareRenderEnv(),
@@ -138,7 +147,7 @@ pub const LinuxGtkBackend = struct {
     }
 
     fn hasPendingShutdownWork(self: *const LinuxGtkBackend) bool {
-        return self.active_streams.load(.acquire) > 0 or
+        return self.stream_refs.load(.acquire) > 1 or
             self.wakeup_scheduled.load(.acquire) or
             self.body_readers.items.len > 0 or
             self.snapshots.items.len > 0;
@@ -168,13 +177,24 @@ pub const LinuxGtkBackend = struct {
             if (!timed_out) _ = c.g_source_remove(tag);
         }
 
-        while (self.snapshots.items.len > 0) {
-            self.snapshots.items[self.snapshots.items.len - 1].destroy();
+        // Destroy finished snapshots; detach in-flight ones because WebKit still holds their pointer.
+        var rem_snap: usize = 0;
+        while (rem_snap < self.snapshots.items.len) {
+            const slot = self.snapshots.items[rem_snap];
+            if (slot.done or slot.failed) {
+                slot.destroy();
+                continue;
+            }
+            slot.discard = true;
+            slot.backend = null;
+            rem_snap += 1;
         }
         self.snapshots.deinit(alloc);
 
-        while (self.body_readers.items.len > 0) {
-            self.body_readers.items[self.body_readers.items.len - 1].destroy();
+        // Detach in-flight readers so their completion callback frees them without touching `self`.
+        for (self.body_readers.items) |r| {
+            r.canceled = true;
+            r.backend = null;
         }
         self.body_readers.deinit(alloc);
     }
@@ -182,7 +202,7 @@ pub const LinuxGtkBackend = struct {
     /// Destroys every window and drops the context.
     pub fn deinit(self: *LinuxGtkBackend) void {
         const alloc = self.allocator;
-        self.shutting_down = true;
+        self.shutting_down.store(true, .release);
         scheme.cancelAllBodyReaders(self);
 
         // 1. Cancel any uncompleted custom scheme requests cleanly.
@@ -221,6 +241,9 @@ pub const LinuxGtkBackend = struct {
         }
         self.scheme_slots.deinit(alloc);
 
+        if (self.stream_refs.fetchSub(1, .acq_rel) == 1) {
+            alloc.destroy(self.stream_refs);
+        }
         alloc.destroy(self);
     }
 
@@ -236,10 +259,12 @@ pub const LinuxGtkBackend = struct {
         return !self.quit_requested.load(.acquire);
     }
 
+    // `drainOnShutdown` waits up to 250 ms for `wakeup_scheduled` to clear; `deinit` assumes no
+    // queued `onIdleWakeup` source fires after that timeout because `self` is freed on return.
     fn onIdleWakeup(user_data: c.gpointer) callconv(.c) c.gboolean {
         const self: *LinuxGtkBackend = @ptrCast(@alignCast(user_data.?));
         self.wakeup_scheduled.store(false, .release);
-        if (!self.shutting_down) scheme.drainCompletions(self);
+        if (!self.shutting_down.load(.acquire)) scheme.drainCompletions(self);
         return c.G_SOURCE_REMOVE;
     }
 
@@ -295,7 +320,7 @@ pub const LinuxGtkBackend = struct {
         self.dropSnapshots(win_id);
 
         const slot = self.allocator.create(SnapshotSlot) catch return error.OutOfMemory;
-        slot.* = .{ .backend = self, .win_id = win_id };
+        slot.* = .{ .allocator = self.allocator, .backend = self, .win_id = win_id };
         self.snapshots.append(self.allocator, slot) catch {
             self.allocator.destroy(slot);
             return error.OutOfMemory;
@@ -350,7 +375,7 @@ pub const LinuxGtkBackend = struct {
     fn onSnapshotReady(source_object: ?*anyopaque, result: ?*c.GAsyncResult, user_data: ?*anyopaque) callconv(.c) void {
         const slot: *SnapshotSlot = @ptrCast(@alignCast(user_data orelse return));
         const res = result orelse {
-            if (slot.discard) {
+            if (slot.discard or slot.backend == null) {
                 slot.destroy();
                 return;
             }
@@ -360,7 +385,7 @@ pub const LinuxGtkBackend = struct {
         // `source_object` is the `WebKitWebView` that started the request (WebKit keeps it alive
         // until the callback runs), so it can be handed straight back to `..._finish`.
         const web_view: *c.WebKitWebView = @ptrCast(@alignCast(source_object orelse {
-            if (slot.discard) {
+            if (slot.discard or slot.backend == null) {
                 slot.destroy();
                 return;
             }
@@ -372,14 +397,14 @@ pub const LinuxGtkBackend = struct {
         const surface = c.webkit_web_view_get_snapshot_finish(web_view, res, &gerr);
         if (gerr) |err| c.g_error_free(err);
         if (surface == null) {
-            if (slot.discard) {
+            if (slot.discard or slot.backend == null) {
                 slot.destroy();
                 return;
             }
             slot.failed = true;
             return;
         }
-        if (slot.discard) {
+        if (slot.discard or slot.backend == null) {
             c.cairo_surface_destroy(surface.?);
             slot.destroy();
             return;
@@ -396,7 +421,7 @@ pub const LinuxGtkBackend = struct {
 
     fn writeToSlot(closure: ?*anyopaque, data: [*]const u8, length: c_uint) callconv(.c) c.cairo_status_t {
         const slot: *SnapshotSlot = @ptrCast(@alignCast(closure orelse return 1));
-        slot.buf.appendSlice(slot.backend.allocator, data[0..length]) catch return 1;
+        slot.buf.appendSlice(slot.allocator, data[0..length]) catch return 1;
         return c.CAIRO_STATUS_SUCCESS;
     }
 

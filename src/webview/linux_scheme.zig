@@ -20,7 +20,8 @@ pub const SchemeSlot = struct {
 
 /// In-flight asynchronous reader for a custom-scheme request body.
 pub const AsyncBodyReader = struct {
-    backend: *LinuxGtkBackend,
+    allocator: Allocator,
+    backend: ?*LinuxGtkBackend,
     handler: types.SchemeHandler,
     req_id: types.RequestId,
     win_id: types.WindowId,
@@ -30,14 +31,15 @@ pub const AsyncBodyReader = struct {
     canceled: bool = false,
     buf: std.ArrayList(u8) = .empty,
 
-    /// Removes the reader from `backend.body_readers` and frees its retained GLib objects.
+    /// Removes the reader from `backend.body_readers` (when still attached) and frees its retained GLib objects.
     pub fn destroy(self: *AsyncBodyReader) void {
-        const backend = self.backend;
-        const alloc = backend.allocator;
-        for (backend.body_readers.items, 0..) |candidate, idx| {
-            if (candidate == self) {
-                _ = backend.body_readers.swapRemove(idx);
-                break;
+        const alloc = self.allocator;
+        if (self.backend) |backend| {
+            for (backend.body_readers.items, 0..) |candidate, idx| {
+                if (candidate == self) {
+                    _ = backend.body_readers.swapRemove(idx);
+                    break;
+                }
             }
         }
         c.g_object_unref(@ptrCast(self.cancellable));
@@ -66,7 +68,8 @@ pub fn cancelAllBodyReaders(self: *LinuxGtkBackend) void {
 }
 
 const OwnedBodyHolder = struct {
-    backend: *LinuxGtkBackend,
+    allocator: Allocator,
+    stream_refs: *std.atomic.Value(usize),
     body: types.OwnedBytes,
 };
 
@@ -150,6 +153,7 @@ fn onUriSchemeRequest(webkit_req: *c.WebKitURISchemeRequest, user_data: c.gpoint
         const retained_stream: *c.GInputStream = @ptrCast(c.g_object_ref(body_stream));
         const cancellable = c.g_cancellable_new();
         reader.* = .{
+            .allocator = self.allocator,
             .backend = self,
             .handler = slot.handler,
             .req_id = req_id,
@@ -181,14 +185,19 @@ fn onUriSchemeRequest(webkit_req: *c.WebKitURISchemeRequest, user_data: c.gpoint
 
 fn onBodyChunkRead(_: c.gpointer, async_res: *c.GAsyncResult, user_data: c.gpointer) callconv(.c) void {
     const reader: *AsyncBodyReader = @ptrCast(@alignCast(user_data.?));
-    const self = reader.backend;
 
     var gerr: ?*c.GError = null;
     const maybe_gbytes = c.g_input_stream_read_bytes_finish(reader.stream, async_res, &gerr);
+    const self = reader.backend orelse {
+        if (gerr) |e| c.g_error_free(e);
+        if (maybe_gbytes) |gb| c.g_bytes_unref(gb);
+        reader.destroy();
+        return;
+    };
     if (reader.canceled or gerr != null) {
         if (gerr) |e| c.g_error_free(e);
         if (maybe_gbytes) |gb| c.g_bytes_unref(gb);
-        if (!self.shutting_down) {
+        if (!self.shutting_down.load(.acquire)) {
             if (self.pending.take(reader.req_id)) |entry| cancelWebKitRequest(entry.payload);
         }
         reader.destroy();
@@ -304,10 +313,11 @@ fn finishWebKitRequest(
             return;
         };
         holder.* = .{
-            .backend = self,
+            .allocator = self.allocator,
+            .stream_refs = self.stream_refs,
             .body = body.move(),
         };
-        _ = self.active_streams.fetchAdd(1, .acq_rel);
+        _ = self.stream_refs.fetchAdd(1, .acq_rel);
         break :blk c.g_bytes_new_with_free_func(slice.ptr, slice.len, onFreeOwnedHolder, holder);
     };
 
@@ -343,7 +353,7 @@ fn finishWebKitRequest(
 
 /// Answers a pending scheme request (synchronously on the UI thread, or queued from workers).
 pub fn completeRequest(self: *LinuxGtkBackend, req_id: types.RequestId, resp: types.SchemeResponse) types.WebviewError!void {
-    if (!self.shutting_down and std.Thread.getCurrentId() == self.ui_thread_id) {
+    if (std.Thread.getCurrentId() == self.ui_thread_id and !self.shutting_down.load(.acquire)) {
         var body = resp.body;
         const entry = self.pending.take(req_id) orelse {
             body.deinit();
@@ -358,11 +368,13 @@ pub fn completeRequest(self: *LinuxGtkBackend, req_id: types.RequestId, resp: ty
 
 fn onFreeOwnedHolder(data: c.gpointer) callconv(.c) void {
     const holder: *OwnedBodyHolder = @ptrCast(@alignCast(data.?));
-    const backend = holder.backend;
-    const alloc = backend.allocator;
+    const alloc = holder.allocator;
+    const refs = holder.stream_refs;
     holder.body.deinit();
     alloc.destroy(holder);
-    _ = backend.active_streams.fetchSub(1, .acq_rel);
+    if (refs.fetchSub(1, .acq_rel) == 1) {
+        alloc.destroy(refs);
+    }
 }
 
 /// Drains queued replies onto the GTK main thread.
