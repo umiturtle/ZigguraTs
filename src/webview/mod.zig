@@ -67,6 +67,7 @@ pub const BackendKind = types.BackendKind;
 pub const WebviewError = types.WebviewError;
 pub const HeaderPair = types.HeaderPair;
 pub const OwnedBytes = types.OwnedBytes;
+pub const StackFallbackAllocator = types.StackFallbackAllocator;
 pub const SchemeRequest = types.SchemeRequest;
 pub const SchemeResponse = types.SchemeResponse;
 pub const SchemeHandler = types.SchemeHandler;

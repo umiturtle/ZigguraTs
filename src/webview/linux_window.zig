@@ -21,16 +21,37 @@ pub const LinuxWindow = struct {
     destroyed_by_signal: bool = false,
     /// last complete P1 #8 intent snapshot received from `core.Host`.
     extras: types.WindowExtrasSnapshot = .{},
+    extras_applied: bool = false,
     applied_icon_hash: ?u64 = null,
+    /// Last container dimensions forwarded by `fitParent` to avoid redundant resize queues.
+    last_fit_w: c.gint = 0,
+    last_fit_h: c.gint = 0,
     /// scalar record of every `WindowConfig` option applied at creation.
     creation: types.WindowCreationOptions = .{},
 };
 
 /// Stable callback context for the window and WebKit signals.
 pub const SignalSlot = struct {
-    backend: *LinuxGtkBackend,
+    allocator: std.mem.Allocator,
+    backend: ?*LinuxGtkBackend,
     win_id: types.WindowId,
+    refs: usize = 0,
 };
+
+fn onSignalSlotDetach(data: c.gpointer, _: c.gpointer) callconv(.c) void {
+    const slot: *SignalSlot = @ptrCast(@alignCast(data orelse return));
+    if (slot.refs > 0) slot.refs -= 1;
+    if (slot.refs != 0) return;
+    if (slot.backend) |backend| {
+        for (backend.signal_slots.items, 0..) |candidate, idx| {
+            if (candidate == slot) {
+                _ = backend.signal_slots.swapRemove(idx);
+                break;
+            }
+        }
+    }
+    slot.allocator.destroy(slot);
+}
 
 /// fan out one OS-originated window-state change. A missing handler is a no-op,
 /// so backends can emit unconditionally from native callbacks.
@@ -44,7 +65,7 @@ fn onScriptMessage(
     user_data: c.gpointer,
 ) callconv(.c) void {
     const slot: *SignalSlot = @ptrCast(@alignCast(user_data.?));
-    const self = slot.backend;
+    const self = slot.backend orelse return;
     const mh = self.message_handler orelse return;
 
     const jsc_val = c.webkit_javascript_result_get_js_value(js_result);
@@ -61,10 +82,12 @@ fn onScriptMessage(
 
 fn onWindowDestroyed(_: *c.GtkWidget, user_data: c.gpointer) callconv(.c) void {
     const slot: *SignalSlot = @ptrCast(@alignCast(user_data.?));
-    const self = slot.backend;
+    const self = slot.backend orelse return;
 
     if (self.windows.getPtr(slot.win_id)) |w| {
         w.destroyed_by_signal = true;
+        self.dropSnapshots(slot.win_id);
+        scheme.cancelBodyReadersForWindow(self, slot.win_id);
         _ = self.pending.cancelForWindow(self.allocator, slot.win_id, scheme.cancelWebKitRequest);
         if (self.windows.release(slot.win_id)) |released| {
             c.g_object_unref(released.ucm);
@@ -78,9 +101,9 @@ fn onWindowDestroyed(_: *c.GtkWidget, user_data: c.gpointer) callconv(.c) void {
 /// so a repeated identical notification cannot flood the event bus.
 fn onGdkWindowState(_: *c.GtkWidget, event: *c.GdkEventWindowState, user_data: c.gpointer) callconv(.c) void {
     const slot: *SignalSlot = @ptrCast(@alignCast(user_data.?));
+    const b = slot.backend orelse return;
     const mask = event.changed_mask;
     const state = event.new_window_state;
-    const b = slot.backend;
     const pairs = [_]struct { bit: c_uint, kind: types.WindowStateKind }{
         .{ .bit = c.GDK_WINDOW_STATE_ICONIFIED, .kind = .minimized },
         .{ .bit = c.GDK_WINDOW_STATE_MAXIMIZED, .kind = .maximized },
@@ -102,20 +125,22 @@ fn onGdkWindowState(_: *c.GtkWidget, event: *c.GdkEventWindowState, user_data: c
 /// `WindowRegistry` keeps logical pixels on HiDPI exactly like the other two backends.
 fn onGdkConfigure(widget: *c.GtkWidget, event: *c.GdkEventConfigure, user_data: c.gpointer) callconv(.c) void {
     const slot: *SignalSlot = @ptrCast(@alignCast(user_data.?));
+    const b = slot.backend orelse return;
     const raw_scale = c.gtk_widget_get_scale_factor(widget);
     const scale: f64 = @floatFromInt(if (raw_scale > 0) raw_scale else 1);
     const x = @as(f64, @floatFromInt(event.x)) / scale;
     const y = @as(f64, @floatFromInt(event.y)) / scale;
     const w = @as(f64, @floatFromInt(event.width)) / scale;
     const h = @as(f64, @floatFromInt(event.height)) / scale;
-    emitState(slot.backend, .geometry(slot.win_id, .moved, x, y, w, h));
-    emitState(slot.backend, .geometry(slot.win_id, .resized, x, y, w, h));
+    emitState(b, .geometry(slot.win_id, .moved, x, y, w, h));
+    emitState(b, .geometry(slot.win_id, .resized, x, y, w, h));
 }
 
 /// Creates the `GtkWindow`, the `WebKitWebView` and the signal handlers.
 pub fn createWindow(self: *LinuxGtkBackend, cfg: types.WindowConfig) types.WebviewError!types.WindowId {
     const ucm = c.webkit_user_content_manager_new();
-    errdefer c.g_object_unref(ucm);
+    var registered = false;
+    errdefer if (!registered) c.g_object_unref(ucm);
 
     const raw_wv = c.g_object_new(
         c.webkit_web_view_get_type(),
@@ -213,26 +238,39 @@ pub fn createWindow(self: *LinuxGtkBackend, cfg: types.WindowConfig) types.Webvi
         if (toplevel) |t| c.gtk_widget_destroy(t) else c.gtk_widget_destroy(@ptrCast(wv));
         return error.OutOfMemory;
     };
+    registered = true;
+    errdefer {
+        if (self.windows.release(win_id)) |released| {
+            if (!released.destroyed_by_signal) {
+                if (released.toplevel) |t| c.gtk_widget_destroy(t) else c.gtk_widget_destroy(@ptrCast(released.webview));
+            }
+            c.g_object_unref(released.ucm);
+        } else |_| {}
+    }
 
     if (cfg.min_size != null or cfg.max_size != null) {
         window_state.applyGeometryHints(self, win_id) catch {};
     }
 
-    const sig_slot = self.allocator.create(SignalSlot) catch return error.OutOfMemory;
-    sig_slot.* = .{ .backend = self, .win_id = win_id };
+    const sig_slot = self.allocator.create(SignalSlot) catch {
+        return error.OutOfMemory;
+    };
+    sig_slot.* = .{ .allocator = self.allocator, .backend = self, .win_id = win_id, .refs = if (toplevel != null) 4 else 1 };
     self.signal_slots.append(self.allocator, sig_slot) catch {
         self.allocator.destroy(sig_slot);
         return error.OutOfMemory;
     };
 
-    _ = c.g_signal_connect_data(
+    var connected: usize = 0;
+    if (c.g_signal_connect_data(
         ucm,
         "script-message-received::__zts",
         @ptrCast(&onScriptMessage),
         sig_slot,
-        null,
+        onSignalSlotDetach,
         0,
-    );
+    ) != 0) connected += 1;
+    sig_slot.refs = connected;
     _ = c.webkit_user_content_manager_register_script_message_handler(ucm, "__zts");
 
     // Install lightweight helper alias `window.__ztsPostMessage(msg)` alongside raw WebKit handler!
@@ -246,35 +284,39 @@ pub fn createWindow(self: *LinuxGtkBackend, cfg: types.WindowConfig) types.Webvi
     }
 
     if (toplevel) |top| {
-        _ = c.g_signal_connect_data(
+        if (c.g_signal_connect_data(
             top,
             "destroy",
             @ptrCast(&onWindowDestroyed),
             sig_slot,
-            null,
+            onSignalSlotDetach,
             0,
-        );
-        _ = c.g_signal_connect_data(
+        ) != 0) connected += 1;
+        if (c.g_signal_connect_data(
             top,
             "window-state-event",
             @ptrCast(&onGdkWindowState),
             sig_slot,
-            null,
+            onSignalSlotDetach,
             0,
-        );
-        _ = c.g_signal_connect_data(
+        ) != 0) connected += 1;
+        if (c.g_signal_connect_data(
             top,
             "configure-event",
             @ptrCast(&onGdkConfigure),
             sig_slot,
-            null,
+            onSignalSlotDetach,
             0,
-        );
+        ) != 0) connected += 1;
+        sig_slot.refs = connected;
+        if (connected == 0) onSignalSlotDetach(sig_slot, null);
         c.gtk_widget_show(@ptrCast(wv));
         if (cfg.visible) {
             c.gtk_widget_show_all(top);
         }
     } else {
+        sig_slot.refs = connected;
+        if (connected == 0) onSignalSlotDetach(sig_slot, null);
         if (cfg.visible) c.gtk_widget_show(@ptrCast(wv));
     }
 
@@ -306,6 +348,9 @@ pub fn fitParent(self: *LinuxGtkBackend, win_id: types.WindowId) types.WebviewEr
     const width = c.gtk_widget_get_allocated_width(parent);
     const height = c.gtk_widget_get_allocated_height(parent);
     if (width <= 0 or height <= 0) return error.Unsupported;
+    if (w.last_fit_w == width and w.last_fit_h == height) return;
+    w.last_fit_w = width;
+    w.last_fit_h = height;
     c.gtk_widget_set_size_request(@ptrCast(w.webview), width, height);
     c.gtk_widget_queue_resize(parent);
 }

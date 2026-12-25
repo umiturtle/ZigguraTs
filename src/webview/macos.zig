@@ -54,7 +54,8 @@ const PendingToken = struct {
 /// In-flight / finished-but-uncollected `takeSnapshotWithConfiguration:` render.
 /// Heap-owned because WebKit can deliver the completion handler after the window was closed.
 const SnapshotSlot = struct {
-    backend: *MacOsBackend,
+    allocator: Allocator,
+    backend: ?*MacOsBackend,
     win_id: types.WindowId,
     bytes: ?[]u8 = null,
     done: bool = false,
@@ -63,15 +64,16 @@ const SnapshotSlot = struct {
     discard: bool = false,
 
     fn destroy(self: *SnapshotSlot) void {
-        const backend = self.backend;
-        for (backend.snapshots.items, 0..) |candidate, idx| {
-            if (candidate == self) {
-                _ = backend.snapshots.swapRemove(idx);
-                break;
+        if (self.backend) |backend| {
+            for (backend.snapshots.items, 0..) |candidate, idx| {
+                if (candidate == self) {
+                    _ = backend.snapshots.swapRemove(idx);
+                    break;
+                }
             }
         }
-        if (self.bytes) |b| backend.allocator.free(b);
-        backend.allocator.destroy(self);
+        if (self.bytes) |b| self.allocator.free(b);
+        self.allocator.destroy(self);
     }
 };
 
@@ -125,6 +127,8 @@ pub const MacOsBackend = struct {
 
     /// Screenshot slots WebKit still owes a completion handler for.
     snapshots: std.ArrayList(*SnapshotSlot) = .empty,
+    /// Thread id owning the AppKit run loop (enables synchronous fast path in `completeRequest`).
+    ui_thread_id: std.Thread.Id,
 
     /// Creates the shared `NSApplication` + `WKWebViewConfiguration` (Dock icon / menu bar enabled).
     pub fn init(allocator: Allocator, io: Io) types.WebviewError!*MacOsBackend {
@@ -149,6 +153,7 @@ pub const MacOsBackend = struct {
             .io = io,
             .handle = handle,
             .completions = pending_mod.CompletionQueue.init(allocator, io),
+            .ui_thread_id = std.Thread.getCurrentId(),
         };
 
         shim.zts_macos_set_callbacks(handle, self, onJsMessage, self, onWindowClosed, self, onWindowState);
@@ -178,28 +183,41 @@ pub const MacOsBackend = struct {
         }
         self.windows.deinit(alloc);
 
+        // 4. Screenshots: drop settled slots, mark in-flight slots discarded, drain up to 250 ms.
+        var sidx: usize = 0;
+        while (sidx < self.snapshots.items.len) {
+            const slot = self.snapshots.items[sidx];
+            if (slot.done or slot.failed) {
+                slot.destroy();
+                continue;
+            }
+            slot.discard = true;
+            sidx += 1;
+        }
+        const deadline_start = Io.Clock.Timestamp.now(self.io, .awake);
+        while (self.snapshots.items.len > 0) {
+            if (deadline_start.untilNow(self.io).raw.nanoseconds >= 250 * std.time.ns_per_ms) break;
+            shim.zts_macos_drain_ms(self.handle, 10);
+        }
+        for (self.snapshots.items) |slot| {
+            slot.backend = null;
+            if (slot.done or slot.failed) {
+                slot.destroy();
+            } else {
+                slot.discard = true;
+            }
+        }
+        self.snapshots.deinit(alloc);
+
+        // 5. Tear down Objective-C handlers/tasks BEFORE freeing `scheme_slots` userdata pointers.
+        shim.zts_macos_backend_free(self.handle);
+
         for (self.scheme_slots.items) |slot| {
             alloc.free(slot.scheme_z);
             alloc.destroy(slot);
         }
         self.scheme_slots.deinit(alloc);
 
-        // 4. Screenshots: bounded pump so outstanding completion handlers land, then free.
-        var pumps: usize = 0;
-        while (self.snapshots.items.len > 0 and pumps < 1000) : (pumps += 1) {
-            var settled = true;
-            for (self.snapshots.items) |slot| {
-                if (!slot.done and !slot.failed) settled = false;
-            }
-            if (settled) break;
-            _ = shim.zts_macos_step(self.handle, 0);
-        }
-        while (self.snapshots.items.len > 0) {
-            self.snapshots.items[self.snapshots.items.len - 1].destroy();
-        }
-        self.snapshots.deinit(alloc);
-
-        shim.zts_macos_backend_free(self.handle);
         alloc.destroy(self);
     }
 
@@ -360,12 +378,25 @@ pub const MacOsBackend = struct {
         if (!win_id.isValid()) return;
 
         _ = self.pending.cancelForWindow(self.allocator, win_id, PendingToken.cancel);
+        self.dropSnapshots(win_id);
         _ = self.windows.release(win_id) catch {};
         if (self.close_handler) |ch| ch.call(win_id);
     }
 
-    /// Queues `resp` for the main thread (safe from ANY thread) and wakes the AppKit run loop.
+    /// Responds synchronously on the UI thread with zero-copy `OwnedBytes`, or queues from workers.
     pub fn completeRequest(self: *MacOsBackend, req_id: types.RequestId, resp: types.SchemeResponse) types.WebviewError!void {
+        if (std.Thread.getCurrentId() == self.ui_thread_id) {
+            var body = resp.body;
+            const entry = self.pending.take(req_id) orelse {
+                body.deinit();
+                return;
+            };
+            self.respondDirect(entry.payload.token, resp.status_code, resp.content_type, resp.extra_headers, &body) catch {
+                body.deinit();
+                shim.zts_macos_scheme_fail(self.handle, entry.payload.token);
+            };
+            return;
+        }
         self.completions.push(req_id, resp) catch return error.OutOfMemory;
         self.wakeup();
     }
@@ -376,39 +407,55 @@ pub const MacOsBackend = struct {
             defer item.deinit(self.allocator);
 
             const entry = self.pending.take(item.request_id) orelse continue; // canceled / stale
-            self.respondToShim(entry.payload.token, &item) catch {
+            self.respondDirect(
+                entry.payload.token,
+                item.status_code,
+                item.content_type,
+                item.extra_headers,
+                &item.body,
+            ) catch {
                 shim.zts_macos_scheme_fail(self.handle, entry.payload.token);
             };
         }
     }
 
-    fn respondToShim(self: *MacOsBackend, token: u64, resp: *const types.QueuedCompletion) !void {
-        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+    fn respondDirect(
+        self: *MacOsBackend,
+        token: u64,
+        status_code: u16,
+        content_type: []const u8,
+        extra_headers: anytype,
+        body: *types.OwnedBytes,
+    ) !void {
+        var sfb = types.StackFallbackAllocator(1024).init(self.allocator);
+        var arena_state = std.heap.ArenaAllocator.init(sfb.allocator());
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        const content_type = try arena.dupeSentinel(u8, resp.content_type, 0);
+        const ct_z = try arena.dupeSentinel(u8, content_type, 0);
 
-        const names = try arena.alloc(?[*:0]const u8, resp.extra_headers.len);
-        const values = try arena.alloc(?[*:0]const u8, resp.extra_headers.len);
-        for (resp.extra_headers, 0..) |h, idx| {
+        const names = try arena.alloc(?[*:0]const u8, extra_headers.len);
+        const values = try arena.alloc(?[*:0]const u8, extra_headers.len);
+        for (extra_headers, 0..) |h, idx| {
             const nz = try arena.dupeSentinel(u8, h.name, 0);
             const vz = try arena.dupeSentinel(u8, h.value, 0);
             names[idx] = nz.ptr;
             values[idx] = vz.ptr;
         }
 
-        const bytes = resp.body.slice();
+        const parts = try body.intoCParts(self.allocator);
         shim.zts_macos_scheme_respond(
             self.handle,
             token,
-            @intCast(resp.status_code),
-            content_type.ptr,
+            @intCast(status_code),
+            ct_z.ptr,
             names.ptr,
             values.ptr,
-            resp.extra_headers.len,
-            if (bytes.len > 0) bytes.ptr else null,
-            bytes.len,
+            extra_headers.len,
+            parts.ptr,
+            parts.len,
+            if (parts.token != null) &types.OwnedBytes.destroyFromC else null,
+            parts.token,
         );
     }
 
@@ -443,12 +490,21 @@ pub const MacOsBackend = struct {
     pub fn captureWindow(self: *MacOsBackend, win_id: types.WindowId) types.WebviewError!void {
         const w = try window.requireWindow(self, win_id);
 
-        for (self.snapshots.items) |slot| {
-            if (sameWindow(slot.win_id, win_id) and !slot.done) slot.discard = true;
+        var idx: usize = 0;
+        while (idx < self.snapshots.items.len) {
+            const old = self.snapshots.items[idx];
+            if (sameWindow(old.win_id, win_id)) {
+                if (old.done or old.failed) {
+                    old.destroy();
+                    continue;
+                }
+                old.discard = true;
+            }
+            idx += 1;
         }
 
         const slot = self.allocator.create(SnapshotSlot) catch return error.OutOfMemory;
-        slot.* = .{ .backend = self, .win_id = win_id };
+        slot.* = .{ .allocator = self.allocator, .backend = self, .win_id = win_id };
         self.snapshots.append(self.allocator, slot) catch {
             self.allocator.destroy(slot);
             return error.OutOfMemory;
@@ -480,8 +536,11 @@ pub const MacOsBackend = struct {
         while (idx < self.snapshots.items.len) {
             const slot = self.snapshots.items[idx];
             if (sameWindow(slot.win_id, win_id)) {
-                slot.destroy();
-                continue;
+                if (slot.done or slot.failed) {
+                    slot.destroy();
+                    continue;
+                }
+                slot.discard = true;
             }
             idx += 1;
         }
@@ -489,6 +548,10 @@ pub const MacOsBackend = struct {
 
     fn onCaptureReady(userdata: ?*anyopaque, _: u64, bytes: ?*const anyopaque, len: usize) callconv(.c) void {
         const slot: *SnapshotSlot = @ptrCast(@alignCast(userdata orelse return));
+        if (slot.discard or slot.backend == null) {
+            slot.destroy();
+            return;
+        }
         const raw = bytes orelse {
             slot.failed = true;
             return;
@@ -497,18 +560,13 @@ pub const MacOsBackend = struct {
             slot.failed = true;
             return;
         }
-        if (slot.discard) {
-            slot.failed = true;
-            slot.done = true;
-            return;
-        }
 
         const src: [*]const u8 = @ptrCast(raw);
-        const copy = slot.backend.allocator.dupe(u8, src[0..len]) catch {
+        const copy = slot.allocator.dupe(u8, src[0..len]) catch {
             slot.failed = true;
             return;
         };
-        if (slot.bytes) |old| slot.backend.allocator.free(old);
+        if (slot.bytes) |old| slot.allocator.free(old);
         slot.bytes = copy;
         slot.done = true;
     }

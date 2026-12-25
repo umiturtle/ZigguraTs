@@ -130,16 +130,24 @@ const CSchemeThunk = struct {
 
     fn invoke(raw_ptr: ?*anyopaque, req: types.SchemeRequest) void {
         const self: *CSchemeThunk = @ptrCast(@alignCast(raw_ptr.?));
-        var c_hdrs: std.ArrayList(CHeader) = .empty;
-        defer c_hdrs.deinit(self.allocator);
+        var stack_hdrs: [32]CHeader = undefined;
+        var heap_hdrs: ?[]CHeader = null;
+        defer if (heap_hdrs) |buf| self.allocator.free(buf);
 
-        for (req.headers) |h| {
-            c_hdrs.append(self.allocator, .{
+        const hdrs: []CHeader = if (req.headers.len <= stack_hdrs.len)
+            stack_hdrs[0..req.headers.len]
+        else if (self.allocator.alloc(CHeader, req.headers.len)) |buf| blk: {
+            heap_hdrs = buf;
+            break :blk buf;
+        } else |_| stack_hdrs[0..stack_hdrs.len];
+
+        for (req.headers[0..hdrs.len], hdrs) |h, *dst| {
+            dst.* = .{
                 .name = h.name.ptr,
                 .name_len = h.name.len,
                 .value = h.value.ptr,
                 .value_len = h.value.len,
-            }) catch break;
+            };
         }
 
         const view: CSchemeRequestView = .{
@@ -153,8 +161,8 @@ const CSchemeThunk = struct {
             .uri_len = req.uri.len,
             .body = req.body.ptr,
             .body_len = req.body.len,
-            .headers = if (c_hdrs.items.len > 0) c_hdrs.items.ptr else null,
-            .headers_len = c_hdrs.items.len,
+            .headers = if (hdrs.len > 0) hdrs.ptr else null,
+            .headers_len = hdrs.len,
         };
         self.cb(self.userdata, &view);
     }

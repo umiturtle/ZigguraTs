@@ -84,6 +84,8 @@ pub const WinWindow = struct {
     token_close: i64 = 0,
     /// last complete P1 #8 intent snapshot received from `core.Host`.
     extras: types.WindowExtrasSnapshot = .{},
+    /// Whether `applyWindowExtras` has applied at least one snapshot to this HWND.
+    extras_applied: bool = false,
     /// Owned icon installed in both WM_SETICON slots. Win32 does not take ownership.
     window_icon: ?win32.HICON = null,
     applied_icon_hash: ?u64 = null,
@@ -243,7 +245,9 @@ pub fn createWindow(self: *WindowsWebView2Backend, cfg: types.WindowConfig) type
 
     const env = self.env.?;
     const handler = try webview2.newHandler(self, .controller_ready, id.toU64());
-    if (com.failed(env.vtable.CreateCoreWebView2Controller(env, hwnd, @ptrCast(handler)))) {
+    const hr = env.vtable.CreateCoreWebView2Controller(env, hwnd, @ptrCast(handler));
+    webview2.releaseHandler(handler);
+    if (com.failed(hr)) {
         return error.PlatformFailure;
     }
 

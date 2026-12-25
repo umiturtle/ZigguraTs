@@ -173,6 +173,11 @@ pub extern "c" fn g_idle_add_full(
     data: gpointer,
     notify: ?GDestroyNotify,
 ) guint;
+pub extern "c" fn g_get_monotonic_time() gint64;
+pub extern "c" fn g_timeout_add(interval: guint, function: GSourceFunc, data: gpointer) guint;
+pub extern "c" fn g_source_remove(tag: guint) gboolean;
+pub extern "c" fn g_cancellable_new() *GCancellable;
+pub extern "c" fn g_cancellable_cancel(cancellable: *GCancellable) void;
 
 /// Device-pixel ratio of the widget's GdkWindow; used to convert GDK's physical configure
 /// coordinates into the logical pixels `WindowRegistry` stores.

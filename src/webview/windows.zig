@@ -8,7 +8,7 @@
 //!
 //! Architecture & safety guarantees:
 //! 1. **Step-driven STA message pump**: `step(.blocking)` waits on an auto-reset event with
-//!    `MsgWaitForMultipleObjectsEx` (1 s cap) and then drains `PeekMessage` — callers keep their
+//!    `MsgWaitForMultipleObjectsEx` (`INFINITE`) and then drains `PeekMessage` — callers keep their
 //!    `defer` scopes and 60/120 fps `.poll` loops work unchanged. `wakeup()` = `SetEvent`.
 //! 2. **Async window creation**: `createWindow()` returns a `WindowId` immediately; the WebView2
 //!    controller completes inside a later `step()` and *then* applies queued init scripts and
@@ -28,6 +28,7 @@ const foundation = @import("zts_foundation");
 const types = @import("types.zig");
 const pending_mod = @import("pending.zig");
 const win32 = @import("win32.zig");
+const appearance = @import("win32_appearance.zig");
 const com = @import("webview2_com.zig");
 const loader = @import("webview2_loader.zig");
 
@@ -62,11 +63,17 @@ pub const WindowsWebView2Backend = struct {
     class_name: []u8 = &.{},
     /// Auto-reset event `step(.blocking)` waits on.
     wakeup_event: win32.HANDLE,
+    /// Thread id of the STA thread that initialized this backend.
+    sta_thread_id: win32.DWORD = 0,
 
     /// Shared WebView2 environment (one per process), or `null` until created.
     env: ?*com.ICoreWebView2Environment = null,
     /// Set when environment creation failed, so it is not retried every window.
     env_failed: bool = false,
+    /// Cached `ITaskbarList3` instance for progress/badge updates.
+    taskbar_list: ?*appearance.ITaskbarList3 = null,
+    /// Set when `ITaskbarList3` creation/initialization failed so it is not retried per call.
+    taskbar_list_failed: bool = false,
 
     /// Live windows, keyed by handle.
     windows: foundation.HandlePool(*window.WinWindow, .window) = .empty,
@@ -80,7 +87,7 @@ pub const WindowsWebView2Backend = struct {
     deferred: std.AutoHashMapUnmanaged(u64, scheme.Deferred) = .empty,
     /// Counter behind COM event tokens, so `RemoveHandler` can find them.
     next_token: u64 = 1,
-    /// Allocated COM event handlers (`*webview2.Handler`), freed at `deinit()`.
+    /// Allocated COM event handlers (`*webview2.Handler`), reaped when refcount hits zero or at `deinit()`.
     handlers: std.ArrayList(*webview2.Handler) = .empty,
 
     /// Receiver for page `postMessage`, if registered.
@@ -94,11 +101,11 @@ pub const WindowsWebView2Backend = struct {
     captures: std.ArrayList(*capture.CaptureSlot) = .empty,
 
     /// Set by `requestQuit()`.
-    quit: bool = false,
+    quit: std.atomic.Value(bool) = .init(false),
     /// Whether any window was ever created (a zero-window app must not exit at once).
     had_windows: bool = false,
     /// Set while `deinit()` runs, so callbacks stop touching torn-down state.
-    shutting_down: bool = false,
+    shutting_down: std.atomic.Value(bool) = .init(false),
     /// How many environment preflights ran (tests assert it is not repeated).
     preflight_count: u64 = 0,
 
@@ -145,6 +152,7 @@ pub const WindowsWebView2Backend = struct {
             .runtime = runtime,
             .com_initialized = com_initialized,
             .wakeup_event = event,
+            .sta_thread_id = win32.GetCurrentThreadId(),
             .completions = pending_mod.CompletionQueue.init(allocator, io),
         };
         errdefer self.deinit();
@@ -166,6 +174,7 @@ pub const WindowsWebView2Backend = struct {
             null,
             @ptrCast(handler),
         );
+        webview2.releaseHandler(handler);
         if (com.failed(hr)) return error.PlatformFailure;
 
         if (!self.waitForEnvironment()) {
@@ -178,20 +187,21 @@ pub const WindowsWebView2Backend = struct {
     }
 
     fn waitForEnvironment(self: *WindowsWebView2Backend) bool {
-        var waited: u32 = 0;
-        while (waited < startup_timeout_ms) : (waited += 50) {
+        const deadline = win32.GetTickCount64() + startup_timeout_ms;
+        while (true) {
             self.pumpMessages();
             if (self.env != null) return true;
             if (self.env_failed) return false;
-            _ = win32.MsgWaitForMultipleObjectsEx(1, &self.wakeup_event, 50, win32.QS_ALLINPUT, 0);
-            _ = win32.ResetEvent(self.wakeup_event);
+            const now = win32.GetTickCount64();
+            if (now >= deadline) return false;
+            const slice_ms: win32.DWORD = @intCast(@min(deadline - now, 50));
+            _ = win32.MsgWaitForMultipleObjectsEx(1, &self.wakeup_event, slice_ms, win32.QS_ALLINPUT, win32.MWMO_INPUTAVAILABLE);
         }
-        return self.env != null;
     }
 
     /// Destroys the windows, drops COM references and unregisters the class.
     pub fn deinit(self: *WindowsWebView2Backend) void {
-        self.shutting_down = true;
+        self.shutting_down.store(true, .release);
         self.message_handler = null;
         self.state_handler = null;
         self.close_handler = null;
@@ -225,6 +235,14 @@ pub const WindowsWebView2Backend = struct {
         //     slot (stream included) is released here instead of leaking until process exit.
         capture.clearCaptures(self);
 
+        // 3c. Release cached COM objects and pump before freeing scheme slots and handlers.
+        extras.releaseTaskbarList(self);
+        if (self.env) |env| {
+            _ = env.vtable.Release(env);
+            self.env = null;
+        }
+        self.pumpMessages();
+
         for (self.scheme_slots.items) |slot| {
             self.allocator.free(slot.scheme);
             self.allocator.destroy(slot);
@@ -233,11 +251,6 @@ pub const WindowsWebView2Backend = struct {
 
         for (self.handlers.items) |h| self.allocator.destroy(h);
         self.handlers.deinit(self.allocator);
-
-        if (self.env) |env| {
-            _ = env.vtable.Release(env);
-            self.env = null;
-        }
 
         if (self.class_name.len > 0) {
             if (win32.toWide(self.allocator, self.class_name) catch null) |z| {
@@ -262,7 +275,7 @@ pub const WindowsWebView2Backend = struct {
         var msg: win32.MSG = .{};
         while (win32.PeekMessageW(&msg, null, 0, 0, win32.PM_REMOVE) != 0) {
             if (msg.message == win32.WM_QUIT) {
-                self.quit = true;
+                self.quit.store(true, .release);
                 return;
             }
             _ = win32.TranslateMessage(&msg);
@@ -273,16 +286,15 @@ pub const WindowsWebView2Backend = struct {
     /// Pumps messages; `.blocking` waits on the wakeup event.
     pub fn step(self: *WindowsWebView2Backend, mode: types.StepMode) bool {
         scheme.drainCompletions(self);
-        if (self.quit) return false;
+        if (self.quit.load(.acquire)) return false;
 
         if (mode == .blocking) {
-            _ = win32.MsgWaitForMultipleObjectsEx(1, &self.wakeup_event, 1000, win32.QS_ALLINPUT, 0);
-            _ = win32.ResetEvent(self.wakeup_event);
+            _ = win32.MsgWaitForMultipleObjectsEx(1, &self.wakeup_event, win32.INFINITE, win32.QS_ALLINPUT, win32.MWMO_INPUTAVAILABLE);
         }
         self.pumpMessages();
         scheme.drainCompletions(self);
 
-        if (self.quit) return false;
+        if (self.quit.load(.acquire)) return false;
         if (self.had_windows and self.windows.count() == 0) return false;
         return true;
     }
@@ -294,13 +306,13 @@ pub const WindowsWebView2Backend = struct {
 
     /// Marks the app for exit and wakes the loop.
     pub fn requestQuit(self: *WindowsWebView2Backend) void {
-        self.quit = true;
+        self.quit.store(true, .release);
         self.wakeup();
     }
 
     /// Whether `requestQuit()` was called.
     pub fn quitRequested(self: *WindowsWebView2Backend) bool {
-        return self.quit;
+        return self.quit.load(.acquire);
     }
 
     /// Number of CORS preflights (`OPTIONS`) absorbed before reaching Zig — the same metric the

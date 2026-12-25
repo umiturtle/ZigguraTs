@@ -52,9 +52,9 @@ pub fn trace(comptime fmt: []const u8, args: anytype) void {
 /// (`QueryInterface`, `AddRef`, `Release`, `Invoke`). One Zig struct therefore backs all of them;
 /// only the `Invoke` thunk differs, so each kind gets its own static vtable.
 ///
-/// Handlers are never freed individually — the backend owns them and releases the whole list in
-/// `deinit()`, after every controller has been closed, so a late `Invoke` from WebView2 can never
-/// observe a dangling pointer.
+/// Handlers use atomic COM refcounting and are reaped by `reapDeadHandlers()` once `refs` reaches
+/// zero (with any remaining handlers destroyed at `deinit()` after every controller and the
+/// environment have been released).
 pub const Handler = extern struct {
     vtable: *const anyopaque,
     refs: u32 = 1,
@@ -85,13 +85,19 @@ pub const Handler = extern struct {
     }
 
     fn addRef(self: *Handler) u32 {
-        self.refs += 1;
-        return self.refs;
+        return @atomicRmw(u32, &self.refs, .Add, 1, .acq_rel) + 1;
     }
 
     fn release(self: *Handler) u32 {
-        if (self.refs > 0) self.refs -= 1;
-        return self.refs;
+        var cur = @atomicLoad(u32, &self.refs, .acquire);
+        while (cur > 0) {
+            if (@cmpxchgWeak(u32, &self.refs, cur, cur - 1, .acq_rel, .acquire)) |actual| {
+                cur = actual;
+            } else {
+                return cur - 1;
+            }
+        }
+        return 0;
     }
 };
 
@@ -129,6 +135,7 @@ fn envInvoke(
     env: ?*com.ICoreWebView2Environment,
 ) callconv(CALL) com.HResult {
     const self: *Handler = @ptrCast(@alignCast(this));
+    if (self.backend.shutting_down.load(.acquire)) return com.S_OK;
     return onEnvironmentCreated(self.backend, hr, env);
 }
 
@@ -138,6 +145,7 @@ fn controllerInvoke(
     controller: ?*com.ICoreWebView2Controller,
 ) callconv(CALL) com.HResult {
     const self: *Handler = @ptrCast(@alignCast(this));
+    if (self.backend.shutting_down.load(.acquire)) return com.S_OK;
     return onControllerCreated(self.backend, self.ident, hr, controller);
 }
 
@@ -148,6 +156,7 @@ fn messageInvoke(
 ) callconv(CALL) com.HResult {
     _ = sender;
     const self: *Handler = @ptrCast(@alignCast(this));
+    if (self.backend.shutting_down.load(.acquire)) return com.S_OK;
     return onWebMessage(self.backend, self.ident, args);
 }
 
@@ -158,6 +167,7 @@ fn resourceInvoke(
 ) callconv(CALL) com.HResult {
     _ = sender;
     const self: *Handler = @ptrCast(@alignCast(this));
+    if (self.backend.shutting_down.load(.acquire)) return com.S_OK;
     return scheme.onWebResourceRequested(self.backend, self.ident, args);
 }
 
@@ -169,11 +179,13 @@ fn closeInvoke(
     _ = sender;
     _ = args;
     const self: *Handler = @ptrCast(@alignCast(this));
+    if (self.backend.shutting_down.load(.acquire)) return com.S_OK;
     return onWindowCloseRequested(self.backend, self.ident);
 }
 
 fn captureInvoke(this: *CaptureIface, error_code: com.HResult) callconv(CALL) com.HResult {
     const self: *Handler = @ptrCast(@alignCast(this));
+    if (self.backend.shutting_down.load(.acquire)) return com.S_OK;
     return capture.onCaptureComplete(self.backend, self.aux, error_code);
 }
 
@@ -259,8 +271,28 @@ const close_vtable = CloseIface.VTable{
     .Invoke = closeInvoke,
 };
 
-/// Allocates a COM handler that remains live until backend shutdown.
+/// Drops the caller's initial reference so the handler is eligible for reaping once COM releases it.
+pub fn releaseHandler(h: *Handler) void {
+    _ = h.release();
+}
+
+/// Destroys handlers whose atomic reference count has reached zero.
+pub fn reapDeadHandlers(self: *WindowsWebView2Backend) void {
+    var idx: usize = 0;
+    while (idx < self.handlers.items.len) {
+        const h = self.handlers.items[idx];
+        if (@atomicLoad(u32, &h.refs, .acquire) == 0) {
+            _ = self.handlers.swapRemove(idx);
+            self.allocator.destroy(h);
+            continue;
+        }
+        idx += 1;
+    }
+}
+
+/// Allocates a COM handler that is reaped when its refcount hits zero (or at backend shutdown).
 pub fn newHandler(self: *WindowsWebView2Backend, kind: HandlerKind, ident: u64) types.WebviewError!*Handler {
+    reapDeadHandlers(self);
     const h = self.allocator.create(Handler) catch return error.OutOfMemory;
     h.* = .{
         .vtable = switch (kind) {
@@ -356,10 +388,12 @@ fn configureWebView(self: *WindowsWebView2Backend, w: *WinWindow) void {
 
     const message_handler = newHandler(self, .web_message, w.id.toU64()) catch return;
     const message_hr = wv.vtable.add_WebMessageReceived(wv, @ptrCast(message_handler), &w.token_message);
+    releaseHandler(message_handler);
     trace("add_WebMessageReceived hr={d} token={d}", .{ message_hr, w.token_message });
 
     const resource_handler = newHandler(self, .web_resource, w.id.toU64()) catch return;
     const resource_hr = wv.vtable.add_WebResourceRequested(wv, @ptrCast(resource_handler), &w.token_resource);
+    releaseHandler(resource_handler);
     trace("add_WebResourceRequested hr={d} token={d}", .{ resource_hr, w.token_resource });
 
     for ([_]util.Protocol{ .tauri, .ipc, .asset }) |protocol| {
@@ -373,6 +407,7 @@ fn configureWebView(self: *WindowsWebView2Backend, w: *WinWindow) void {
 
     const close_handler = newHandler(self, .window_close, w.id.toU64()) catch return;
     const close_hr = wv.vtable.add_WindowCloseRequested(wv, @ptrCast(close_handler), &w.token_close);
+    releaseHandler(close_handler);
     trace("add_WindowCloseRequested hr={d}", .{close_hr});
 }
 
@@ -384,6 +419,7 @@ fn addDocumentScript(self: *WindowsWebView2Backend, w: *WinWindow, script: []con
     // handler unconditionally on the document-created path.
     const handler = newHandler(self, .noop, w.id.toU64()) catch return;
     const hr = wv.vtable.AddScriptToExecuteOnDocumentCreated(wv, z.ptr, @ptrCast(handler));
+    releaseHandler(handler);
     trace("AddScriptToExecuteOnDocumentCreated hr={d} len={d}", .{ hr, script.len });
 }
 
@@ -499,7 +535,6 @@ pub fn openDevtools(self: *WindowsWebView2Backend, win_id: types.WindowId) types
 
 /// Detaches COM handlers and closes the window's controller.
 pub fn destroyWebView(self: *WindowsWebView2Backend, w: *WinWindow) void {
-    _ = self;
     if (w.webview) |wv| {
         if (w.token_message != 0) _ = wv.vtable.remove_WebMessageReceived(wv, w.token_message);
         if (w.token_resource != 0) _ = wv.vtable.remove_WebResourceRequested(wv, w.token_resource);
@@ -520,4 +555,41 @@ pub fn destroyWebView(self: *WindowsWebView2Backend, w: *WinWindow) void {
         w.controller = null;
     }
     w.ready = false;
+    reapDeadHandlers(self);
+}
+
+test "Handler atomic addRef/release and reapDeadHandlers free only zero-ref handlers" {
+    var dummy_vtable: u8 = 0;
+    var backend: WindowsWebView2Backend = undefined;
+    backend.allocator = std.testing.allocator;
+    backend.handlers = .empty;
+    defer {
+        for (backend.handlers.items) |h| backend.allocator.destroy(h);
+        backend.handlers.deinit(backend.allocator);
+    }
+
+    const dead = try backend.allocator.create(Handler);
+    dead.* = .{ .vtable = &dummy_vtable, .backend = &backend, .kind = .noop, .ident = 1 };
+    try backend.handlers.append(backend.allocator, dead);
+    const live = try backend.allocator.create(Handler);
+    live.* = .{ .vtable = &dummy_vtable, .backend = &backend, .kind = .web_message, .ident = 2 };
+    try backend.handlers.append(backend.allocator, live);
+
+    try std.testing.expectEqual(@as(u32, 2), dead.addRef());
+    try std.testing.expectEqual(@as(u32, 1), dead.release());
+    try std.testing.expectEqual(@as(u32, 0), dead.release());
+    // Extra release clamps at zero instead of underflowing.
+    try std.testing.expectEqual(@as(u32, 0), dead.release());
+
+    try std.testing.expectEqual(@as(u32, 2), live.addRef());
+    releaseHandler(live);
+    try std.testing.expectEqual(@as(u32, 1), @atomicLoad(u32, &live.refs, .acquire));
+
+    reapDeadHandlers(&backend);
+    try std.testing.expectEqual(@as(usize, 1), backend.handlers.items.len);
+    try std.testing.expectEqual(live, backend.handlers.items[0]);
+
+    releaseHandler(live);
+    reapDeadHandlers(&backend);
+    try std.testing.expectEqual(@as(usize, 0), backend.handlers.items.len);
 }

@@ -105,9 +105,11 @@ fn badgeLabel(count: u32, buf: *[4]u8) []const u8 {
     return std.fmt.bufPrint(buf, "{d}", .{count}) catch buf[0..0];
 }
 
-/// Creates a fresh `ITaskbarList3` (COM objects are cheap and never outlive the call, so the
-/// backend does not keep a pointer that could go stale across session changes).
-fn taskbarList() ?*appearance.ITaskbarList3 {
+/// Lazily creates and caches `ITaskbarList3` on the backend; remembers failure so missing
+/// shell interfaces are not retried on every progress or badge update.
+fn taskbarList(self: *WindowsWebView2Backend) ?*appearance.ITaskbarList3 {
+    if (self.taskbar_list) |list| return list;
+    if (self.taskbar_list_failed) return null;
     var raw: ?*anyopaque = null;
     if (com.failed(appearance.CoCreateInstance(
         &appearance.CLSID_TaskbarList,
@@ -115,13 +117,30 @@ fn taskbarList() ?*appearance.ITaskbarList3 {
         appearance.CLSCTX_SERVER,
         &appearance.IID_ITaskbarList3,
         &raw,
-    ))) return null;
-    const list: *appearance.ITaskbarList3 = @ptrCast(@alignCast(raw orelse return null));
-    if (com.failed(list.vtable.HrInit(list))) {
-        _ = list.vtable.Release(list);
+    ))) {
+        self.taskbar_list_failed = true;
         return null;
     }
+    const list: *appearance.ITaskbarList3 = @ptrCast(@alignCast(raw orelse {
+        self.taskbar_list_failed = true;
+        return null;
+    }));
+    if (com.failed(list.vtable.HrInit(list))) {
+        _ = list.vtable.Release(list);
+        self.taskbar_list_failed = true;
+        return null;
+    }
+    self.taskbar_list = list;
     return list;
+}
+
+/// Releases the cached `ITaskbarList3` instance during backend teardown.
+pub fn releaseTaskbarList(self: *WindowsWebView2Backend) void {
+    if (self.taskbar_list) |list| {
+        _ = list.vtable.Release(list);
+        self.taskbar_list = null;
+    }
+    self.taskbar_list_failed = false;
 }
 
 /// `SetWindowCompositionAttribute` is exported by `user32.dll` but not declared by the SDK's
@@ -363,6 +382,8 @@ pub fn applyWindowExtras(self: *WindowsWebView2Backend, win_id: types.WindowId, 
     const w = try window.requireWindow(self, win_id);
     // Keep the previous snapshot: cursor position, flashes and DWM transitions are events,
     // not persistent state, so re-applying them on every unrelated setter would be wrong.
+    const first = !w.extras_applied;
+    w.extras_applied = true;
     const previous = w.extras;
     w.extras = extras;
     w.extras.icon_rgba = null;
@@ -384,8 +405,12 @@ pub fn applyWindowExtras(self: *WindowsWebView2Backend, win_id: types.WindowId, 
     const wants_dark = themeIsDark(extras.theme);
     if (wants_dark != w.dark) try self.setDarkMode(win_id, wants_dark);
 
-    _ = win32.EnableWindow(w.hwnd, if (extras.enabled) 1 else 0);
-    _ = win32.SetWindowDisplayAffinity(w.hwnd, if (extras.content_protected) win32.WDA_EXCLUDEFROMCAPTURE else win32.WDA_NONE);
+    if (first or extras.enabled != previous.enabled) {
+        _ = win32.EnableWindow(w.hwnd, if (extras.enabled) 1 else 0);
+    }
+    if (first or extras.content_protected != previous.content_protected) {
+        _ = win32.SetWindowDisplayAffinity(w.hwnd, if (extras.content_protected) win32.WDA_EXCLUDEFROMCAPTURE else win32.WDA_NONE);
+    }
 
     // -- taskbar: progress + numeric overlay badge (ITaskbarList3) --
     if (extras.progress_status != previous.progress_status or extras.progress_value != previous.progress_value) {
@@ -402,23 +427,35 @@ pub fn applyWindowExtras(self: *WindowsWebView2Backend, win_id: types.WindowId, 
     if (extras.cursor_visible != previous.cursor_visible) setCursorHidden(self, w, !extras.cursor_visible);
 
     // -- extended styles: skip_taskbar (TOOLWINDOW) + click-through (TRANSPARENT|LAYERED) --
-    const style = win32.GetWindowLongPtrW(w.hwnd, win32.GWL_EXSTYLE);
-    const tool_bit: isize = @intCast(win32.WS_EX_TOOLWINDOW);
-    var next_style = if (extras.skip_taskbar) style | tool_bit else style & ~tool_bit;
-    if (extras.ignore_cursor_events) {
-        // Exactly tao's `WindowFlags::IGNORE_CURSOR_EVENT` styles.
-        next_style |= @as(isize, win32.WS_EX_TRANSPARENT) | @as(isize, win32.WS_EX_LAYERED);
-    } else {
-        next_style &= ~@as(isize, win32.WS_EX_TRANSPARENT);
-        // Keep LAYERED for genuinely transparent windows; only drop it when we added it.
-        if (!w.transparent) next_style &= ~@as(isize, win32.WS_EX_LAYERED);
+    if (first or extras.skip_taskbar != previous.skip_taskbar or extras.ignore_cursor_events != previous.ignore_cursor_events) {
+        const style = win32.GetWindowLongPtrW(w.hwnd, win32.GWL_EXSTYLE);
+        const tool_bit: isize = @intCast(win32.WS_EX_TOOLWINDOW);
+        var next_style = if (extras.skip_taskbar) style | tool_bit else style & ~tool_bit;
+        if (extras.ignore_cursor_events) {
+            // Exactly tao's `WindowFlags::IGNORE_CURSOR_EVENT` styles.
+            next_style |= @as(isize, win32.WS_EX_TRANSPARENT) | @as(isize, win32.WS_EX_LAYERED);
+        } else {
+            next_style &= ~@as(isize, win32.WS_EX_TRANSPARENT);
+            // Keep LAYERED for genuinely transparent windows; only drop it when we added it.
+            if (!w.transparent) next_style &= ~@as(isize, win32.WS_EX_LAYERED);
+        }
+        if (next_style != style) _ = win32.SetWindowLongPtrW(w.hwnd, win32.GWL_EXSTYLE, next_style);
     }
-    _ = win32.SetWindowLongPtrW(w.hwnd, win32.GWL_EXSTYLE, next_style);
 
-    if (extras.always_on_bottom) {
+    if (extras.always_on_bottom and (first or !previous.always_on_bottom)) {
         _ = win32.SetWindowPos(
             w.hwnd,
             win32.HWND_BOTTOM,
+            0,
+            0,
+            0,
+            0,
+            win32.SWP_NOMOVE | win32.SWP_NOSIZE | win32.SWP_NOACTIVATE,
+        );
+    } else if (!extras.always_on_bottom and !first and previous.always_on_bottom) {
+        _ = win32.SetWindowPos(
+            w.hwnd,
+            win32.HWND_TOP,
             0,
             0,
             0,
@@ -438,10 +475,18 @@ pub fn applyWindowExtras(self: *WindowsWebView2Backend, win_id: types.WindowId, 
     _ = extras.visible_on_all_workspaces;
 
     // -- WebView2 background colour (ICoreWebView2Controller2) --
-    if (extras.bg_set) {
-        applyBackgroundColor(self, w, extras.bg_r, extras.bg_g, extras.bg_b, extras.bg_a);
-    } else {
-        applyBackground(self, w);
+    if (first or
+        extras.bg_set != previous.bg_set or
+        extras.bg_r != previous.bg_r or
+        extras.bg_g != previous.bg_g or
+        extras.bg_b != previous.bg_b or
+        extras.bg_a != previous.bg_a)
+    {
+        if (extras.bg_set) {
+            applyBackgroundColor(self, w, extras.bg_r, extras.bg_g, extras.bg_b, extras.bg_a);
+        } else {
+            applyBackground(self, w);
+        }
     }
 }
 
@@ -453,9 +498,7 @@ fn applyProgress(
     status: foundation.ProgressStatus,
     value: ?u8,
 ) void {
-    _ = self;
-    const list = taskbarList() orelse return;
-    defer _ = list.vtable.Release(list);
+    const list = taskbarList(self) orelse return;
 
     _ = list.vtable.SetProgressState(list, w.hwnd, progressFlag(status));
     if (status == .none) return;
@@ -468,9 +511,7 @@ fn applyProgress(
 /// `ITaskbarList3::SetOverlayIcon` with a lazily rasterised numeric icon. `null` (or `0`)
 /// removes the overlay, matching Tauri's documented "0 or None clears the badge".
 fn applyBadge(self: *WindowsWebView2Backend, w: *WinWindow, count: ?u32) void {
-    _ = self;
-    const list = taskbarList() orelse return;
-    defer _ = list.vtable.Release(list);
+    const list = taskbarList(self) orelse return;
 
     const n = count orelse {
         _ = list.vtable.SetOverlayIcon(list, w.hwnd, null, null);
