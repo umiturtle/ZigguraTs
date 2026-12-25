@@ -787,10 +787,15 @@ test "win32 WM_COMMAND reaches the activator with the wire MenuId" {
     try registerWindow("main", hwnd);
 
     const Recorder = struct {
+        var id_bufs: [4][64]u8 = undefined;
         var ids = [_][]const u8{ "", "", "", "" };
         var count: usize = 0;
         fn record(_: ?*anyopaque, id: []const u8) void {
-            if (count < ids.len) ids[count] = id;
+            if (count < ids.len) {
+                const n = @min(id.len, id_bufs[count].len);
+                @memcpy(id_bufs[count][0..n], id[0..n]);
+                ids[count] = id_bufs[count][0..n];
+            }
             count += 1;
         }
     };

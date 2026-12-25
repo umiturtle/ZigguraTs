@@ -56,12 +56,19 @@ extern int zts_menu_init(void);
     int button = 0;
     int type = 0;
     if (event != nil) {
-      if (event.type == NSEventTypeRightMouseUp || event.type == NSEventTypeRightMouseDown) {
+      NSEventType ev_type = event.type;
+      BOOL is_mouse = NO;
+      if (ev_type == NSEventTypeLeftMouseDown || ev_type == NSEventTypeLeftMouseUp) {
+        button = 0;
+        is_mouse = YES;
+      } else if (ev_type == NSEventTypeRightMouseDown || ev_type == NSEventTypeRightMouseUp) {
         button = 1;
-      } else if (event.type == NSEventTypeOtherMouseUp) {
+        is_mouse = YES;
+      } else if (ev_type == NSEventTypeOtherMouseDown || ev_type == NSEventTypeOtherMouseUp) {
         button = 2;
+        is_mouse = YES;
       }
-      if (event.clickCount >= 2) type = 1;
+      if (is_mouse && event.clickCount >= 2) type = 1;
     }
 
     // Hold a strong ref before the callback: a re-entrant `remove()` can drop the handle.

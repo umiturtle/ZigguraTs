@@ -7,7 +7,7 @@
 - **Reviewer**: `zts-reviewer (5adc679c2a08d6357c478752293e1472, APPROVE)`
 - **Scope**: `src/tauri/menu/*.zig`, `src/tauri/menu/native_macos_shim.m`, `src/tauri/tray/*.zig`, `src/tauri/tray/native_macos_shim.m`, `src/tauri/dialog/*.zig`, `src/tauri/clipboard/*.zig`, `src/tauri/native_gtk.zig`, `src/tauri/native_win32.zig`, `src/tauri/native_cstr.zig`, `src/tauri/native_macos_shim.m`, `internal/tasks/M6-38-native-plugins-leaks-races-crashes.md`
 - **Upstream Reference**: `vendor/tauri/crates/tauri/src/menu/`, `vendor/tauri/crates/tauri/src/tray/`, `muda`, `tray-icon`, `rfd`
-- **Next Step**: Push branch, open PR into `develop`, and verify 3-OS CI (`ci-static`, `ci-linux`, `ci-macos`, `ci-windows`).
+- **Next Step**: Monitor 3-OS CI (`ci-static`, `ci-linux`, `ci-macos`, `ci-windows`, `Cross-OS parity`) on PR #144 after pushing CI fixes.
 
 ---
 
@@ -29,10 +29,10 @@
 
 - **完了したこと**:
   - Wave 1（Core State & Wire）、Wave 2A（macOS）、Wave 2B（Win32 & GTK3）を完了。
-  - 初回検証: `bash scripts/gate.sh` `ALL GATES PASSED`、`./zigw build docs` `api_undoc=0`、`xvfb-run -a ./zigw full-test` で `zts_tauri_native` 25/25 PASS（1 skip / 0 leak；VM 環境では `WebKitNetworkProcess` 起動権限エラーのみ発生）。
-  - `zts-reviewer` (`5adc679c2a08d6357c478752293e1472`) の初回レビューで 3 件の `errdefer` UAF/二重解放と 1 件の非ブロッキング GTK tray signal 競合を検出 → 全 4 件を修正済み。
+  - 初回レビュー（`zts-reviewer 5adc679c2a08d6357c478752293e1472`）の 3 件のブロッキング指摘＋GTK signal 競合を修正し `APPROVE` 取得、PR #144 を作成。
+  - PR #144 初回 CI（run `51789688109`）で Linux / Static / Security / Stress / 3-OS CLI smoke がパス。macOS (`clickCount` on `KitDefined`)・Windows (`Entry.icon: ?HICON` → `HICON`)・テスト `Recorder` スライスコピーを修正し、ローカル `x86_64-windows-gnu` / `aarch64-macos` クロス型検査 0 errors・`gate.sh` `ALL GATES PASSED`・`zts-reviewer` 再レビュー `APPROVE` を取得。
 - **作業中・直前の状態**:
-  - 修正分のゲート再確認および `zts-reviewer` 再レビューを実行する直前。
+  - CI 修正コミットをプッシュし、3-OS CI グリーンを監視中。
 
 ---
 

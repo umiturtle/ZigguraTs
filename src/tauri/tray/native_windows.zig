@@ -178,7 +178,7 @@ extern "kernel32" fn GetModuleHandleW(name: ?[*:0]const u16) callconv(CALL) HINS
 const Entry = struct {
     id: []const u8,
     uid: u32,
-    icon: ?HICON = null,
+    icon: HICON = null,
     icon_owned: bool = false,
     attached: ?menu_windows.Detached = null,
     visible: bool = true,
@@ -723,6 +723,7 @@ const testing = std.testing;
 
 const Recorder = struct {
     var count: usize = 0;
+    var id_buf: [64]u8 = undefined;
     var last_id: []const u8 = "";
     var last_type: []const u8 = "";
     var last_button: []const u8 = "";
@@ -736,7 +737,9 @@ const Recorder = struct {
 
     fn record(_: ?*anyopaque, event: tray.TrayEvent) void {
         count += 1;
-        last_id = event.id;
+        const n = @min(event.id.len, id_buf.len);
+        @memcpy(id_buf[0..n], event.id[0..n]);
+        last_id = id_buf[0..n];
         last_type = event.type;
         last_button = event.button orelse "";
     }

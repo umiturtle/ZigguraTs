@@ -469,11 +469,14 @@ test "gtk tray reports clicks through the emitter and attaches the menu snapshot
 
     const Recorder = struct {
         var count: usize = 0;
+        var id_buf: [64]u8 = undefined;
         var last_id: []const u8 = "";
         var last_type: []const u8 = "";
         fn record(_: ?*anyopaque, event: tray.TrayEvent) void {
             count += 1;
-            last_id = event.id;
+            const n = @min(event.id.len, id_buf.len);
+            @memcpy(id_buf[0..n], event.id[0..n]);
+            last_id = id_buf[0..n];
             last_type = event.type;
         }
     };
