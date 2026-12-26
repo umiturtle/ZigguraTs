@@ -49,25 +49,135 @@ extern "c" fn zts_tray_has_action(raw: ?*anyopaque) c_int;
 extern "c" fn zts_tray_click(raw: ?*anyopaque) c_int;
 extern "c" fn zts_native_free(ptr: ?*anyopaque) void;
 
+const RcBuf = struct {
+    refs: std.atomic.Value(usize) = .init(1),
+    data: [:0]u8,
+
+    fn alloc(value: []const u8) Error!*RcBuf {
+        const self = gpa.create(RcBuf) catch return error.OutOfMemory;
+        errdefer gpa.destroy(self);
+        const z = cstr.allocZ(gpa, value) catch return error.OutOfMemory;
+        self.* = .{ .data = z };
+        return self;
+    }
+    fn retain(self: *RcBuf) *RcBuf {
+        _ = self.refs.fetchAdd(1, .monotonic);
+        return self;
+    }
+    fn release(self: *RcBuf) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            gpa.free(self.data);
+            gpa.destroy(self);
+        }
+    }
+};
+
+const RcBytes = struct {
+    refs: std.atomic.Value(usize) = .init(1),
+    data: []u8,
+
+    fn alloc(value: []const u8) Error!*RcBytes {
+        const self = gpa.create(RcBytes) catch return error.OutOfMemory;
+        errdefer gpa.destroy(self);
+        const copy = gpa.dupe(u8, value) catch return error.OutOfMemory;
+        self.* = .{ .data = copy };
+        return self;
+    }
+    fn retain(self: *RcBytes) *RcBytes {
+        _ = self.refs.fetchAdd(1, .monotonic);
+        return self;
+    }
+    fn release(self: *RcBytes) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            gpa.free(self.data);
+            gpa.destroy(self);
+        }
+    }
+};
+
+const RcMenu = struct {
+    refs: std.atomic.Value(usize) = .init(1),
+    raw: *anyopaque,
+
+    fn wrap(raw: *anyopaque) Error!*RcMenu {
+        const self = gpa.create(RcMenu) catch {
+            menu_macos.freeDetached(raw);
+            return error.OutOfMemory;
+        };
+        self.* = .{ .raw = raw };
+        return self;
+    }
+    fn retain(self: *RcMenu) *RcMenu {
+        _ = self.refs.fetchAdd(1, .monotonic);
+        return self;
+    }
+    fn release(self: *RcMenu) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            menu_macos.freeDetached(self.raw);
+            gpa.destroy(self);
+        }
+    }
+};
+
+const IconState = union(enum) {
+    none,
+    clear,
+    template_only,
+    native: menu.NativeIcon,
+    path: *RcBuf,
+    bytes: *RcBytes,
+
+    fn retain(self: IconState) IconState {
+        return switch (self) {
+            .path => |b| .{ .path = b.retain() },
+            .bytes => |b| .{ .bytes = b.retain() },
+            else => self,
+        };
+    }
+    fn release(self: IconState) void {
+        switch (self) {
+            .path => |b| b.release(),
+            .bytes => |b| b.release(),
+            else => {},
+        }
+    }
+};
+
+const Dirty = packed struct {
+    icon: bool = false,
+    icon_template: bool = false,
+    tooltip: bool = false,
+    title: bool = false,
+    menu_on_left_click: bool = false,
+    menu: bool = false,
+    visible: bool = false,
+
+    fn any(self: Dirty) bool {
+        return self.icon or self.icon_template or self.tooltip or self.title or
+            self.menu_on_left_click or self.menu or self.visible;
+    }
+};
+
 const Entry = struct {
     /// Monotonic token passed to ObjC (`@ptrFromInt(uid)`) so stale callbacks never deref freed memory.
     uid: usize,
     id: []const u8, // owned
     handle: *anyopaque,
-    /// Menu handle from `menu/native_macos.zig buildDetached` (freed with the tray).
-    attached: ?*anyopaque = null,
     visible: bool = true,
-    tooltip: ?[]const u8 = null, // owned
-    title: ?[]const u8 = null, // owned
-    /// Reference count (1 held by `trays` plus 1 per in-flight `update` / `setVisible`).
+    menu_on_left_click: bool = false,
+    tooltip: ?*RcBuf = null,
+    title: ?*RcBuf = null,
+    /// Menu handle from `menu/native_macos.zig buildDetached` (refcounted across concurrent flushes).
+    attached: ?*RcMenu = null,
+    icon_state: IconState = .none,
+    icon_as_template: bool = false,
+    dirty: Dirty = .{},
+    syncing: bool = false,
+    /// Reference count (1 held by `trays` plus 1 per in-flight `flushEntry` or test pin).
     /// `zts_tray_*` calls run while `refs >= 1` guarantees `entry` and `handle` stay valid.
     refs: usize = 1,
     /// Set under `lock` when detached from `trays` so in-flight callers fail cleanly with `NotFound`.
     removed: bool = false,
-    /// Count of in-flight `update` calls that may still pass a detached `NSMenu *` to `zts_tray_set_menu`.
-    menu_updaters: usize = 0,
-    /// Detached menus retired while `menu_updaters > 0`; freed once the last menu updater finishes or on destroy.
-    retired_menus: std.ArrayListUnmanaged(*anyopaque) = .empty,
 };
 
 var lock: cstr.SpinLock = .{};
@@ -137,88 +247,80 @@ fn onEvent(ctx: ?*anyopaque, kind: c_int, button: c_int) callconv(.c) void {
     });
 }
 
-fn withZ(value: []const u8) Error![:0]u8 {
-    return cstr.allocZ(gpa, value) catch error.OutOfMemory;
+fn prepareIconState(options: tray.TrayIconOptions) Error!?IconState {
+    if (!options.update_mask.icon) return null;
+    if (options.icon) |image| {
+        return switch (image) {
+            .native => |native| .{ .native = native },
+            .image => |js| switch (js) {
+                .path => |path| if (path.len == 0) .clear else .{ .path = try RcBuf.alloc(path) },
+                .bytes => |bytes| if (bytes.len == 0) .clear else .{ .bytes = try RcBytes.alloc(bytes) },
+                .resource => null, // Needs webview resource table; keep existing image.
+            },
+        };
+    }
+    if (options.clear_icon) return .clear;
+    return null;
 }
 
-fn applyIconPrepared(handle: *anyopaque, image: menu.Icon, path_z: ?[:0]u8, as_template: bool) void {
+fn applyIconState(handle: *anyopaque, state: IconState, as_template: bool) void {
     const template: c_int = @intFromBool(as_template);
-    switch (image) {
+    switch (state) {
+        .none => {},
+        .clear => zts_tray_set_image_path(handle, null, template),
+        .template_only => zts_tray_set_template(handle, template),
         .native => |native| zts_tray_set_native_image(handle, @intCast(@backingInt(native)), template),
-        .image => |js| switch (js) {
-            .path => |path| {
-                if (path.len == 0) {
-                    zts_tray_set_image_path(handle, null, template);
-                    return;
-                }
-                const z = path_z orelse return;
-                zts_tray_set_image_path(handle, z.ptr, template);
-            },
-            .bytes => |bytes| {
-                if (bytes.len == 0) {
-                    zts_tray_set_image_path(handle, null, template);
-                    return;
-                }
-                zts_tray_set_image_bytes(handle, @ptrCast(bytes.ptr), bytes.len, template);
-            },
-            .resource => {},
-        },
+        .path => |b| zts_tray_set_image_path(handle, b.data.ptr, template),
+        .bytes => |b| zts_tray_set_image_bytes(handle, @ptrCast(b.data.ptr), b.data.len, template),
     }
 }
 
-/// Applies the icon (`NativeIcon` / path / raw bytes). `resource` icons need the webview's
-/// `plugin:resources` table and are skipped (the tray keeps whatever image it had).
-fn applyIcon(entry: *Entry, image: menu.Icon, as_template: bool) Error!void {
-    var path_z: ?[:0]u8 = null;
-    defer if (path_z) |z| gpa.free(z);
-    if (image == .image and image.image == .path and image.image.path.len > 0) {
-        path_z = try withZ(image.image.path);
-    }
-    applyIconPrepared(entry.handle, image, path_z, as_template);
+fn buildMenuRc(snapshot: menu.Snapshot) Error!*RcMenu {
+    const built = menu_macos.buildDetached(snapshot) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Unavailable => error.Unavailable,
+        else => error.Failed,
+    };
+    return RcMenu.wrap(built);
 }
 
 fn applyNew(entry: *Entry, options: tray.TrayIconOptions, snapshot: ?menu.Snapshot) Error!void {
     if (options.update_mask.icon) {
         const as_template = options.icon_as_template orelse false;
-        if (options.icon) |image| {
-            try applyIcon(entry, image, as_template);
-        } else if (options.clear_icon) {
-            zts_tray_set_image_path(entry.handle, null, @intFromBool(as_template));
+        entry.icon_as_template = as_template;
+        if (try prepareIconState(options)) |state| {
+            entry.icon_state = state;
+            applyIconState(entry.handle, state, as_template);
+        } else if (options.icon_as_template != null) {
+            zts_tray_set_template(entry.handle, @intFromBool(as_template));
         }
     }
 
     if (options.update_mask.tooltip) {
         if (options.tooltip) |tooltip| {
-            const copy = gpa.dupe(u8, tooltip) catch return error.OutOfMemory;
-            entry.tooltip = copy;
-            const z = try withZ(tooltip);
-            defer gpa.free(z);
-            zts_tray_set_tooltip(entry.handle, z.ptr);
+            const buf = try RcBuf.alloc(tooltip);
+            entry.tooltip = buf;
+            zts_tray_set_tooltip(entry.handle, buf.data.ptr);
         }
     }
 
     if (options.update_mask.title) {
         if (options.title) |title| {
-            const copy = gpa.dupe(u8, title) catch return error.OutOfMemory;
-            entry.title = copy;
-            const z = try withZ(title);
-            defer gpa.free(z);
-            zts_tray_set_title(entry.handle, z.ptr);
+            const buf = try RcBuf.alloc(title);
+            entry.title = buf;
+            zts_tray_set_title(entry.handle, buf.data.ptr);
         }
     }
 
     const left_click_menu = options.show_menu_on_left_click orelse options.menu_on_left_click orelse false;
+    entry.menu_on_left_click = left_click_menu;
     zts_tray_set_menu_on_left_click(entry.handle, @intFromBool(left_click_menu));
 
     if (snapshot) |menu_snapshot| {
         if (options.update_mask.menu) {
-            const built = menu_macos.buildDetached(menu_snapshot) catch |err| return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.Unavailable => error.Unavailable,
-                else => error.Failed,
-            };
-            entry.attached = built;
-            zts_tray_set_menu(entry.handle, menu_macos.nsMenuOf(built));
+            const rc_menu = try buildMenuRc(menu_snapshot);
+            entry.attached = rc_menu;
+            zts_tray_set_menu(entry.handle, menu_macos.nsMenuOf(rc_menu.raw));
         }
     }
 
@@ -227,12 +329,11 @@ fn applyNew(entry: *Entry, options: tray.TrayIconOptions, snapshot: ?menu.Snapsh
 
 fn destroyEntry(entry: *Entry) void {
     zts_tray_free(entry.handle);
-    if (entry.attached) |handle| menu_macos.freeDetached(handle);
-    for (entry.retired_menus.items) |handle| menu_macos.freeDetached(handle);
-    entry.retired_menus.deinit(gpa);
+    if (entry.attached) |m| m.release();
+    if (entry.tooltip) |t| t.release();
+    if (entry.title) |t| t.release();
+    entry.icon_state.release();
     gpa.free(entry.id);
-    if (entry.tooltip) |t| gpa.free(t);
-    if (entry.title) |t| gpa.free(t);
     gpa.destroy(entry);
 }
 
@@ -242,6 +343,47 @@ fn releaseEntry(entry: *Entry) void {
     const should_destroy = entry.refs == 0;
     lock.release();
     if (should_destroy) destroyEntry(entry);
+}
+
+fn flushEntry(entry: *Entry) void {
+    while (true) {
+        lock.acquire();
+        if (entry.removed or !entry.dirty.any()) {
+            entry.syncing = false;
+            entry.refs -= 1;
+            const should_destroy = entry.refs == 0;
+            lock.release();
+            if (should_destroy) destroyEntry(entry);
+            return;
+        }
+        const todo = entry.dirty;
+        entry.dirty = .{};
+        const handle = entry.handle;
+        const snap_icon = if (todo.icon) entry.icon_state.retain() else IconState.none;
+        const snap_tpl = entry.icon_as_template;
+        const snap_tip = if (todo.tooltip) (if (entry.tooltip) |t| t.retain() else null) else null;
+        const snap_title = if (todo.title) (if (entry.title) |t| t.retain() else null) else null;
+        const snap_left = entry.menu_on_left_click;
+        const snap_menu = if (todo.menu) (if (entry.attached) |m| m.retain() else null) else null;
+        const snap_vis = entry.visible;
+        lock.release();
+
+        defer snap_icon.release();
+        defer if (snap_tip) |t| t.release();
+        defer if (snap_title) |t| t.release();
+        defer if (snap_menu) |m| m.release();
+
+        if (todo.icon) {
+            applyIconState(handle, snap_icon, snap_tpl);
+        } else if (todo.icon_template) {
+            zts_tray_set_template(handle, @intFromBool(snap_tpl));
+        }
+        if (todo.tooltip) zts_tray_set_tooltip(handle, if (snap_tip) |t| t.data.ptr else null);
+        if (todo.title) zts_tray_set_title(handle, if (snap_title) |t| t.data.ptr else null);
+        if (todo.menu_on_left_click) zts_tray_set_menu_on_left_click(handle, @intFromBool(snap_left));
+        if (todo.menu) zts_tray_set_menu(handle, if (snap_menu) |m| menu_macos.nsMenuOf(m.raw) else null);
+        if (todo.visible) zts_tray_set_visible(handle, @intFromBool(snap_vis));
+    }
 }
 
 fn create(_: ?*anyopaque, id: []const u8, options: tray.TrayIconOptions, snapshot: ?menu.Snapshot) Error!void {
@@ -254,52 +396,38 @@ fn create(_: ?*anyopaque, id: []const u8, options: tray.TrayIconOptions, snapsho
     var duplicate = false;
     {
         const owned = gpa.dupe(u8, id) catch return error.OutOfMemory;
-        errdefer gpa.free(owned);
+        var owned_transferred = false;
+        errdefer if (!owned_transferred) gpa.free(owned);
         const entry = gpa.create(Entry) catch return error.OutOfMemory;
-        errdefer gpa.destroy(entry);
+        var entry_created = false;
+        errdefer if (!entry_created) gpa.destroy(entry);
         const menu_on_left_click = options.show_menu_on_left_click orelse options.menu_on_left_click orelse false;
         const handle = zts_tray_new(onEvent, @ptrFromInt(uid), @intFromBool(menu_on_left_click)) orelse return error.Unavailable;
-        entry.* = .{ .uid = uid, .id = owned, .handle = handle };
-        // Publish the entry only after `applyNew` succeeded. Freeing it while `trays` still holds
-        // the pointer is a use-after-free, which is what the pre-fix code did on every apply error.
-        errdefer {
-            if (entry.attached) |attached| menu_macos.freeDetached(attached);
-            if (entry.tooltip) |t| gpa.free(t);
-            if (entry.title) |t| gpa.free(t);
-            zts_tray_free(entry.handle);
-        }
+        entry.* = .{ .uid = uid, .id = owned, .handle = handle, .menu_on_left_click = menu_on_left_click };
+        owned_transferred = true;
+        entry_created = true;
+        var entry_owned = true;
+        // Publish only after `applyNew` succeeds so `trays` never points at freed memory.
+        errdefer if (entry_owned) destroyEntry(entry);
 
-        // Publish only after `applyNew` succeeded (the same rule as the GTK backend): the errdefer
-        // above frees the entry on failure, and `trays` must never point at freed memory.
         try applyNew(entry, options, snapshot);
 
         lock.acquire();
         if (findLocked(id) != null) {
             lock.release();
             duplicate = true;
+            entry_owned = false;
             destroyEntry(entry);
         } else {
             trays.append(gpa, entry) catch {
                 lock.release();
                 return error.OutOfMemory;
             };
+            entry_owned = false;
             lock.release();
         }
     }
     if (duplicate) return update(null, id, options, snapshot);
-}
-
-fn finishMenuUpdate(entry: *Entry) void {
-    var drained: std.ArrayListUnmanaged(*anyopaque) = .empty;
-    lock.acquire();
-    entry.menu_updaters -= 1;
-    if (entry.menu_updaters == 0 and entry.retired_menus.items.len > 0) {
-        drained = entry.retired_menus;
-        entry.retired_menus = .empty;
-    }
-    lock.release();
-    for (drained.items) |prev| menu_macos.freeDetached(prev);
-    drained.deinit(gpa);
 }
 
 fn update(_: ?*anyopaque, id: []const u8, options: tray.TrayIconOptions, snapshot: ?menu.Snapshot) Error!void {
@@ -308,61 +436,35 @@ fn update(_: ?*anyopaque, id: []const u8, options: tray.TrayIconOptions, snapsho
     lock.release();
     if (!exists) return error.NotFound;
 
-    var new_tooltip: ?[]u8 = null;
-    errdefer if (new_tooltip) |t| gpa.free(t);
-    var tooltip_z: ?[:0]u8 = null;
-    defer if (tooltip_z) |z| gpa.free(z);
-
-    var new_title: ?[]u8 = null;
-    errdefer if (new_title) |t| gpa.free(t);
-    var title_z: ?[:0]u8 = null;
-    defer if (title_z) |z| gpa.free(z);
-
-    var icon_path_z: ?[:0]u8 = null;
-    defer if (icon_path_z) |z| gpa.free(z);
-
-    var new_menu: ?*anyopaque = null;
-    errdefer if (new_menu) |m| menu_macos.freeDetached(m);
-    var new_ns_menu: ?*anyopaque = null;
+    var new_tooltip: ?*RcBuf = null;
+    errdefer if (new_tooltip) |t| t.release();
+    var new_title: ?*RcBuf = null;
+    errdefer if (new_title) |t| t.release();
+    var new_menu: ?*RcMenu = null;
+    errdefer if (new_menu) |m| m.release();
+    var new_icon: ?IconState = null;
+    errdefer if (new_icon) |ic| ic.release();
 
     const clear_tooltip = options.update_mask.tooltip and options.tooltip == null;
     const clear_title = options.update_mask.title and options.title == null;
     const clear_menu = snapshot == null and options.update_mask.menu and options.clear_menu;
 
     if (options.update_mask.tooltip) {
-        if (options.tooltip) |tip| {
-            new_tooltip = gpa.dupe(u8, tip) catch return error.OutOfMemory;
-            tooltip_z = try withZ(tip);
-        }
+        if (options.tooltip) |tip| new_tooltip = try RcBuf.alloc(tip);
     }
     if (options.update_mask.title) {
-        if (options.title) |title| {
-            new_title = gpa.dupe(u8, title) catch return error.OutOfMemory;
-            title_z = try withZ(title);
-        }
+        if (options.title) |title| new_title = try RcBuf.alloc(title);
     }
-    if (options.update_mask.icon) {
-        if (options.icon) |image| {
-            if (image == .image and image.image == .path and image.image.path.len > 0) {
-                icon_path_z = try withZ(image.image.path);
-            }
-        }
-    }
+    new_icon = try prepareIconState(options);
     if (snapshot) |menu_snapshot| {
-        if (options.update_mask.menu) {
-            const built = menu_macos.buildDetached(menu_snapshot) catch |err| return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.Unavailable => error.Unavailable,
-                else => error.Failed,
-            };
-            new_menu = built;
-            new_ns_menu = menu_macos.nsMenuOf(built);
-        }
+        if (options.update_mask.menu) new_menu = try buildMenuRc(menu_snapshot);
     }
 
-    var old_tooltip: ?[]const u8 = null;
-    var old_title: ?[]const u8 = null;
-    const update_menu = new_menu != null or clear_menu;
+    var old_tooltip: ?*RcBuf = null;
+    var old_title: ?*RcBuf = null;
+    var old_menu: ?*RcMenu = null;
+    var old_icon: IconState = .none;
+    var start_sync = false;
 
     lock.acquire();
     const entry = findLocked(id) orelse {
@@ -373,77 +475,67 @@ fn update(_: ?*anyopaque, id: []const u8, options: tray.TrayIconOptions, snapsho
         lock.release();
         return error.NotFound;
     }
-    if (update_menu and entry.attached != null) {
-        entry.retired_menus.ensureUnusedCapacity(gpa, 1) catch {
-            lock.release();
-            return error.OutOfMemory;
-        };
+
+    if (new_icon) |ic| {
+        old_icon = entry.icon_state;
+        entry.icon_state = ic;
+        new_icon = null;
+        entry.icon_as_template = options.icon_as_template orelse false;
+        entry.dirty.icon = true;
+        entry.dirty.icon_template = false;
+    } else if (options.update_mask.icon) {
+        if (options.icon_as_template) |tpl| {
+            entry.icon_as_template = tpl;
+            if (!entry.dirty.icon) entry.dirty.icon_template = true;
+        }
     }
     if (new_tooltip) |tip| {
         old_tooltip = entry.tooltip;
         entry.tooltip = tip;
         new_tooltip = null;
+        entry.dirty.tooltip = true;
     } else if (clear_tooltip) {
         old_tooltip = entry.tooltip;
         entry.tooltip = null;
+        entry.dirty.tooltip = true;
     }
     if (new_title) |title| {
         old_title = entry.title;
         entry.title = title;
         new_title = null;
+        entry.dirty.title = true;
     } else if (clear_title) {
         old_title = entry.title;
         entry.title = null;
-    }
-    if (new_menu) |built| {
-        if (entry.attached) |prev| entry.retired_menus.appendAssumeCapacity(prev);
-        entry.attached = built;
-        new_menu = null;
-        entry.menu_updaters += 1;
-    } else if (clear_menu) {
-        if (entry.attached) |prev| entry.retired_menus.appendAssumeCapacity(prev);
-        entry.attached = null;
-        entry.menu_updaters += 1;
-    }
-    entry.refs += 1;
-    const handle = entry.handle;
-    const visible = entry.visible;
-    lock.release();
-
-    // `refs >= 1` keeps `entry` and `handle` alive across all `zts_tray_*` calls even if `remove`
-    // detaches the tray concurrently; `menu_updaters >= 1` keeps retired menus alive until every
-    // concurrent menu update finishes `zts_tray_set_menu`.
-    defer releaseEntry(entry);
-    defer if (old_tooltip) |t| gpa.free(t);
-    defer if (old_title) |t| gpa.free(t);
-    defer if (update_menu) finishMenuUpdate(entry);
-
-    if (options.update_mask.icon) {
-        const as_template = options.icon_as_template orelse false;
-        if (options.icon) |image| {
-            applyIconPrepared(handle, image, icon_path_z, as_template);
-        } else if (options.clear_icon) {
-            zts_tray_set_image_path(handle, null, @intFromBool(as_template));
-        } else if (options.icon_as_template != null) {
-            zts_tray_set_template(handle, @intFromBool(as_template));
-        }
-    }
-    if (tooltip_z) |z| {
-        zts_tray_set_tooltip(handle, z.ptr);
-    } else if (clear_tooltip) {
-        zts_tray_set_tooltip(handle, null);
-    }
-    if (title_z) |z| {
-        zts_tray_set_title(handle, z.ptr);
-    } else if (clear_title) {
-        zts_tray_set_title(handle, null);
+        entry.dirty.title = true;
     }
     if (options.update_mask.menu_on_left_click) {
-        const left_click_menu = options.show_menu_on_left_click orelse options.menu_on_left_click orelse false;
-        zts_tray_set_menu_on_left_click(handle, @intFromBool(left_click_menu));
+        entry.menu_on_left_click = options.show_menu_on_left_click orelse options.menu_on_left_click orelse false;
+        entry.dirty.menu_on_left_click = true;
     }
-    if (update_menu) zts_tray_set_menu(handle, new_ns_menu);
-    zts_tray_set_visible(handle, @intFromBool(visible));
+    if (new_menu) |built| {
+        old_menu = entry.attached;
+        entry.attached = built;
+        new_menu = null;
+        entry.dirty.menu = true;
+    } else if (clear_menu) {
+        old_menu = entry.attached;
+        entry.attached = null;
+        entry.dirty.menu = true;
+    }
+    if (!entry.syncing and entry.dirty.any()) {
+        entry.syncing = true;
+        entry.refs += 1;
+        start_sync = true;
+    }
+    lock.release();
+
+    old_icon.release();
+    if (old_tooltip) |t| t.release();
+    if (old_title) |t| t.release();
+    if (old_menu) |m| m.release();
+
+    if (start_sync) flushEntry(entry);
 }
 
 fn remove(_: ?*anyopaque, id: []const u8) Error!void {
@@ -461,6 +553,7 @@ fn remove(_: ?*anyopaque, id: []const u8) Error!void {
 }
 
 fn setVisible(_: ?*anyopaque, id: []const u8, visible: bool) Error!void {
+    var start_sync = false;
     lock.acquire();
     const entry = findLocked(id) orelse {
         lock.release();
@@ -470,12 +563,16 @@ fn setVisible(_: ?*anyopaque, id: []const u8, visible: bool) Error!void {
         lock.release();
         return error.NotFound;
     }
-    entry.refs += 1;
     entry.visible = visible;
-    const handle = entry.handle;
+    entry.dirty.visible = true;
+    if (!entry.syncing) {
+        entry.syncing = true;
+        entry.refs += 1;
+        start_sync = true;
+    }
     lock.release();
-    defer releaseEntry(entry);
-    zts_tray_set_visible(handle, @intFromBool(visible));
+
+    if (start_sync) flushEntry(entry);
 }
 
 fn setEmitterImpl(_: ?*anyopaque, next: tray.Emitter) void {
@@ -718,4 +815,68 @@ test "cocoa tray retains entry across remove until releaseEntry and rejects upda
     try testing.expectError(error.NotFound, backend_.setVisible("pinned", false));
 
     releaseEntry(entry);
+}
+
+test "cocoa tray update preserves hidden visibility and coalesces dirty fields while syncing" {
+    resetForTesting();
+    defer resetForTesting();
+
+    const backend_ = backend();
+    try backend_.create("main", .{ .id = "main", .tooltip = "old-tip", .title = "old-title" }, null);
+    const item = statusItemFor("main") orelse return error.NoStatusItem;
+
+    try backend_.setVisible("main", false);
+    try testing.expectEqual(@as(c_int, 0), zts_tray_is_visible(item));
+
+    // Masked tooltip update must not touch visibility.
+    try backend_.update("main", .{
+        .tooltip = "new-tip",
+        .update_mask = .{ .icon = false, .tooltip = true, .title = false, .menu_on_left_click = false, .menu = false },
+    }, null);
+    try testing.expectEqual(@as(c_int, 0), zts_tray_is_visible(item));
+    const tip1 = try copyString(testing.allocator, zts_tray_tooltip(item));
+    defer testing.allocator.free(tip1);
+    try testing.expectEqualStrings("new-tip", tip1);
+
+    // Coalesce multiple updates while `entry.syncing == true`, then drain via `flushEntry`.
+    lock.acquire();
+    const entry = findLocked("main") orelse {
+        lock.release();
+        return error.NoStatusItem;
+    };
+    entry.syncing = true;
+    lock.release();
+
+    try backend_.update("main", .{
+        .tooltip = "coalesced-tip",
+        .update_mask = .{ .icon = false, .tooltip = true, .title = false, .menu_on_left_click = false, .menu = false },
+    }, null);
+    try backend_.update("main", .{
+        .title = "coalesced-title",
+        .update_mask = .{ .icon = false, .tooltip = false, .title = true, .menu_on_left_click = false, .menu = false },
+    }, null);
+
+    // Still un-flushed until `flushEntry` runs.
+    const tip_before = try copyString(testing.allocator, zts_tray_tooltip(item));
+    defer testing.allocator.free(tip_before);
+    try testing.expectEqualStrings("new-tip", tip_before);
+
+    lock.acquire();
+    try testing.expect(entry.dirty.tooltip and entry.dirty.title and !entry.dirty.visible);
+    entry.refs += 1;
+    lock.release();
+    flushEntry(entry);
+
+    lock.acquire();
+    try testing.expect(!entry.syncing);
+    try testing.expect(!entry.dirty.any());
+    lock.release();
+
+    try testing.expectEqual(@as(c_int, 0), zts_tray_is_visible(item));
+    const tip_after = try copyString(testing.allocator, zts_tray_tooltip(item));
+    defer testing.allocator.free(tip_after);
+    try testing.expectEqualStrings("coalesced-tip", tip_after);
+    const title_after = try copyString(testing.allocator, zts_tray_title(item));
+    defer testing.allocator.free(title_after);
+    try testing.expectEqualStrings("coalesced-title", title_after);
 }

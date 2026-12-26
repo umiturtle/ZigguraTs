@@ -248,8 +248,10 @@ pub const TrayState = struct {
     allocator: Allocator,
     /// IO reactor used for the state mutex.
     io: Io,
+    /// Serializes tray state mutations with native backend calls so concurrent updates never invert.
+    apply_gate: Io.Mutex = .init,
     /// Synchronizes `trays`, `channels`, and `next_id`. Never hold `mu` while calling
-    /// `resources.*`, `menu_state.*`, `backend.*`, or `channel.send`.
+    /// `apply_gate`, `resources.*`, `menu_state.*`, `backend.*`, or `channel.send`.
     mu: Io.Mutex = .init,
     /// Shared `plugin:resources` table: the JS side addresses a tray by handle.
     resources: *ResourceTable,
@@ -435,6 +437,8 @@ pub const TrayState = struct {
 
     fn refreshMatching(self: *TrayState, scratch: Allocator, target_rid: ?u53) TrayError!void {
         var targets: std.ArrayListUnmanaged(RefreshTarget) = .empty;
+        self.apply_gate.lockUncancelable(self.io);
+        defer self.apply_gate.unlock(self.io);
         self.mu.lockUncancelable(self.io);
         var err_out: ?TrayError = null;
         var it = self.trays.iterator();
@@ -603,7 +607,6 @@ pub const Commands = struct {
         var committed = false;
         errdefer if (!committed) owned.deinit(state.allocator);
 
-        const snapshot = if (owned.has_menu) try state.menuSnapshot(ctx.scratch, owned.menu_rid, owned.menu_kind) else null;
         const key = state.allocator.dupe(u8, id) catch return error.OutOfMemory;
         errdefer if (!committed) state.allocator.free(key);
         const ch_key: ?[]u8 = if (args.handler != null) (state.allocator.dupe(u8, id) catch return error.OutOfMemory) else null;
@@ -615,52 +618,46 @@ pub const Commands = struct {
         };
         errdefer if (!committed) state.resources.closeRid(rid) catch {};
 
-        state.mu.lockUncancelable(state.io);
-        const had_existing = state.trays.contains(id);
-        state.trays.ensureUnusedCapacity(state.allocator, 1) catch {
-            state.mu.unlock(state.io);
-            return error.OutOfMemory;
-        };
-        if (args.handler != null) state.channels.ensureUnusedCapacity(state.allocator, 1) catch {
-            state.mu.unlock(state.io);
-            return error.OutOfMemory;
-        };
-        state.mu.unlock(state.io);
-
-        state.syncEmitter();
-        try state.backend.create(id, owned.toOptions(), snapshot);
-        errdefer if (!committed and !had_existing) state.backend.remove(id) catch {};
-
-        state.mu.lockUncancelable(state.io);
-        state.trays.ensureUnusedCapacity(state.allocator, 1) catch {
-            state.mu.unlock(state.io);
-            return error.OutOfMemory;
-        };
-        if (args.handler != null) state.channels.ensureUnusedCapacity(state.allocator, 1) catch {
-            state.mu.unlock(state.io);
-            return error.OutOfMemory;
-        };
-        const tray_gop = state.trays.getOrPutAssumeCapacity(key);
         var prev_tray_opts: ?TrayState.OwnedOptions = null;
         var prev_rid: u53 = 0;
         var free_new_key = false;
-        if (tray_gop.found_existing) {
-            prev_tray_opts = tray_gop.value_ptr.options;
-            prev_rid = tray_gop.value_ptr.rid;
-            free_new_key = true;
-        }
-        tray_gop.value_ptr.* = .{ .options = owned, .rid = rid };
-
         var free_ch_key: ?[]const u8 = null;
-        if (args.handler) |h| {
-            const ch_gop = state.channels.getOrPutAssumeCapacity(ch_key.?);
-            if (ch_gop.found_existing) free_ch_key = ch_key.?;
-            ch_gop.value_ptr.* = .{ .channel = h, .call_ctx = callCtx(ctx) };
-        } else if (state.channels.fetchRemove(id)) |old_ch| {
-            free_ch_key = old_ch.key;
+        {
+            state.apply_gate.lockUncancelable(state.io);
+            defer state.apply_gate.unlock(state.io);
+            const snapshot = if (owned.has_menu) try state.menuSnapshot(ctx.scratch, owned.menu_rid, owned.menu_kind) else null;
+            state.mu.lockUncancelable(state.io);
+            const had_existing = state.trays.contains(id);
+            state.trays.ensureUnusedCapacity(state.allocator, 1) catch {
+                state.mu.unlock(state.io);
+                return error.OutOfMemory;
+            };
+            if (args.handler != null) state.channels.ensureUnusedCapacity(state.allocator, 1) catch {
+                state.mu.unlock(state.io);
+                return error.OutOfMemory;
+            };
+            state.mu.unlock(state.io);
+
+            state.syncEmitter();
+            try state.backend.create(id, owned.toOptions(), snapshot);
+            errdefer if (!committed and !had_existing) state.backend.remove(id) catch {};
+
+            state.mu.lockUncancelable(state.io);
+            const tray_gop = state.trays.getOrPutAssumeCapacity(key);
+            if (tray_gop.found_existing) {
+                prev_tray_opts = tray_gop.value_ptr.options;
+                prev_rid = tray_gop.value_ptr.rid;
+                free_new_key = true;
+            }
+            tray_gop.value_ptr.* = .{ .options = owned, .rid = rid };
+            if (args.handler) |h| {
+                const ch_gop = state.channels.getOrPutAssumeCapacity(ch_key.?);
+                if (ch_gop.found_existing) free_ch_key = ch_key.?;
+                ch_gop.value_ptr.* = .{ .channel = h, .call_ctx = callCtx(ctx) };
+            } else if (state.channels.fetchRemove(id)) |old_ch| free_ch_key = old_ch.key;
+            committed = true;
+            state.mu.unlock(state.io);
         }
-        committed = true;
-        state.mu.unlock(state.io);
 
         if (free_new_key) state.allocator.free(key);
         if (prev_tray_opts) |*previous| previous.deinit(state.allocator);
@@ -680,20 +677,24 @@ pub const Commands = struct {
     /// `remove_by_id` — destroys the tray and its channel.
     pub fn remove_by_id(ctx: *rpc.Ctx, state: *TrayState, args: struct { id: []const u8 }) TrayError!void {
         _ = ctx;
+        state.apply_gate.lockUncancelable(state.io);
         state.mu.lockUncancelable(state.io);
         const removed_tray = state.trays.fetchRemove(args.id) orelse {
             state.mu.unlock(state.io);
+            state.apply_gate.unlock(state.io);
             return error.NotFound;
         };
         const removed_ch = state.channels.fetchRemove(args.id);
         state.mu.unlock(state.io);
+        state.syncEmitter();
+        const remove_res = state.backend.remove(args.id);
+        state.apply_gate.unlock(state.io);
 
         state.allocator.free(removed_tray.key);
         var options = removed_tray.value.options;
         options.deinit(state.allocator);
         if (removed_ch) |entry| state.allocator.free(entry.key);
-        state.syncEmitter();
-        try state.backend.remove(args.id);
+        try remove_res;
     }
 
     /// One state change applied to an existing tray.
@@ -730,6 +731,8 @@ pub const Commands = struct {
     }
 
     fn update(ctx: *rpc.Ctx, state: *TrayState, id: []const u8, mutation: Mutation) TrayError!void {
+        state.apply_gate.lockUncancelable(state.io);
+        defer state.apply_gate.unlock(state.io);
         state.mu.lockUncancelable(state.io);
         const record = state.trays.getPtr(id) orelse {
             state.mu.unlock(state.io);
@@ -818,6 +821,8 @@ pub const Commands = struct {
     pub fn set_visible(ctx: *rpc.Ctx, state: *TrayState, args: struct { rid: u53, visible: bool }) TrayError!void {
         _ = ctx;
         const id = try idOf(state, args.rid);
+        state.apply_gate.lockUncancelable(state.io);
+        defer state.apply_gate.unlock(state.io);
         state.mu.lockUncancelable(state.io);
         if (state.trays.getPtr(id)) |record| record.visible = args.visible;
         state.mu.unlock(state.io);

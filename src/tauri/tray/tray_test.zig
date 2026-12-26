@@ -361,3 +361,68 @@ test "Commands.new OOM sweep leaves no leaks or orphaned mock trays" {
         try testing.expect(saw_ok);
     }
 }
+
+test "concurrent set_tooltip and set_visible keep backend and TrayState consistent" {
+    const YieldBackend = struct {
+        mu: std.Io.Mutex = .init,
+        tip_buf: [32]u8 = undefined,
+        tip_len: usize = 0,
+        visible: bool = true,
+
+        const vtable = tray.Backend.VTable{
+            .create = create,
+            .update = update,
+            .remove = remove,
+            .set_visible = setVisible,
+            .set_emitter = setEmitter,
+        };
+        fn create(_: ?*anyopaque, _: []const u8, _: tray.TrayIconOptions, _: ?menu.Snapshot) tray.TrayError!void {}
+        fn remove(_: ?*anyopaque, _: []const u8) tray.TrayError!void {}
+        fn setEmitter(_: ?*anyopaque, _: tray.Emitter) void {}
+        fn update(ctx: ?*anyopaque, _: []const u8, opts: tray.TrayIconOptions, _: ?menu.Snapshot) tray.TrayError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            std.Thread.yield() catch {};
+            const tip = opts.tooltip orelse "";
+            self.mu.lockUncancelable(testing.io);
+            @memcpy(self.tip_buf[0..tip.len], tip);
+            self.tip_len = tip.len;
+            self.mu.unlock(testing.io);
+        }
+        fn setVisible(ctx: ?*anyopaque, _: []const u8, vis: bool) tray.TrayError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            std.Thread.yield() catch {};
+            self.mu.lockUncancelable(testing.io);
+            self.visible = vis;
+            self.mu.unlock(testing.io);
+        }
+    };
+
+    var f = try Fixture.create();
+    defer f.destroy();
+    var yb = YieldBackend{};
+    f.state.backend = .{ .ctx = &yb, .vtable = &YieldBackend.vtable };
+
+    const rid = try f.createTray("{\"options\":{\"id\":\"t\",\"tooltip\":\"init\"}}");
+
+    const Worker = struct {
+        fn run(state: *TrayState, tray_rid: u53, tip: []const u8, vis: bool) void {
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena.deinit();
+            for (0..40) |_| {
+                _ = arena.reset(.retain_capacity);
+                var ctx = rpc.Ctx.init(testing.io, arena.allocator());
+                Commands.set_tooltip(&ctx, state, .{ .rid = tray_rid, .tooltip = tip }) catch unreachable;
+                Commands.set_visible(&ctx, state, .{ .rid = tray_rid, .visible = vis }) catch unreachable;
+            }
+        }
+    };
+
+    const t1 = try std.Thread.spawn(.{}, Worker.run, .{ &f.state, rid, "alpha", false });
+    const t2 = try std.Thread.spawn(.{}, Worker.run, .{ &f.state, rid, "beta", true });
+    t1.join();
+    t2.join();
+
+    const rec = f.state.trays.getPtr("t").?;
+    try testing.expectEqualStrings(rec.options.tooltip.?, yb.tip_buf[0..yb.tip_len]);
+    try testing.expectEqual(rec.visible, yb.visible);
+}

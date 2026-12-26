@@ -568,3 +568,171 @@ test "set_as_app_menu and set_as_window_menu copy replaced menu id into scratch 
     try testing.expectEqual(win_a.rid, prev_win[0]);
     try testing.expectEqualStrings("prev-win-menu", prev_win[1]);
 }
+
+test "mid-apply resource close rejects commit, frees cleanly, and restores previous menu" {
+    const ClosingBackend = struct {
+        resources: *ResourceTable,
+        close_rid: u53 = 0,
+        last_app_id: [32]u8 = undefined,
+        last_app_len: usize = 0,
+        last_win_id: [32]u8 = undefined,
+        last_win_len: usize = 0,
+
+        const vtable = menu.Backend.VTable{
+            .apply_app_menu = applyApp,
+            .apply_window_menu = applyWindow,
+            .popup = popup,
+            .set_activator = setActivator,
+        };
+        fn record(buf: *[32]u8, len: *usize, snap: menu.Snapshot) void {
+            const id = if (snap.entries.len > 0) snap.entries[0].id else "";
+            @memcpy(buf[0..id.len], id);
+            len.* = id.len;
+        }
+        fn applyApp(ctx: ?*anyopaque, snap: menu.Snapshot) menu.MenuError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            record(&self.last_app_id, &self.last_app_len, snap);
+            if (self.close_rid != 0) {
+                const rid = self.close_rid;
+                self.close_rid = 0;
+                self.resources.closeRid(rid) catch {};
+            }
+        }
+        fn applyWindow(ctx: ?*anyopaque, _: ?[]const u8, snap: menu.Snapshot) menu.MenuError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            record(&self.last_win_id, &self.last_win_len, snap);
+            if (self.close_rid != 0) {
+                const rid = self.close_rid;
+                self.close_rid = 0;
+                self.resources.closeRid(rid) catch {};
+            }
+        }
+        fn popup(_: ?*anyopaque, _: ?[]const u8, _: menu.Snapshot, _: ?menu.Position) menu.MenuError!void {}
+        fn setActivator(_: ?*anyopaque, _: menu.Activator) void {}
+    };
+
+    var f = try Fixture.create();
+    defer f.destroy();
+    var cb = ClosingBackend{ .resources = &f.resources };
+    f.state.backend = .{ .ctx = &cb, .vtable = &ClosingBackend.vtable };
+
+    const app_a = try f.create_("{\"kind\":\"Menu\",\"options\":{\"items\":[{\"text\":\"A\",\"id\":\"a\"}]}}");
+    defer testing.allocator.free(app_a.id);
+    const app_b = try f.create_("{\"kind\":\"Menu\",\"options\":{\"items\":[{\"text\":\"B\",\"id\":\"b\"}]}}");
+    defer testing.allocator.free(app_b.id);
+    const app_c = try f.create_("{\"kind\":\"Menu\",\"options\":{\"items\":[{\"text\":\"C\",\"id\":\"c\"}]}}");
+    defer testing.allocator.free(app_c.id);
+    const win_a = try f.create_("{\"kind\":\"Menu\",\"options\":{\"items\":[{\"text\":\"WA\",\"id\":\"wa\"}]}}");
+    defer testing.allocator.free(win_a.id);
+    const win_b = try f.create_("{\"kind\":\"Menu\",\"options\":{\"items\":[{\"text\":\"WB\",\"id\":\"wb\"}]}}");
+    defer testing.allocator.free(win_b.id);
+
+    var ctx = rpc.Ctx.init(testing.io, f.arena.allocator());
+    cb.close_rid = app_c.rid;
+    try testing.expectError(error.BadResourceId, Commands.set_as_app_menu(&ctx, &f.state, .{ .rid = app_c.rid }));
+    try testing.expect(f.state.app_menu == null);
+    try testing.expectEqualStrings("", cb.last_app_id[0..cb.last_app_len]);
+
+    try testing.expect((try Commands.set_as_app_menu(&ctx, &f.state, .{ .rid = app_a.rid })) == null);
+    cb.close_rid = app_b.rid;
+    try testing.expectError(error.BadResourceId, Commands.set_as_app_menu(&ctx, &f.state, .{ .rid = app_b.rid }));
+    try testing.expectEqual(app_a.rid, f.state.app_menu.?.rid);
+    try testing.expectEqualStrings("a", cb.last_app_id[0..cb.last_app_len]);
+
+    try testing.expect((try Commands.set_as_window_menu(&ctx, &f.state, .{ .rid = win_a.rid, .window = "main" })) == null);
+    cb.close_rid = win_b.rid;
+    try testing.expectError(error.BadResourceId, Commands.set_as_window_menu(&ctx, &f.state, .{ .rid = win_b.rid, .window = "main" }));
+    try testing.expectEqual(win_a.rid, f.state.window_menus.get("main").?.rid);
+    try testing.expectEqualStrings("wa", cb.last_win_id[0..cb.last_win_len]);
+}
+
+test "concurrent set_as_app_menu and set_as_window_menu keep backend and state consistent" {
+    const YieldBackend = struct {
+        mu: std.Io.Mutex = .init,
+        app_id: [32]u8 = undefined,
+        app_len: usize = 0,
+        win_id: [32]u8 = undefined,
+        win_len: usize = 0,
+
+        const vtable = menu.Backend.VTable{
+            .apply_app_menu = applyApp,
+            .apply_window_menu = applyWindow,
+            .popup = popup,
+            .set_activator = setActivator,
+        };
+        fn record(self: *@This(), buf: *[32]u8, len: *usize, snap: menu.Snapshot) void {
+            std.Thread.yield() catch {};
+            const id = if (snap.entries.len > 0) snap.entries[0].id else "";
+            self.mu.lockUncancelable(testing.io);
+            @memcpy(buf[0..id.len], id);
+            len.* = id.len;
+            self.mu.unlock(testing.io);
+        }
+        fn applyApp(ctx: ?*anyopaque, snap: menu.Snapshot) menu.MenuError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.record(&self.app_id, &self.app_len, snap);
+        }
+        fn applyWindow(ctx: ?*anyopaque, _: ?[]const u8, snap: menu.Snapshot) menu.MenuError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.record(&self.win_id, &self.win_len, snap);
+        }
+        fn popup(_: ?*anyopaque, _: ?[]const u8, _: menu.Snapshot, _: ?menu.Position) menu.MenuError!void {}
+        fn setActivator(_: ?*anyopaque, _: menu.Activator) void {}
+    };
+
+    var f = try Fixture.create();
+    defer f.destroy();
+    var yb = YieldBackend{};
+    f.state.backend = .{ .ctx = &yb, .vtable = &YieldBackend.vtable };
+
+    const m1 = try f.create_("{\"kind\":\"Menu\",\"options\":{\"items\":[{\"text\":\"1\",\"id\":\"m1\"}]}}");
+    defer testing.allocator.free(m1.id);
+    const m2 = try f.create_("{\"kind\":\"Menu\",\"options\":{\"items\":[{\"text\":\"2\",\"id\":\"m2\"}]}}");
+    defer testing.allocator.free(m2.id);
+
+    const Worker = struct {
+        fn run(state: *MenuState, rid: u53) void {
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena.deinit();
+            for (0..40) |_| {
+                _ = arena.reset(.retain_capacity);
+                var ctx = rpc.Ctx.init(testing.io, arena.allocator());
+                _ = Commands.set_as_app_menu(&ctx, state, .{ .rid = rid }) catch unreachable;
+                _ = Commands.set_as_window_menu(&ctx, state, .{ .rid = rid, .window = "main" }) catch unreachable;
+            }
+        }
+    };
+
+    const t1 = try std.Thread.spawn(.{}, Worker.run, .{ &f.state, m1.rid });
+    const t2 = try std.Thread.spawn(.{}, Worker.run, .{ &f.state, m2.rid });
+    t1.join();
+    t2.join();
+
+    const app_child_id = f.state.app_menu.?.children.items[0].id;
+    const win_child_id = f.state.window_menus.get("main").?.children.items[0].id;
+    try testing.expectEqualStrings(app_child_id, yb.app_id[0..yb.app_len]);
+    try testing.expectEqualStrings(win_child_id, yb.win_id[0..yb.win_len]);
+}
+
+test "MenuState and ResourceTable tear down safely in either order with unclosed nested nodes" {
+    inline for ([_]bool{ false, true }) |state_first| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var resources = ResourceTable.init(testing.allocator, testing.io);
+        var state = MenuState.init(testing.allocator, testing.io, &resources);
+        var ctx = rpc.Ctx.init(testing.io, arena.allocator());
+
+        const root = try Commands.new(&ctx, &state, .{ .kind = .Menu, .options = .{ .id = "r" } });
+        const child = try Commands.new(&ctx, &state, .{ .kind = .MenuItem, .options = .{ .id = "c", .text = "hi" } });
+        const spec = [_]menu.Spec{.{ .resource = .{ .rid = child[0], .kind = .MenuItem } }};
+        try Commands.append(&ctx, &state, .{ .rid = root[0], .kind = .Menu, .items = &spec });
+
+        if (state_first) {
+            state.deinit();
+            resources.deinit();
+        } else {
+            resources.deinit();
+            state.deinit();
+        }
+    }
+}

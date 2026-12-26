@@ -21,14 +21,97 @@ const menu_gtk = @import("../menu/native_gtk.zig");
 const Error = tray.TrayError;
 const gpa = std.heap.c_allocator;
 
+const RcBuf = struct {
+    refs: std.atomic.Value(usize) = .init(1),
+    data: [:0]u8,
+
+    fn alloc(value: []const u8) Error!*RcBuf {
+        const self = gpa.create(RcBuf) catch return error.OutOfMemory;
+        errdefer gpa.destroy(self);
+        const z = cstr.allocZ(gpa, value) catch return error.OutOfMemory;
+        self.* = .{ .data = z };
+        return self;
+    }
+    fn retain(self: *RcBuf) *RcBuf {
+        _ = self.refs.fetchAdd(1, .monotonic);
+        return self;
+    }
+    fn release(self: *RcBuf) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            gpa.free(self.data);
+            gpa.destroy(self);
+        }
+    }
+};
+
+const RcMenu = struct {
+    refs: std.atomic.Value(usize) = .init(1),
+    raw: *gtk.GtkWidget,
+
+    fn wrap(raw: *gtk.GtkWidget) Error!*RcMenu {
+        const self = gpa.create(RcMenu) catch {
+            menu_gtk.destroyContextMenu(raw);
+            return error.OutOfMemory;
+        };
+        self.* = .{ .raw = raw };
+        return self;
+    }
+    fn retain(self: *RcMenu) *RcMenu {
+        _ = self.refs.fetchAdd(1, .monotonic);
+        return self;
+    }
+    fn release(self: *RcMenu) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            menu_gtk.destroyContextMenu(self.raw);
+            gpa.destroy(self);
+        }
+    }
+};
+
+const IconState = union(enum) {
+    none,
+    clear,
+    native: menu.NativeIcon,
+    path: *RcBuf,
+
+    fn retain(self: IconState) IconState {
+        return switch (self) {
+            .path => |b| .{ .path = b.retain() },
+            else => self,
+        };
+    }
+    fn release(self: IconState) void {
+        switch (self) {
+            .path => |b| b.release(),
+            else => {},
+        }
+    }
+};
+
+const Dirty = packed struct {
+    icon: bool = false,
+    tooltip: bool = false,
+    title: bool = false,
+    visible: bool = false,
+
+    fn any(self: Dirty) bool {
+        return self.icon or self.tooltip or self.title or self.visible;
+    }
+};
+
 const Entry = struct {
     uid: usize,
     id: []const u8,
     icon: ?*gtk.GtkStatusIcon = null,
-    menu: ?*gtk.GtkWidget = null,
+    attached: ?*RcMenu = null,
     visible: bool = true,
-    tooltip: ?[]const u8 = null,
-    title: ?[]const u8 = null,
+    tooltip: ?*RcBuf = null,
+    title: ?*RcBuf = null,
+    icon_state: IconState = .none,
+    dirty: Dirty = .{},
+    syncing: bool = false,
+    refs: usize = 1,
+    removed: bool = false,
 };
 
 var lock: cstr.SpinLock = .{};
@@ -107,26 +190,23 @@ fn onPopupMenu(icon: ?*gtk.GtkStatusIcon, button: gtk.guint, activate_time: gtk.
     // Report the click first (upstream sends `Click` for the right button too) …
     em.emit(em.ctx, tray.TrayEvent.click(id_copy, 0, 0, "Right", "Up"));
 
-    // … then re-lookup in case the emitter removed this tray, and hold a ref across popup.
+    // … then re-lookup in case the emitter removed this tray, and retain the RcMenu across popup.
     lock.acquire();
-    const popup_menu: ?*gtk.GtkWidget = if (findByUidLocked(uid)) |live| blk: {
-        if (live.menu) |pm| {
-            _ = gtk.g_object_ref(@ptrCast(pm));
-            break :blk pm;
-        }
+    const popup_menu: ?*RcMenu = if (findByUidLocked(uid)) |live| blk: {
+        if (live.attached) |pm| break :blk pm.retain();
         break :blk null;
     } else null;
     lock.release();
 
     if (popup_menu) |pm| {
-        defer gtk.g_object_unref(@ptrCast(pm));
-        gtk.gtk_widget_show_all(pm);
-        gtk.gtk_menu_popup_at_pointer(@ptrCast(pm), null);
+        defer pm.release();
+        gtk.gtk_widget_show_all(pm.raw);
+        gtk.gtk_menu_popup_at_pointer(@ptrCast(pm.raw), null);
     }
 }
 
 /// `Icon.native` → a freedesktop icon name; a `JsImage` path is used verbatim.
-fn iconName(icon: menu.Icon) ?[]const u8 {
+fn iconName(icon: menu.Icon) ?[*:0]const u8 {
     return switch (icon) {
         .native => |native| switch (native) {
             .Add => "list-add",
@@ -147,98 +227,101 @@ fn iconName(icon: menu.Icon) ?[]const u8 {
     };
 }
 
-fn createIcon(options: tray.TrayIconOptions) Error!?*gtk.GtkStatusIcon {
-    if (options.icon) |icon| {
-        switch (icon) {
-            .native => |native| {
-                if (iconName(.{ .native = native })) |name| {
-                    const z = cstr.allocZ(gpa, name) catch return error.OutOfMemory;
-                    defer gpa.free(z);
-                    if (gtk.gtk_status_icon_new_from_icon_name(z)) |status_icon| return status_icon;
-                }
-            },
+fn prepareIconState(options: tray.TrayIconOptions) Error!?IconState {
+    if (!options.update_mask.icon) return null;
+    if (options.icon) |spec| {
+        return switch (spec) {
+            .native => |native| .{ .native = native },
             .image => |image| switch (image) {
-                .path => |path| {
-                    if (path.len == 0) return null;
-                    const z = cstr.allocZ(gpa, path) catch return error.OutOfMemory;
-                    defer gpa.free(z);
-                    if (gtk.gtk_status_icon_new_from_file(z)) |status_icon| return status_icon;
-                },
-                .bytes, .resource => {},
+                .path => |path| if (path.len == 0) .clear else .{ .path = try RcBuf.alloc(path) },
+                .bytes, .resource => null,
             },
-        }
+        };
+    }
+    if (options.clear_icon) return .clear;
+    return null;
+}
+
+fn createIcon(state: IconState) ?*gtk.GtkStatusIcon {
+    switch (state) {
+        .native => |native| if (iconName(.{ .native = native })) |name| {
+            if (gtk.gtk_status_icon_new_from_icon_name(name)) |status_icon| return status_icon;
+        },
+        .path => |b| if (gtk.gtk_status_icon_new_from_file(b.data.ptr)) |status_icon| return status_icon,
+        .none, .clear => {},
     }
     return gtk.gtk_status_icon_new();
 }
 
-fn updateStatusIcon(icon: *gtk.GtkStatusIcon, maybe_icon: ?menu.Icon, clear_icon: bool) Error!void {
-    if (maybe_icon) |spec| {
-        switch (spec) {
-            .native => |native| {
-                if (iconName(.{ .native = native })) |name| {
-                    const z = cstr.allocZ(gpa, name) catch return error.OutOfMemory;
-                    defer gpa.free(z);
-                    gtk.gtk_status_icon_set_from_icon_name(icon, z.ptr);
-                }
-            },
-            .image => |image| switch (image) {
-                .path => |path| {
-                    if (path.len == 0) {
-                        gtk.gtk_status_icon_set_from_pixbuf(icon, null);
-                        return;
-                    }
-                    const z = cstr.allocZ(gpa, path) catch return error.OutOfMemory;
-                    defer gpa.free(z);
-                    gtk.gtk_status_icon_set_from_file(icon, z.ptr);
-                },
-                .bytes, .resource => {},
-            },
-        }
-        return;
+fn applyIconState(icon: *gtk.GtkStatusIcon, state: IconState) void {
+    switch (state) {
+        .none => {},
+        .clear => gtk.gtk_status_icon_set_from_pixbuf(icon, null),
+        .native => |native| if (iconName(.{ .native = native })) |name| {
+            gtk.gtk_status_icon_set_from_icon_name(icon, name);
+        },
+        .path => |b| gtk.gtk_status_icon_set_from_file(icon, b.data.ptr),
     }
-    if (clear_icon) gtk.gtk_status_icon_set_from_pixbuf(icon, null);
 }
 
 fn destroyEntry(entry: *Entry) void {
     if (entry.icon) |icon| gtk.g_object_unref(@ptrCast(icon));
-    if (entry.menu) |popup_menu| menu_gtk.destroyContextMenu(popup_menu);
+    if (entry.attached) |m| m.release();
+    if (entry.tooltip) |t| t.release();
+    if (entry.title) |t| t.release();
+    entry.icon_state.release();
     gpa.free(entry.id);
-    if (entry.tooltip) |t| gpa.free(t);
-    if (entry.title) |t| gpa.free(t);
     gpa.destroy(entry);
 }
 
-fn buildMenu(snapshot: menu.Snapshot) Error!*gtk.GtkWidget {
-    return menu_gtk.buildContextMenu(snapshot.entries) catch |err| switch (err) {
+fn releaseEntry(entry: *Entry) void {
+    lock.acquire();
+    entry.refs -= 1;
+    const should_destroy = entry.refs == 0;
+    lock.release();
+    if (should_destroy) destroyEntry(entry);
+}
+
+fn buildMenuRc(snapshot: menu.Snapshot) Error!*RcMenu {
+    const built = menu_gtk.buildContextMenu(snapshot.entries) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Unavailable => error.Unavailable,
         else => error.Failed,
     };
+    return RcMenu.wrap(built);
 }
 
-fn applyWidgetProps(icon: *gtk.GtkStatusIcon, options: tray.TrayIconOptions, is_create: bool, visible: bool) Error!void {
-    if (!is_create and options.update_mask.icon) {
-        try updateStatusIcon(icon, options.icon, options.clear_icon);
-    }
-    if (is_create or options.update_mask.tooltip) {
-        if (options.tooltip) |tip| {
-            const z = cstr.allocZ(gpa, tip) catch return error.OutOfMemory;
-            defer gpa.free(z);
-            gtk.gtk_status_icon_set_tooltip_text(icon, z.ptr);
-        } else if (!is_create) {
-            gtk.gtk_status_icon_set_tooltip_text(icon, null);
+fn flushEntry(entry: *Entry) void {
+    while (true) {
+        lock.acquire();
+        if (entry.removed or !entry.dirty.any() or entry.icon == null) {
+            entry.syncing = false;
+            entry.refs -= 1;
+            const should_destroy = entry.refs == 0;
+            lock.release();
+            if (should_destroy) destroyEntry(entry);
+            return;
         }
+        const todo = entry.dirty;
+        entry.dirty = .{};
+        const ic = entry.icon.?;
+        _ = gtk.g_object_ref(@ptrCast(ic));
+        const snap_icon = if (todo.icon) entry.icon_state.retain() else IconState.none;
+        const snap_tip = if (todo.tooltip) (if (entry.tooltip) |t| t.retain() else null) else null;
+        const snap_title = if (todo.title) (if (entry.title) |t| t.retain() else null) else null;
+        const snap_vis = entry.visible;
+        lock.release();
+
+        defer gtk.g_object_unref(@ptrCast(ic));
+        defer snap_icon.release();
+        defer if (snap_tip) |t| t.release();
+        defer if (snap_title) |t| t.release();
+
+        if (todo.icon) applyIconState(ic, snap_icon);
+        if (todo.tooltip) gtk.gtk_status_icon_set_tooltip_text(ic, if (snap_tip) |t| t.data.ptr else null);
+        if (todo.title) gtk.gtk_status_icon_set_title(ic, if (snap_title) |t| t.data.ptr else "");
+        if (todo.visible) gtk.gtk_status_icon_set_visible(ic, @intFromBool(snap_vis));
     }
-    if (is_create or options.update_mask.title) {
-        if (options.title) |title| {
-            const z = cstr.allocZ(gpa, title) catch return error.OutOfMemory;
-            defer gpa.free(z);
-            gtk.gtk_status_icon_set_title(icon, z.ptr);
-        } else if (!is_create) {
-            gtk.gtk_status_icon_set_title(icon, "");
-        }
-    }
-    gtk.gtk_status_icon_set_visible(icon, @intFromBool(visible));
 }
 
 fn create(_: ?*anyopaque, id: []const u8, options: tray.TrayIconOptions, snapshot: ?menu.Snapshot) Error!void {
@@ -265,13 +348,16 @@ fn create(_: ?*anyopaque, id: []const u8, options: tray.TrayIconOptions, snapsho
         var entry_owned = true;
         errdefer if (entry_owned) destroyEntry(entry);
 
-        if (options.tooltip) |tooltip| entry.tooltip = gpa.dupe(u8, tooltip) catch return error.OutOfMemory;
-        if (options.title) |title| entry.title = gpa.dupe(u8, title) catch return error.OutOfMemory;
-        if (snapshot) |menu_snapshot| entry.menu = try buildMenu(menu_snapshot);
+        if (options.tooltip) |tooltip| entry.tooltip = try RcBuf.alloc(tooltip);
+        if (options.title) |title| entry.title = try RcBuf.alloc(title);
+        if (snapshot) |menu_snapshot| entry.attached = try buildMenuRc(menu_snapshot);
+        if (try prepareIconState(options)) |state| entry.icon_state = state;
 
-        const icon = (try createIcon(options)) orelse return error.Unavailable;
+        const icon = createIcon(entry.icon_state) orelse return error.Unavailable;
         entry.icon = icon;
-        try applyWidgetProps(icon, options, true, entry.visible);
+        if (entry.tooltip) |t| gtk.gtk_status_icon_set_tooltip_text(icon, t.data.ptr);
+        if (entry.title) |t| gtk.gtk_status_icon_set_title(icon, t.data.ptr);
+        gtk.gtk_status_icon_set_visible(icon, @intFromBool(entry.visible));
         _ = gtk.g_signal_connect_data(@ptrCast(icon), "activate", @ptrCast(&onActivate), @ptrFromInt(uid), null, 0);
         _ = gtk.g_signal_connect_data(@ptrCast(icon), "popup-menu", @ptrCast(&onPopupMenu), @ptrFromInt(uid), null, 0);
 
@@ -296,72 +382,96 @@ fn create(_: ?*anyopaque, id: []const u8, options: tray.TrayIconOptions, snapsho
 fn update(_: ?*anyopaque, id: []const u8, options: tray.TrayIconOptions, snapshot: ?menu.Snapshot) Error!void {
     if (!gtk.ensureInit()) return error.Unavailable;
     lock.acquire();
-    const found = findLocked(id) orelse {
-        lock.release();
-        return error.NotFound;
-    };
-    const uid = found.uid;
-    const icon = found.icon orelse {
-        lock.release();
-        return error.Unavailable;
-    };
-    _ = gtk.g_object_ref(@ptrCast(icon));
+    const exists = if (findLocked(id)) |entry| !entry.removed else false;
     lock.release();
-    defer gtk.g_object_unref(@ptrCast(icon));
+    if (!exists) return error.NotFound;
 
-    var new_tooltip: ?[]u8 = null;
-    errdefer if (new_tooltip) |t| gpa.free(t);
-    var new_title: ?[]u8 = null;
-    errdefer if (new_title) |t| gpa.free(t);
-    var new_menu: ?*gtk.GtkWidget = null;
-    errdefer if (new_menu) |m| menu_gtk.destroyContextMenu(m);
+    var new_tooltip: ?*RcBuf = null;
+    errdefer if (new_tooltip) |t| t.release();
+    var new_title: ?*RcBuf = null;
+    errdefer if (new_title) |t| t.release();
+    var new_menu: ?*RcMenu = null;
+    errdefer if (new_menu) |m| m.release();
+    var new_icon: ?IconState = null;
+    errdefer if (new_icon) |ic| ic.release();
+
+    const clear_tooltip = options.update_mask.tooltip and options.tooltip == null;
+    const clear_title = options.update_mask.title and options.title == null;
+    const want_clear_menu = snapshot == null and options.update_mask.menu and options.clear_menu;
 
     if (options.update_mask.tooltip) {
-        if (options.tooltip) |t| new_tooltip = gpa.dupe(u8, t) catch return error.OutOfMemory;
+        if (options.tooltip) |t| new_tooltip = try RcBuf.alloc(t);
     }
     if (options.update_mask.title) {
-        if (options.title) |t| new_title = gpa.dupe(u8, t) catch return error.OutOfMemory;
+        if (options.title) |t| new_title = try RcBuf.alloc(t);
     }
-    const want_clear_menu = snapshot == null and options.update_mask.menu and options.clear_menu;
+    new_icon = try prepareIconState(options);
     if (snapshot) |menu_snapshot| {
-        if (options.update_mask.menu) new_menu = try buildMenu(menu_snapshot);
+        if (options.update_mask.menu) new_menu = try buildMenuRc(menu_snapshot);
     }
 
-    var old_tooltip: ?[]const u8 = null;
-    var old_title: ?[]const u8 = null;
-    var old_menu: ?*gtk.GtkWidget = null;
+    var old_tooltip: ?*RcBuf = null;
+    var old_title: ?*RcBuf = null;
+    var old_menu: ?*RcMenu = null;
+    var old_icon: IconState = .none;
+    var start_sync = false;
 
     lock.acquire();
-    const live = findByUidLocked(uid) orelse {
+    const live = findLocked(id) orelse {
         lock.release();
         return error.NotFound;
     };
-    if (options.update_mask.tooltip) {
-        old_tooltip = live.tooltip;
-        live.tooltip = new_tooltip;
-        new_tooltip = null;
+    if (live.removed) {
+        lock.release();
+        return error.NotFound;
     }
-    if (options.update_mask.title) {
+    if (new_icon) |ic| {
+        old_icon = live.icon_state;
+        live.icon_state = ic;
+        new_icon = null;
+        live.dirty.icon = true;
+    }
+    if (new_tooltip) |t| {
+        old_tooltip = live.tooltip;
+        live.tooltip = t;
+        new_tooltip = null;
+        live.dirty.tooltip = true;
+    } else if (clear_tooltip) {
+        old_tooltip = live.tooltip;
+        live.tooltip = null;
+        live.dirty.tooltip = true;
+    }
+    if (new_title) |t| {
         old_title = live.title;
-        live.title = new_title;
+        live.title = t;
         new_title = null;
+        live.dirty.title = true;
+    } else if (clear_title) {
+        old_title = live.title;
+        live.title = null;
+        live.dirty.title = true;
     }
     if (new_menu) |m| {
-        old_menu = live.menu;
-        live.menu = m;
+        old_menu = live.attached;
+        live.attached = m;
         new_menu = null;
     } else if (want_clear_menu) {
-        old_menu = live.menu;
-        live.menu = null;
+        old_menu = live.attached;
+        live.attached = null;
     }
-    const visible = live.visible;
+    if (!live.syncing and live.dirty.any()) {
+        live.syncing = true;
+        live.refs += 1;
+        start_sync = true;
+    }
     lock.release();
 
-    if (old_tooltip) |t| gpa.free(t);
-    if (old_title) |t| gpa.free(t);
-    if (old_menu) |m| menu_gtk.destroyContextMenu(m);
+    old_icon.release();
+    if (old_tooltip) |t| t.release();
+    if (old_title) |t| t.release();
+    if (old_menu) |m| m.release();
 
-    try applyWidgetProps(icon, options, false, visible);
+    if (start_sync) flushEntry(live);
 }
 
 fn remove(_: ?*anyopaque, id: []const u8) Error!void {
@@ -370,28 +480,37 @@ fn remove(_: ?*anyopaque, id: []const u8) Error!void {
     lock.acquire();
     for (icons.items, 0..) |entry, i| {
         if (!std.mem.eql(u8, entry.id, id)) continue;
-        removed = icons.orderedRemove(i);
+        const detached = icons.orderedRemove(i);
+        detached.removed = true;
+        removed = detached;
         break;
     }
     lock.release();
-    if (removed) |entry| destroyEntry(entry);
+    if (removed) |entry| releaseEntry(entry);
 }
 
 fn setVisible(_: ?*anyopaque, id: []const u8, visible: bool) Error!void {
     if (!gtk.ensureInit()) return error.Unavailable;
+    var start_sync = false;
     lock.acquire();
     const entry = findLocked(id) orelse {
         lock.release();
         return error.NotFound;
     };
-    entry.visible = visible;
-    const icon = entry.icon;
-    if (icon) |ic| _ = gtk.g_object_ref(@ptrCast(ic));
-    lock.release();
-    if (icon) |ic| {
-        defer gtk.g_object_unref(@ptrCast(ic));
-        gtk.gtk_status_icon_set_visible(ic, @intFromBool(visible));
+    if (entry.removed) {
+        lock.release();
+        return error.NotFound;
     }
+    entry.visible = visible;
+    entry.dirty.visible = true;
+    if (!entry.syncing) {
+        entry.syncing = true;
+        entry.refs += 1;
+        start_sync = true;
+    }
+    lock.release();
+
+    if (start_sync) flushEntry(entry);
 }
 
 fn setEmitterImpl(_: ?*anyopaque, next: tray.Emitter) void {
@@ -425,7 +544,7 @@ pub fn menuFor(id: []const u8) ?*gtk.GtkWidget {
     lock.acquire();
     defer lock.release();
     const entry = findLocked(id) orelse return null;
-    return entry.menu;
+    return if (entry.attached) |m| m.raw else null;
 }
 
 /// Test helper: stored tooltip for `id`, if any.
@@ -433,7 +552,7 @@ pub fn tooltipFor(id: []const u8) ?[]const u8 {
     lock.acquire();
     defer lock.release();
     const entry = findLocked(id) orelse return null;
-    return entry.tooltip;
+    return if (entry.tooltip) |t| t.data else null;
 }
 
 /// Test helper: stored title for `id`, if any.
@@ -441,7 +560,7 @@ pub fn titleFor(id: []const u8) ?[]const u8 {
     lock.acquire();
     defer lock.release();
     const entry = findLocked(id) orelse return null;
-    return entry.title;
+    return if (entry.title) |t| t.data else null;
 }
 
 pub fn resetForTesting() void {
@@ -451,8 +570,9 @@ pub fn resetForTesting() void {
     icons = .empty;
     emitter = .{};
     next_uid = 1;
+    for (old_icons.items) |entry| entry.removed = true;
     lock.release();
-    for (old_icons.items) |entry| destroyEntry(entry);
+    for (old_icons.items) |entry| releaseEntry(entry);
     old_icons.deinit(gpa);
 }
 
@@ -598,4 +718,83 @@ test "gtk tray clears tooltip and title on masked null updates" {
     const raw_title_after = gtk.gtk_status_icon_get_title(icon);
     try testing.expect(raw_title_after != null);
     try testing.expectEqualStrings("", std.mem.span(raw_title_after.?));
+}
+
+test "gtk tray update preserves hidden visibility, coalesces dirty fields, and defers remove while syncing" {
+    if (!gtk.ensureInit()) return error.SkipZigTest;
+    resetForTesting();
+    defer resetForTesting();
+
+    const backend_ = backend();
+    try backend_.create("main", .{ .id = "main", .tooltip = "old-tip", .title = "old-title" }, null);
+    const icon = statusIconFor("main") orelse return error.NoStatusIcon;
+
+    try backend_.setVisible("main", false);
+    try testing.expectEqual(@as(gtk.gboolean, 0), gtk.gtk_status_icon_get_visible(icon));
+
+    // Masked tooltip update must preserve visibility == false.
+    try backend_.update("main", .{
+        .tooltip = "new-tip",
+        .update_mask = .{ .icon = false, .tooltip = true, .title = false, .menu_on_left_click = false, .menu = false },
+    }, null);
+    try testing.expectEqual(@as(gtk.gboolean, 0), gtk.gtk_status_icon_get_visible(icon));
+    const tip1 = gtk.gtk_status_icon_get_tooltip_text(icon);
+    defer if (tip1) |p| gtk.g_free(@ptrCast(p));
+    try testing.expect(tip1 != null);
+    try testing.expectEqualStrings("new-tip", std.mem.span(tip1.?));
+
+    // Queue multiple dirty updates while `entry.syncing == true`.
+    lock.acquire();
+    const entry = findLocked("main") orelse {
+        lock.release();
+        return error.NoStatusIcon;
+    };
+    entry.syncing = true;
+    lock.release();
+
+    try backend_.update("main", .{
+        .tooltip = "coalesced-tip",
+        .update_mask = .{ .icon = false, .tooltip = true, .title = false, .menu_on_left_click = false, .menu = false },
+    }, null);
+    try backend_.update("main", .{
+        .title = "coalesced-title",
+        .update_mask = .{ .icon = false, .tooltip = false, .title = true, .menu_on_left_click = false, .menu = false },
+    }, null);
+
+    // Still un-flushed until `flushEntry` runs.
+    const tip_before = gtk.gtk_status_icon_get_tooltip_text(icon);
+    defer if (tip_before) |p| gtk.g_free(@ptrCast(p));
+    try testing.expect(tip_before != null);
+    try testing.expectEqualStrings("new-tip", std.mem.span(tip_before.?));
+
+    lock.acquire();
+    try testing.expect(entry.dirty.tooltip and entry.dirty.title and !entry.dirty.visible);
+    entry.refs += 1;
+    lock.release();
+    flushEntry(entry);
+
+    lock.acquire();
+    try testing.expect(!entry.syncing);
+    try testing.expect(!entry.dirty.any());
+    lock.release();
+
+    try testing.expectEqual(@as(gtk.gboolean, 0), gtk.gtk_status_icon_get_visible(icon));
+    const tip_after = gtk.gtk_status_icon_get_tooltip_text(icon);
+    defer if (tip_after) |p| gtk.g_free(@ptrCast(p));
+    try testing.expect(tip_after != null);
+    try testing.expectEqualStrings("coalesced-tip", std.mem.span(tip_after.?));
+    try testing.expectEqualStrings("coalesced-title", std.mem.span(gtk.gtk_status_icon_get_title(icon).?));
+
+    // Remove while `syncing == true` defers destruction until `flushEntry` returns.
+    lock.acquire();
+    entry.syncing = true;
+    entry.refs += 1;
+    lock.release();
+    try backend_.remove("main");
+    try testing.expect(statusIconFor("main") == null);
+    lock.acquire();
+    try testing.expect(entry.removed);
+    try testing.expectEqual(@as(usize, 1), entry.refs);
+    lock.release();
+    flushEntry(entry);
 }
