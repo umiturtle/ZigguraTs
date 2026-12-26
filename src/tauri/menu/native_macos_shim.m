@@ -80,10 +80,12 @@ extern void zts_native_free(void *ptr);
 
 @implementation ZtsMenuTarget
 - (void)ztsActivate:(id)sender {
-  if (self.callback == NULL) return;
-  NSInteger tag = [sender tag];
-  if (tag <= 0 || tag > 0xFFFF) return;
-  self.callback(self.context, (uint16_t)tag);
+  @autoreleasepool {
+    if (self.callback == NULL) return;
+    NSInteger tag = [sender tag];
+    if (tag <= 0 || tag > 0xFFFF) return;
+    self.callback(self.context, (uint16_t)tag);
+  }
 }
 @end
 
@@ -145,7 +147,6 @@ static NSString *zts_string(const char *utf8) {
 int zts_menu_init(void) {
   @autoreleasepool {
     [NSApplication sharedApplication];
-    NSApp.activationPolicy = NSApplicationActivationPolicyAccessory;
     return NSApp != nil ? 1 : 0;
   }
 }
@@ -166,23 +167,29 @@ void *zts_menu_new(ZtsMenuActivateFn callback, void *ctx) {
 /// Updates the activation callback (the core re-registers it before every apply).
 void zts_menu_set_activator(void *raw, ZtsMenuActivateFn callback, void *ctx) {
   if (raw == NULL) return;
-  ZtsMenuHandle *handle = (__bridge ZtsMenuHandle *)raw;
-  handle.target.callback = callback;
-  handle.target.context = ctx;
+  @autoreleasepool {
+    ZtsMenuHandle *handle = (__bridge ZtsMenuHandle *)raw;
+    handle.target.callback = callback;
+    handle.target.context = ctx;
+  }
 }
 
 void zts_menu_free(void *raw) {
   if (raw == NULL) return;
-  ZtsMenuHandle *handle = (__bridge_transfer ZtsMenuHandle *)raw;
-  handle.root = nil;
-  handle.target = nil;
+  @autoreleasepool {
+    ZtsMenuHandle *handle = (__bridge_transfer ZtsMenuHandle *)raw;
+    handle.root = nil;
+    handle.target = nil;
+  }
 }
 
 /// The raw `NSMenu *` (tests / hosts that need to attach it themselves).
 void *zts_menu_root(void *raw) {
   if (raw == NULL) return NULL;
-  ZtsMenuHandle *handle = (__bridge ZtsMenuHandle *)raw;
-  return (__bridge void *)handle.root;
+  @autoreleasepool {
+    ZtsMenuHandle *handle = (__bridge ZtsMenuHandle *)raw;
+    return (__bridge void *)handle.root;
+  }
 }
 
 // ---------------------------------------------------------------- build
@@ -191,9 +198,9 @@ void *zts_menu_root(void *raw) {
 int zts_menu_apply(void *raw, const ZtsMenuEntry *entries, size_t count) {
   if (raw == NULL) return -1;
   if (entries == NULL && count > 0) return -1;
-  ZtsMenuHandle *handle = (__bridge ZtsMenuHandle *)raw;
 
   @autoreleasepool {
+    ZtsMenuHandle *handle = (__bridge ZtsMenuHandle *)raw;
     [handle.root removeAllItems];
 
     // `stack[d]` is the menu that depth-`d` entries are appended to.
@@ -269,46 +276,59 @@ int zts_menu_apply(void *raw, const ZtsMenuEntry *entries, size_t count) {
 void zts_menu_set_app(void *raw) {
   if (raw == NULL) return;
   if (!zts_menu_init()) return;
-  ZtsMenuHandle *handle = (__bridge ZtsMenuHandle *)raw;
-  NSApp.mainMenu = handle.root;
+  @autoreleasepool {
+    ZtsMenuHandle *handle = (__bridge ZtsMenuHandle *)raw;
+    NSApp.mainMenu = handle.root;
+  }
 }
 
 /// Installs the menu as `window`'s menu bar (`Menu.setAsWindowMenu`). AppKit shows it while that
 /// window is key — there is no per-window menu bar the way Win32/GTK have one.
 void zts_menu_set_window(void *raw, void *ns_window) {
   if (raw == NULL) return;
-  NSWindow *window = (__bridge NSWindow *)ns_window;
-  if (window == nil) return;
-  ZtsMenuHandle *handle = (__bridge ZtsMenuHandle *)raw;
-  window.menu = handle.root;
+  @autoreleasepool {
+    NSWindow *window = (__bridge NSWindow *)ns_window;
+    if (window == nil) return;
+    ZtsMenuHandle *handle = (__bridge ZtsMenuHandle *)raw;
+    window.menu = handle.root;
+  }
 }
 
-/// Pops the menu up at `(x, y)` in `view` (logical, top-left origin) or at the mouse when
-/// `has_position` is 0. Returns 1 when AppKit actually showed it.
+/// Pops the menu up at `(x, y)` in `ns_view` (accepting either `NSWindow *` or `NSView *`;
+/// logical, top-left origin) or at the mouse when `has_position` is 0. Returns 1 when AppKit
+/// actually showed it.
 int zts_menu_popup(void *raw, void *ns_view, double x, double y, int has_position) {
   if (raw == NULL) return 0;
-  ZtsMenuHandle *handle = (__bridge ZtsMenuHandle *)raw;
-  NSView *view = (__bridge NSView *)ns_view;
-  if (view == nil) {
-    // No view: fall back to the mouse location in the key window.
-    NSWindow *window = NSApp.keyWindow;
-    view = window.contentView;
-    has_position = 0;
-    if (view == nil) return 0;
-  }
+  @autoreleasepool {
+    ZtsMenuHandle *handle = (__bridge ZtsMenuHandle *)raw;
+    id target = (__bridge id)ns_view;
+    NSView *view = nil;
+    if ([target isKindOfClass:[NSWindow class]]) {
+      view = [(NSWindow *)target contentView];
+    } else if ([target isKindOfClass:[NSView class]]) {
+      view = (NSView *)target;
+    }
+    if (view == nil) {
+      // No view: fall back to the mouse location in the key window.
+      NSWindow *window = NSApp.keyWindow;
+      view = window.contentView;
+      has_position = 0;
+      if (view == nil) return 0;
+    }
 
-  NSPoint location;
-  if (has_position) {
-    // `Position` arrives in the same top-left logical space `tauri`'s `LogicalPosition` uses;
-    // AppKit's view coordinates grow upwards.
-    location = NSMakePoint(x, view.bounds.size.height - y);
-  } else {
-    NSPoint screen = [NSEvent mouseLocation];
-    NSRect frame = [view.window convertRectFromScreen:NSMakeRect(screen.x, screen.y, 0, 0)];
-    location = [view convertPoint:frame.origin fromView:nil];
-  }
+    NSPoint location;
+    if (has_position) {
+      // `Position` arrives in the same top-left logical space `tauri`'s `LogicalPosition` uses;
+      // AppKit's view coordinates grow upwards.
+      location = NSMakePoint(x, view.bounds.size.height - y);
+    } else {
+      NSPoint screen = [NSEvent mouseLocation];
+      NSRect frame = [view.window convertRectFromScreen:NSMakeRect(screen.x, screen.y, 0, 0)];
+      location = [view convertPoint:frame.origin fromView:nil];
+    }
 
-  return [handle.root popUpMenuPositioningItem:nil atLocation:location inView:view] ? 1 : 0;
+    return [handle.root popUpMenuPositioningItem:nil atLocation:location inView:view] ? 1 : 0;
+  }
 }
 
 // ---------------------------------------------------------------- windows
@@ -331,17 +351,21 @@ void *zts_menu_window_new(double width, double height) {
 
 void zts_menu_window_free(void *raw) {
   if (raw == NULL) return;
-  NSWindow *window = (__bridge_transfer NSWindow *)raw;
-  [window close];
+  @autoreleasepool {
+    NSWindow *window = (__bridge_transfer NSWindow *)raw;
+    [window close];
+  }
 }
 
 // ---------------------------------------------------------------- introspection
 
 /// `[NSMenu numberOfItems]`.
 size_t zts_menu_item_count(void *raw_menu) {
-  NSMenu *menu = (__bridge NSMenu *)raw_menu;
-  if (menu == nil) return 0;
-  return (size_t)[menu numberOfItems];
+  @autoreleasepool {
+    NSMenu *menu = (__bridge NSMenu *)raw_menu;
+    if (menu == nil) return 0;
+    return (size_t)[menu numberOfItems];
+  }
 }
 
 static NSMenuItem *zts_item_at(void *raw_menu, size_t index) {
@@ -363,71 +387,89 @@ static char *zts_strdup(NSString *s) {
 }
 
 char *zts_menu_item_title(void *raw_menu, size_t index) {
-  return zts_strdup([zts_item_at(raw_menu, index) title]);
+  @autoreleasepool {
+    return zts_strdup([zts_item_at(raw_menu, index) title]);
+  }
 }
 
 char *zts_menu_item_key_equivalent(void *raw_menu, size_t index) {
-  return zts_strdup([zts_item_at(raw_menu, index) keyEquivalent]);
+  @autoreleasepool {
+    return zts_strdup([zts_item_at(raw_menu, index) keyEquivalent]);
+  }
 }
 
 int zts_menu_item_enabled(void *raw_menu, size_t index) {
-  NSMenuItem *item = zts_item_at(raw_menu, index);
-  return item != nil ? ([item isEnabled] ? 1 : 0) : -1;
+  @autoreleasepool {
+    NSMenuItem *item = zts_item_at(raw_menu, index);
+    return item != nil ? ([item isEnabled] ? 1 : 0) : -1;
+  }
 }
 
 int zts_menu_item_state(void *raw_menu, size_t index) {
-  NSMenuItem *item = zts_item_at(raw_menu, index);
-  return item != nil ? (int)[item state] : -1;
+  @autoreleasepool {
+    NSMenuItem *item = zts_item_at(raw_menu, index);
+    return item != nil ? (int)[item state] : -1;
+  }
 }
 
 int zts_menu_item_key_mask(void *raw_menu, size_t index) {
-  NSMenuItem *item = zts_item_at(raw_menu, index);
-  if (item == nil) return -1;
-  NSEventModifierFlags mask = [item keyEquivalentModifierMask];
-  int out = 0;
-  if (mask & NSEventModifierFlagShift) out |= 0x1;
-  if (mask & NSEventModifierFlagControl) out |= 0x2;
-  if (mask & NSEventModifierFlagOption) out |= 0x4;
-  if (mask & NSEventModifierFlagCommand) out |= 0x8;
-  return out;
+  @autoreleasepool {
+    NSMenuItem *item = zts_item_at(raw_menu, index);
+    if (item == nil) return -1;
+    NSEventModifierFlags mask = [item keyEquivalentModifierMask];
+    int out = 0;
+    if (mask & NSEventModifierFlagShift) out |= 0x1;
+    if (mask & NSEventModifierFlagControl) out |= 0x2;
+    if (mask & NSEventModifierFlagOption) out |= 0x4;
+    if (mask & NSEventModifierFlagCommand) out |= 0x8;
+    return out;
+  }
 }
 
 /// `1` when the item has a native selector (predefined role), `0` for a channel-backed item.
 int zts_menu_item_has_role(void *raw_menu, size_t index) {
-  NSMenuItem *item = zts_item_at(raw_menu, index);
-  if (item == nil) return -1;
-  return [item action] == @selector(ztsActivate:) ? 0 : 1;
+  @autoreleasepool {
+    NSMenuItem *item = zts_item_at(raw_menu, index);
+    if (item == nil) return -1;
+    return [item action] == @selector(ztsActivate:) ? 0 : 1;
+  }
 }
 
 int zts_menu_item_tag(void *raw_menu, size_t index) {
-  NSMenuItem *item = zts_item_at(raw_menu, index);
-  return item != nil ? (int)[item tag] : -1;
+  @autoreleasepool {
+    NSMenuItem *item = zts_item_at(raw_menu, index);
+    return item != nil ? (int)[item tag] : -1;
+  }
 }
 
 /// The `NSMenu *` of the submenu at `index` (NULL when the item has none).
 void *zts_menu_submenu_at(void *raw_menu, size_t index) {
-  NSMenuItem *item = zts_item_at(raw_menu, index);
-  if (item == nil) return NULL;
-  return (__bridge void *)[item submenu];
+  @autoreleasepool {
+    NSMenuItem *item = zts_item_at(raw_menu, index);
+    if (item == nil) return NULL;
+    return (__bridge void *)[item submenu];
+  }
 }
 
 /// Performs the item whose `tag == command` (tests, and hosts that route their own shortcuts).
 /// Returns 1 when an item was found and dispatched.
 int zts_menu_fire(void *raw, uint16_t command) {
   if (raw == NULL) return 0;
-  ZtsMenuHandle *handle = (__bridge ZtsMenuHandle *)raw;
+  @autoreleasepool {
+    ZtsMenuHandle *handle = (__bridge ZtsMenuHandle *)raw;
 
-  NSMutableArray<NSMenu *> *queue = [NSMutableArray arrayWithObject:handle.root];
-  while ([queue count] > 0) {
-    NSMenu *menu = [queue objectAtIndex:0];
-    [queue removeObjectAtIndex:0];
-    for (NSMenuItem *item in [menu itemArray]) {
-      if ([item tag] == (NSInteger)command) {
-        NSMenuItem *found = item;
-        return [NSApp sendAction:found.action to:found.target from:found] ? 1 : 0;
+    NSMutableArray<NSMenu *> *queue = [NSMutableArray arrayWithObject:handle.root];
+    while ([queue count] > 0) {
+      NSMenu *menu = [queue objectAtIndex:0];
+      [queue removeObjectAtIndex:0];
+      for (NSMenuItem *item in [menu itemArray]) {
+        if ([item tag] == (NSInteger)command) {
+          NSMenuItem *found = item;
+          return [NSApp sendAction:found.action to:found.target from:found] ? 1 : 0;
+        }
+        if ([item submenu] != nil) [queue addObject:[item submenu]];
       }
-      if ([item submenu] != nil) [queue addObject:[item submenu]];
     }
+    return 0;
   }
-  return 0;
 }

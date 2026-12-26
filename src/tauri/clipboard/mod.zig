@@ -154,8 +154,9 @@ pub const Mock = struct {
     fn writeTextImpl(ctx: ?*anyopaque, text: []const u8) ClipboardError!void {
         const self = asMock(ctx);
         if (self.takeFailure()) |err| return err;
+        const copy = try self.dup(text);
         if (self.text.len > 0) self.allocator.free(self.text);
-        self.text = try self.dup(text);
+        self.text = copy;
     }
 
     fn readHtmlImpl(ctx: ?*anyopaque, allocator: Allocator) ClipboardError![]const u8 {
@@ -167,10 +168,13 @@ pub const Mock = struct {
     fn writeHtmlImpl(ctx: ?*anyopaque, html: []const u8, alt_text: ?[]const u8) ClipboardError!void {
         const self = asMock(ctx);
         if (self.takeFailure()) |err| return err;
+        const html_copy = try self.dup(html);
+        errdefer if (html_copy.len > 0) self.allocator.free(html_copy);
+        const alt_copy = try self.dup(alt_text orelse "");
         if (self.html.len > 0) self.allocator.free(self.html);
-        self.html = try self.dup(html);
         if (self.alt_text.len > 0) self.allocator.free(self.alt_text);
-        self.alt_text = try self.dup(alt_text orelse "");
+        self.html = html_copy;
+        self.alt_text = alt_copy;
     }
 
     fn clearImpl(ctx: ?*anyopaque) ClipboardError!void {
@@ -248,4 +252,30 @@ pub const Commands = struct {
 
 test {
     _ = Commands;
+}
+
+test "clipboard Mock preserves previous values on OOM during writeText and writeHtml" {
+    var fail = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 100 });
+    var mock = Mock.init(fail.allocator());
+    defer mock.deinit();
+
+    try mock.backend().writeText("kept-text");
+    try mock.backend().writeHtml("<b>kept</b>", "kept-alt");
+
+    // Force the next allocation (writeText copy) to fail; old text must remain intact.
+    fail.fail_index = fail.alloc_index;
+    try testing.expectError(error.OutOfMemory, mock.backend().writeText("replacement-text"));
+    try testing.expectEqualStrings("kept-text", mock.text);
+
+    // Force the first allocation inside writeHtml (html_copy) to fail; old html/alt remain intact.
+    fail.fail_index = fail.alloc_index;
+    try testing.expectError(error.OutOfMemory, mock.backend().writeHtml("<i>new</i>", "new-alt"));
+    try testing.expectEqualStrings("<b>kept</b>", mock.html);
+    try testing.expectEqualStrings("kept-alt", mock.alt_text);
+
+    // Force the second allocation inside writeHtml (alt_copy) to fail; html_copy freed, old kept.
+    fail.fail_index = fail.alloc_index + 1;
+    try testing.expectError(error.OutOfMemory, mock.backend().writeHtml("<i>new</i>", "new-alt"));
+    try testing.expectEqualStrings("<b>kept</b>", mock.html);
+    try testing.expectEqualStrings("kept-alt", mock.alt_text);
 }

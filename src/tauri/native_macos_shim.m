@@ -92,10 +92,12 @@ char *zts_native_dialog_run(int mode,
         if (can_create_directories) [panel setCanCreateDirectories:YES];
         if (default_path != NULL && *default_path != '\0') {
           NSString *p = [NSString stringWithUTF8String:default_path];
-          NSString *dir = [p stringByDeletingLastPathComponent];
-          NSString *name = [p lastPathComponent];
-          if ([dir length] > 0) [panel setDirectoryURL:[NSURL fileURLWithPath:dir]];
-          if ([name length] > 0) [panel setNameFieldStringValue:name];
+          if (p != nil) {
+            NSString *dir = [p stringByDeletingLastPathComponent];
+            NSString *name = [p lastPathComponent];
+            if ([dir length] > 0) [panel setDirectoryURL:[NSURL fileURLWithPath:dir]];
+            if ([name length] > 0) [panel setNameFieldStringValue:name];
+          }
         }
         NSModalResponse response = [panel runModal];
         if (response != NSModalResponseOK) {
@@ -103,13 +105,14 @@ char *zts_native_dialog_run(int mode,
           return;
         }
         NSURL *url = [panel URL];
-        if (url == nil) {
+        NSString *path = url != nil ? [url path] : nil;
+        if (path == nil) {
           result = zts_strdup(@"null");
           return;
         }
-        NSMutableArray *paths = [NSMutableArray arrayWithObject:[url path]];
+        NSMutableArray *paths = [NSMutableArray arrayWithObject:path];
         NSData *json = [NSJSONSerialization dataWithJSONObject:paths options:0 error:NULL];
-        result = zts_strdup([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding]);
+        result = zts_strdup(json != nil ? [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding] : nil);
         return;
       }
 
@@ -120,7 +123,8 @@ char *zts_native_dialog_run(int mode,
       [panel setAllowsMultipleSelection:multiple ? YES : NO];
       if (mode == 0 && types != nil) [panel setAllowedContentTypes:types];
       if (default_path != NULL && *default_path != '\0') {
-        [panel setDirectoryURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:default_path]]];
+        NSString *p = [NSString stringWithUTF8String:default_path];
+        if (p != nil) [panel setDirectoryURL:[NSURL fileURLWithPath:p]];
       }
 
       NSModalResponse response = [panel runModal];
@@ -133,7 +137,7 @@ char *zts_native_dialog_run(int mode,
         if ([url path] != nil) [paths addObject:[url path]];
       }
       NSData *json = [NSJSONSerialization dataWithJSONObject:paths options:0 error:NULL];
-      result = zts_strdup([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding]);
+      result = zts_strdup(json != nil ? [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding] : nil);
     }
   };
 
@@ -158,10 +162,10 @@ int zts_native_dialog_message(const char *title,
     @autoreleasepool {
       zts_prepare_app();
       NSAlert *alert = [[NSAlert alloc] init];
-      [alert setMessageText:(title != NULL && *title != '\0')
-                                ? [NSString stringWithUTF8String:title]
-                                : @"Z-Ts"];
-      [alert setInformativeText:(message != NULL ? [NSString stringWithUTF8String:message] : @"")];
+      NSString *title_str = (title != NULL && *title != '\0') ? [NSString stringWithUTF8String:title] : nil;
+      [alert setMessageText:(title_str != nil ? title_str : @"Z-Ts")];
+      NSString *msg_str = (message != NULL) ? [NSString stringWithUTF8String:message] : @"";
+      [alert setInformativeText:(msg_str != nil ? msg_str : @"")];
       switch (kind) {
         case 1:
           [alert setAlertStyle:NSAlertStyleWarning];
@@ -176,6 +180,7 @@ int zts_native_dialog_message(const char *title,
 
       NSMutableArray<NSString *> *titles = [NSMutableArray array];
       NSString *all = (labels != NULL) ? [NSString stringWithUTF8String:labels] : @"Ok";
+      if (all == nil) all = @"Ok";
       for (NSString *label in [all componentsSeparatedByString:@"\n"]) {
         [titles addObject:label];
       }
@@ -205,6 +210,7 @@ int zts_native_clipboard_write_text(const char *text) {
     NSPasteboard *pb = [NSPasteboard generalPasteboard];
     [pb clearContents];
     NSString *s = text != NULL ? [NSString stringWithUTF8String:text] : @"";
+    if (s == nil) return -1;
     return [pb setString:s forType:NSPasteboardTypeString] ? 0 : -1;
   }
 }
@@ -222,10 +228,11 @@ int zts_native_clipboard_write_html(const char *html, const char *alt_text) {
     [pb clearContents];
     if (html != NULL) {
       NSString *markup = [NSString stringWithUTF8String:html];
-      [pb setString:markup forType:NSPasteboardTypeHTML];
+      if (markup != nil) [pb setString:markup forType:NSPasteboardTypeHTML];
     }
     if (alt_text != NULL) {
-      [pb setString:[NSString stringWithUTF8String:alt_text] forType:NSPasteboardTypeString];
+      NSString *alt = [NSString stringWithUTF8String:alt_text];
+      if (alt != nil) [pb setString:alt forType:NSPasteboardTypeString];
     }
     return 0;
   }
@@ -250,6 +257,7 @@ int zts_native_clipboard_write_secret(const char *text) {
     NSPasteboard *pb = [NSPasteboard generalPasteboard];
     [pb clearContents];
     NSString *s = text != NULL ? [NSString stringWithUTF8String:text] : @"";
+    if (s == nil) return -1;
     NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
     [item setString:s forType:NSPasteboardTypeString];
     // Convention honoured by clipboard-history managers (Alfred, Raycast, Maccy, ...).

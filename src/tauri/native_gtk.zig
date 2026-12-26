@@ -192,6 +192,7 @@ pub extern "c" fn gtk_box_pack_start(box: *GtkBox, child: *GtkWidget, expand: gb
 pub extern "c" fn gtk_box_reorder_child(box: *GtkBox, child: *GtkWidget, position: gint) void;
 pub extern "c" fn gtk_accel_group_new() *GtkAccelGroup;
 pub extern "c" fn gtk_window_add_accel_group(window: *GtkWindow, group: *GtkAccelGroup) void;
+pub extern "c" fn gtk_window_remove_accel_group(window: *GtkWindow, group: *GtkAccelGroup) void;
 pub extern "c" fn gtk_accelerator_parse(accelerator: [*:0]const u8, key: ?*guint, mods: ?*c_int) gboolean;
 pub extern "c" fn gtk_widget_add_accelerator(
     widget: *GtkWidget,
@@ -222,6 +223,7 @@ pub extern "c" fn g_signal_connect_data(
     connect_flags: c_int,
 ) c_ulong;
 pub extern "c" fn g_object_ref(obj: *anyopaque) *anyopaque;
+pub extern "c" fn g_object_ref_sink(obj: *anyopaque) *anyopaque;
 pub extern "c" fn g_signal_emit_by_name(instance: *anyopaque, detailed_signal: [*:0]const u8, ...) void;
 pub extern "c" fn g_type_name(gtype: usize) [*:0]const u8;
 pub extern "c" fn g_list_free(list: *GList) void;
@@ -235,8 +237,13 @@ pub extern "c" fn gtk_status_icon_new_from_icon_name(name: [*:0]const u8) ?*GtkS
 pub extern "c" fn gtk_status_icon_new_from_file(filename: [*:0]const u8) ?*GtkStatusIcon;
 pub extern "c" fn gtk_status_icon_set_from_icon_name(icon: *GtkStatusIcon, name: [*:0]const u8) void;
 pub extern "c" fn gtk_status_icon_set_from_file(icon: *GtkStatusIcon, filename: [*:0]const u8) void;
-pub extern "c" fn gtk_status_icon_set_tooltip_text(icon: *GtkStatusIcon, text: [*:0]const u8) void;
+pub extern "c" fn gtk_status_icon_set_from_pixbuf(icon: *GtkStatusIcon, pixbuf: ?*anyopaque) void;
+pub extern "c" fn gtk_status_icon_set_tooltip_text(icon: *GtkStatusIcon, text: ?[*:0]const u8) void;
+/// Returns the status icon tooltip text (`transfer full` — caller frees with `g_free`).
+pub extern "c" fn gtk_status_icon_get_tooltip_text(icon: *GtkStatusIcon) ?[*:0]u8;
 pub extern "c" fn gtk_status_icon_set_title(icon: *GtkStatusIcon, title: [*:0]const u8) void;
+/// Returns the status icon title (`transfer none` — owned by GTK, do not free).
+pub extern "c" fn gtk_status_icon_get_title(icon: *GtkStatusIcon) ?[*:0]const u8;
 pub extern "c" fn gtk_status_icon_set_visible(icon: *GtkStatusIcon, visible: gboolean) void;
 pub extern "c" fn gtk_status_icon_get_visible(icon: *GtkStatusIcon) gboolean;
 
@@ -266,10 +273,20 @@ pub fn toZ(allocator: Allocator, s: []const u8) ![:0]u8 {
 
 /// Copies an owned `gchar*` into `allocator` and releases it with `g_free`.
 pub fn fromGtkAlloc(allocator: Allocator, ptr: [*:0]const u8) ![]u8 {
+    defer g_free(@constCast(ptr));
     const slice = std.mem.span(ptr);
-    const out = try allocator.dupe(u8, slice);
-    g_free(@constCast(ptr));
-    return out;
+    return try allocator.dupe(u8, slice);
+}
+
+test "fromGtkAlloc frees GLib memory even when Zig allocation fails" {
+    const raw = g_strdup("oom-check");
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, fromGtkAlloc(failing.allocator(), raw));
+
+    const ok_raw = g_strdup("hello");
+    const duped = try fromGtkAlloc(std.testing.allocator, ok_raw);
+    defer std.testing.allocator.free(duped);
+    try std.testing.expectEqualStrings("hello", duped);
 }
 
 test "gtk bindings compile without a display" {

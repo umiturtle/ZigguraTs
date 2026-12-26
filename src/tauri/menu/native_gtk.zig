@@ -26,24 +26,26 @@ const cstr = @import("../native_cstr.zig");
 
 const Error = menu.MenuError;
 
-/// Process-lifetime allocations: a menu lives until the process (or the window) goes away, which is
-/// exactly GTK's own lifetime model. `page_allocator` keeps this independent of whichever
-/// allocator the host happened to hand `MenuState`.
-const gpa = std.heap.page_allocator;
+/// Process-lifetime allocations: a menu lives until the process (or the window) goes away.
+const gpa = std.heap.c_allocator;
 
 /// Maximum menu nesting we render. Deeper trees are rejected (an 8-level menu is already absurd).
 pub const max_depth = 8;
 
 const WindowEntry = struct {
+    uid: usize,
     label: []const u8,
     window: *gtk.GtkWidget, // GtkWindow
+    accel_group: *gtk.GtkAccelGroup,
     menu_bar: ?*gtk.GtkWidget = null,
+    window_alive: bool = true,
 };
 
+var lock: cstr.SpinLock = .{};
+var next_uid: usize = 1;
 var windows: std.ArrayListUnmanaged(WindowEntry) = .empty;
 var app_snapshot: ?[]menu.Entry = null;
 var window_snapshots: std.StringHashMapUnmanaged([]menu.Entry) = .empty;
-var accelerator_group: ?*gtk.GtkAccelGroup = null;
 var activator: menu.Activator = .{};
 /// The menu currently popped up (kept so tests — and `resetForTesting` — can dismiss it).
 var last_popup: ?*gtk.GtkWidget = null;
@@ -74,8 +76,6 @@ fn cloneEntries(entries: []const menu.Entry) Error![]menu.Entry {
         out[i] = entry;
         out[i].id = gpa.dupe(u8, entry.id) catch return error.OutOfMemory;
         out[i].text = gpa.dupe(u8, entry.text) catch return error.OutOfMemory;
-        // `AboutMetadata` carries strings owned by the core node; nothing on GTK reads them and
-        // keeping the pointers would dangle once the node goes away.
         if (entry.predefined) |p| switch (p) {
             .About => out[i].predefined = .{ .About = null },
             else => {},
@@ -97,12 +97,30 @@ fn typeNameOf(widget: *gtk.GtkWidget) []const u8 {
 
 fn onActivate(_: *gtk.GtkMenuItem, user_data: ?*anyopaque) callconv(.c) void {
     const id: [*:0]const u8 = @ptrCast(user_data orelse return);
-    activator.call(activator.ctx, std.mem.span(id));
+    lock.acquire();
+    const act = activator;
+    lock.release();
+    act.call(act.ctx, std.mem.span(id));
 }
 
 fn onToggled(_: *gtk.GtkCheckMenuItem, user_data: ?*anyopaque) callconv(.c) void {
     const id: [*:0]const u8 = @ptrCast(user_data orelse return);
-    activator.call(activator.ctx, std.mem.span(id));
+    lock.acquire();
+    const act = activator;
+    lock.release();
+    act.call(act.ctx, std.mem.span(id));
+}
+
+fn onWindowDestroy(_: *gtk.GtkWidget, user_data: ?*anyopaque) callconv(.c) void {
+    const uid = @intFromPtr(user_data);
+    lock.acquire();
+    defer lock.release();
+    for (windows.items) |*entry| {
+        if (entry.uid != uid) continue;
+        entry.window_alive = false;
+        entry.menu_bar = null;
+        return;
+    }
 }
 
 /// `GClosureNotify`: releases the copied `MenuId` together with the widget.
@@ -148,13 +166,12 @@ fn withZ(s: []const u8) Error![:0]u8 {
     return cstr.allocZ(gpa, s) catch error.OutOfMemory;
 }
 
-/// Fills `shells` from a flattened snapshot. Mirrors `menu.flatten` exactly: a `.submenu` opens
-/// `depth + 1`, every other entry is a leaf in the shell of its own depth.
-fn fill(shells: *[max_depth + 1]?*gtk.GtkWidget, entries: []const menu.Entry, group: *gtk.GtkAccelGroup) Error!void {
+/// Fills `shells` from a flattened snapshot. Passing `null` for `group` skips accelerator binding
+/// so context/tray menus never pollute a window's accel group.
+fn fill(shells: *[max_depth + 1]?*gtk.GtkWidget, entries: []const menu.Entry, group: ?*gtk.GtkAccelGroup) Error!void {
     for (entries) |entry| {
         if (entry.depth > max_depth) return error.InvalidMenuDepth;
         const depth: usize = entry.depth;
-        // `depth` must not skip a level: only a `.submenu` opens one.
         const shell = shells[depth] orelse return error.InvalidMenuDepth;
 
         const widget: *gtk.GtkWidget = switch (entry.kind) {
@@ -184,7 +201,9 @@ fn fill(shells: *[max_depth + 1]?*gtk.GtkWidget, entries: []const menu.Entry, gr
             },
         };
 
-        if (entry.accelerator) |acc| applyAccelerator(widget, acc, group);
+        if (entry.accelerator) |acc| {
+            if (group) |accel_group| applyAccelerator(widget, acc, accel_group);
+        }
         if (!entry.enabled) gtk.gtk_widget_set_sensitive(widget, 0);
         gtk.gtk_menu_shell_append(@ptrCast(shell), widget);
 
@@ -199,7 +218,11 @@ fn fill(shells: *[max_depth + 1]?*gtk.GtkWidget, entries: []const menu.Entry, gr
 pub fn buildMenuBar(entries: []const menu.Entry, group: *gtk.GtkAccelGroup) Error!*gtk.GtkWidget {
     const bar = gtk.gtk_menu_bar_new();
     var ok = false;
-    defer if (!ok) gtk.gtk_widget_destroy(bar);
+    defer if (!ok) {
+        _ = gtk.g_object_ref_sink(@ptrCast(bar));
+        gtk.gtk_widget_destroy(bar);
+        gtk.g_object_unref(@ptrCast(bar));
+    };
     var shells: [max_depth + 1]?*gtk.GtkWidget = @splat(null);
     shells[0] = bar;
     try fill(&shells, entries, group);
@@ -209,32 +232,40 @@ pub fn buildMenuBar(entries: []const menu.Entry, group: *gtk.GtkAccelGroup) Erro
 }
 
 /// Builds a `GtkMenu` (a context menu / a tray menu) from the same flattened snapshot.
+/// The floating reference is sunk immediately; release the returned menu with `destroyContextMenu`.
 pub fn buildContextMenu(entries: []const menu.Entry) Error!*gtk.GtkWidget {
     const popup_menu = gtk.gtk_menu_new();
+    _ = gtk.g_object_ref_sink(@ptrCast(popup_menu));
     var ok = false;
-    defer if (!ok) gtk.gtk_widget_destroy(popup_menu);
+    defer if (!ok) destroyContextMenu(popup_menu);
     var shells: [max_depth + 1]?*gtk.GtkWidget = @splat(null);
     shells[0] = popup_menu;
-    try fill(&shells, entries, ensureAccelGroup());
+    try fill(&shells, entries, null);
     gtk.gtk_widget_show_all(popup_menu);
     ok = true;
     return popup_menu;
+}
+
+/// Destroys a popup menu returned by `buildContextMenu` and releases its owned reference.
+pub fn destroyContextMenu(popup_menu: *gtk.GtkWidget) void {
+    gtk.gtk_widget_destroy(popup_menu);
+    gtk.g_object_unref(@ptrCast(popup_menu));
 }
 
 // ============================================================================
 // Window attachment
 // ============================================================================
 
-fn ensureAccelGroup() *gtk.GtkAccelGroup {
-    if (accelerator_group) |group| return group;
-    const group = gtk.gtk_accel_group_new();
-    accelerator_group = group;
-    return group;
-}
-
-fn findWindow(label: []const u8) ?*WindowEntry {
+fn findWindowLocked(label: []const u8) ?*WindowEntry {
     for (windows.items) |*entry| {
         if (std.mem.eql(u8, entry.label, label)) return entry;
+    }
+    return null;
+}
+
+fn findWindowByUidLocked(uid: usize) ?*WindowEntry {
+    for (windows.items) |*entry| {
+        if (entry.uid == uid) return entry;
     }
     return null;
 }
@@ -244,7 +275,6 @@ fn attach(window: *gtk.GtkWidget, bar: *gtk.GtkWidget, old: ?*gtk.GtkWidget) Err
     if (old) |widget| gtk.gtk_widget_destroy(widget);
 
     const child = gtk.gtk_bin_get_child(@ptrCast(window)) orelse {
-        // An empty window: the menu bar becomes its only child (the documented fallback).
         gtk.gtk_container_add(@ptrCast(window), bar);
         gtk.gtk_widget_show_all(bar);
         return;
@@ -255,11 +285,37 @@ fn attach(window: *gtk.GtkWidget, bar: *gtk.GtkWidget, old: ?*gtk.GtkWidget) Err
     gtk.gtk_widget_show_all(bar);
 }
 
-fn applyTo(entry: *WindowEntry, entries: []const menu.Entry) Error!void {
-    const bar = try buildMenuBar(entries, ensureAccelGroup());
-    errdefer gtk.gtk_widget_destroy(bar);
-    try attach(entry.window, bar, entry.menu_bar);
-    entry.menu_bar = bar;
+fn applyToLabel(label: []const u8, entries: []const menu.Entry) Error!void {
+    lock.acquire();
+    const found = findWindowLocked(label) orelse {
+        lock.release();
+        return;
+    };
+    if (!found.window_alive) {
+        lock.release();
+        return;
+    }
+    const uid = found.uid;
+    const window = found.window;
+    const old_bar = found.menu_bar;
+    const group = found.accel_group;
+    _ = gtk.g_object_ref(@ptrCast(group));
+    lock.release();
+    defer gtk.g_object_unref(@ptrCast(group));
+
+    const bar = try buildMenuBar(entries, group);
+    errdefer {
+        _ = gtk.g_object_ref_sink(@ptrCast(bar));
+        gtk.gtk_widget_destroy(bar);
+        gtk.g_object_unref(@ptrCast(bar));
+    }
+    try attach(window, bar, old_bar);
+
+    lock.acquire();
+    if (findWindowByUidLocked(uid)) |live| {
+        if (live.window_alive) live.menu_bar = bar;
+    }
+    lock.release();
 }
 
 /// Registers a toplevel window so menus can be packed into it (applies any menu already set).
@@ -269,31 +325,87 @@ fn applyTo(entry: *WindowEntry, entries: []const menu.Entry) Error!void {
 pub fn registerWindow(label: []const u8, native: ?*anyopaque) Error!void {
     const window: *gtk.GtkWidget = @ptrCast(@alignCast(native orelse return error.Unsupported));
     if (!gtk.ensureInit()) return error.Unavailable;
-    if (findWindow(label) != null) return; // idempotent
-    const owned = gpa.dupe(u8, label) catch return error.OutOfMemory;
-    errdefer gpa.free(owned);
-    gtk.gtk_window_add_accel_group(@ptrCast(window), ensureAccelGroup());
-    windows.append(gpa, .{ .label = owned, .window = window }) catch return error.OutOfMemory;
 
-    const entry = findWindow(label).?;
-    if (window_snapshots.get(label)) |entries| {
-        try applyTo(entry, entries);
-    } else if (app_snapshot) |entries| {
-        try applyTo(entry, entries);
+    lock.acquire();
+    if (findWindowLocked(label) != null) {
+        lock.release();
+        return;
+    }
+    const uid = next_uid;
+    next_uid += 1;
+    lock.release();
+
+    var inserted = false;
+    const owned = gpa.dupe(u8, label) catch return error.OutOfMemory;
+    errdefer if (!inserted) gpa.free(owned);
+    const group = gtk.gtk_accel_group_new();
+    var group_owned = true;
+    errdefer if (group_owned) {
+        gtk.gtk_window_remove_accel_group(@ptrCast(window), group);
+        gtk.g_object_unref(@ptrCast(group));
+    };
+    gtk.gtk_window_add_accel_group(@ptrCast(window), group);
+    _ = gtk.g_signal_connect_data(@ptrCast(window), "destroy", @ptrCast(&onWindowDestroy), @ptrFromInt(uid), null, 0);
+
+    var snap_copy: ?[]menu.Entry = null;
+    lock.acquire();
+    if (findWindowLocked(label) != null) {
+        lock.release();
+        gtk.gtk_window_remove_accel_group(@ptrCast(window), group);
+        gtk.g_object_unref(@ptrCast(group));
+        group_owned = false;
+        gpa.free(owned);
+        return;
+    }
+    windows.append(gpa, .{
+        .uid = uid,
+        .label = owned,
+        .window = window,
+        .accel_group = group,
+    }) catch {
+        lock.release();
+        return error.OutOfMemory;
+    };
+    inserted = true;
+    group_owned = false;
+    if (window_snapshots.get(label) orelse app_snapshot) |entries| {
+        snap_copy = cloneEntries(entries) catch |err| {
+            lock.release();
+            return err;
+        };
+    }
+    lock.release();
+
+    if (snap_copy) |entries| {
+        defer freeEntries(entries);
+        try applyToLabel(label, entries);
     }
 }
 
 /// Removes a window from the registry (the window and its menu bar belong to the host).
 pub fn unregisterWindow(label: []const u8) void {
+    var removed: ?WindowEntry = null;
+    var removed_snap: ?std.StringHashMapUnmanaged([]menu.Entry).KV = null;
+
+    lock.acquire();
     for (windows.items, 0..) |entry, i| {
         if (!std.mem.eql(u8, entry.label, label)) continue;
-        gpa.free(entry.label);
-        _ = windows.orderedRemove(i);
-        if (window_snapshots.fetchRemove(label)) |kv| {
-            gpa.free(kv.key);
-            freeEntries(kv.value);
+        removed = windows.orderedRemove(i);
+        break;
+    }
+    removed_snap = window_snapshots.fetchRemove(label);
+    lock.release();
+
+    if (removed) |entry| {
+        if (entry.window_alive) {
+            gtk.gtk_window_remove_accel_group(@ptrCast(entry.window), entry.accel_group);
         }
-        return;
+        gtk.g_object_unref(@ptrCast(entry.accel_group));
+        gpa.free(entry.label);
+    }
+    if (removed_snap) |kv| {
+        gpa.free(kv.key);
+        freeEntries(kv.value);
     }
 }
 
@@ -304,13 +416,59 @@ pub fn unregisterWindow(label: []const u8) void {
 fn applyApp(_: ?*anyopaque, snapshot: menu.Snapshot) Error!void {
     if (!gtk.ensureInit()) return error.Unavailable;
     const stored = try cloneEntries(snapshot.entries);
-    errdefer freeEntries(stored);
-    for (windows.items) |*entry| {
-        if (window_snapshots.get(entry.label) != null) continue; // window menu wins
-        try applyTo(entry, stored);
+    var stored_owned = true;
+    errdefer if (stored_owned) freeEntries(stored);
+
+    const Target = struct {
+        uid: usize,
+        window: *gtk.GtkWidget,
+        old_bar: ?*gtk.GtkWidget,
+        accel_group: *gtk.GtkAccelGroup,
+    };
+    var targets: std.ArrayListUnmanaged(Target) = .empty;
+    defer {
+        for (targets.items) |t| gtk.g_object_unref(@ptrCast(t.accel_group));
+        targets.deinit(gpa);
     }
-    if (app_snapshot) |old| freeEntries(old);
+
+    lock.acquire();
+    for (windows.items) |entry| {
+        if (window_snapshots.get(entry.label) != null or !entry.window_alive) continue;
+        _ = gtk.g_object_ref(@ptrCast(entry.accel_group));
+        targets.append(gpa, .{
+            .uid = entry.uid,
+            .window = entry.window,
+            .old_bar = entry.menu_bar,
+            .accel_group = entry.accel_group,
+        }) catch {
+            gtk.g_object_unref(@ptrCast(entry.accel_group));
+            lock.release();
+            return error.OutOfMemory;
+        };
+    }
+    lock.release();
+
+    for (targets.items) |target| {
+        const bar = try buildMenuBar(stored, target.accel_group);
+        errdefer {
+            _ = gtk.g_object_ref_sink(@ptrCast(bar));
+            gtk.gtk_widget_destroy(bar);
+            gtk.g_object_unref(@ptrCast(bar));
+        }
+        try attach(target.window, bar, target.old_bar);
+        lock.acquire();
+        if (findWindowByUidLocked(target.uid)) |live| {
+            if (live.window_alive) live.menu_bar = bar;
+        }
+        lock.release();
+    }
+
+    lock.acquire();
+    const old_app = app_snapshot;
     app_snapshot = stored;
+    stored_owned = false;
+    lock.release();
+    if (old_app) |old| freeEntries(old);
 }
 
 fn applyWindow(_: ?*anyopaque, window: ?[]const u8, snapshot: menu.Snapshot) Error!void {
@@ -318,33 +476,71 @@ fn applyWindow(_: ?*anyopaque, window: ?[]const u8, snapshot: menu.Snapshot) Err
     const label = window orelse return applyApp(null, snapshot);
 
     const stored = try cloneEntries(snapshot.entries);
-    errdefer freeEntries(stored);
-    const key = gpa.dupe(u8, label) catch return error.OutOfMemory;
-    errdefer gpa.free(key);
-    if (window_snapshots.fetchRemove(label)) |kv| {
-        gpa.free(kv.key);
-        freeEntries(kv.value);
+    var stored_owned = true;
+    errdefer if (stored_owned) freeEntries(stored);
+
+    var old_entries: ?[]menu.Entry = null;
+    lock.acquire();
+    if (window_snapshots.getPtr(label)) |val_ptr| {
+        old_entries = val_ptr.*;
+        val_ptr.* = stored;
+        stored_owned = false;
+        lock.release();
+    } else {
+        lock.release();
+        const key = gpa.dupe(u8, label) catch return error.OutOfMemory;
+        errdefer gpa.free(key);
+        lock.acquire();
+        const gop = window_snapshots.getOrPut(gpa, key) catch {
+            lock.release();
+            return error.OutOfMemory;
+        };
+        if (gop.found_existing) {
+            old_entries = gop.value_ptr.*;
+            gop.value_ptr.* = stored;
+            stored_owned = false;
+            lock.release();
+            gpa.free(key);
+        } else {
+            gop.value_ptr.* = stored;
+            stored_owned = false;
+            lock.release();
+        }
     }
-    window_snapshots.put(gpa, key, stored) catch return error.OutOfMemory;
-    // Windows created later replay this snapshot in `registerWindow`.
-    if (findWindow(label)) |entry| try applyTo(entry, stored);
+    if (old_entries) |old| freeEntries(old);
+
+    try applyToLabel(label, snapshot.entries);
 }
 
 fn popup(_: ?*anyopaque, window: ?[]const u8, snapshot: menu.Snapshot, at: ?menu.Position) Error!void {
     if (!gtk.ensureInit()) return error.Unavailable;
 
     const popup_menu = try buildContextMenu(snapshot.entries);
-    if (last_popup) |old| {
-        gtk.gtk_menu_popdown(@ptrCast(old));
-        gtk.gtk_widget_destroy(old);
-    }
+
+    lock.acquire();
+    const old_popup = last_popup;
     last_popup = popup_menu;
+    var target_window: ?*gtk.GtkWidget = null;
+    if (at) |position| {
+        if (position.logical) {
+            if (window) |label| {
+                if (findWindowLocked(label)) |entry| {
+                    if (entry.window_alive) target_window = entry.window;
+                }
+            }
+        }
+    }
+    lock.release();
+
+    if (old_popup) |old| {
+        gtk.gtk_menu_popdown(@ptrCast(old));
+        destroyContextMenu(old);
+    }
 
     if (at) |position| {
         if (position.logical) {
-            const target = if (window) |label| findWindow(label) else null;
-            if (target) |entry| {
-                if (gtk.gtk_widget_get_window(entry.window)) |gdk_window| {
+            if (target_window) |tw| {
+                if (gtk.gtk_widget_get_window(tw)) |gdk_window| {
                     const rect = gtk.GdkRectangle{
                         .x = @intFromFloat(@round(position.x)),
                         .y = @intFromFloat(@round(position.y)),
@@ -370,14 +566,20 @@ fn popup(_: ?*anyopaque, window: ?[]const u8, snapshot: menu.Snapshot, at: ?menu
 /// Dismisses the context menu opened by `plugin:menu|popup` (a popup holds a GTK grab, so a test
 /// must close it before the next fixture runs).
 pub fn popdown() void {
-    const popup_menu = last_popup orelse return;
+    lock.acquire();
+    const popup_menu = last_popup;
     last_popup = null;
-    gtk.gtk_menu_popdown(@ptrCast(popup_menu));
-    gtk.gtk_widget_destroy(popup_menu);
+    lock.release();
+    if (popup_menu) |pm| {
+        gtk.gtk_menu_popdown(@ptrCast(pm));
+        destroyContextMenu(pm);
+    }
 }
 
 fn setActivatorImpl(_: ?*anyopaque, next: menu.Activator) void {
+    lock.acquire();
     activator = next;
+    lock.release();
 }
 
 const vtable = menu.Backend.VTable{
@@ -398,26 +600,49 @@ pub fn backend() menu.Backend {
 
 /// The menu bar currently packed into `label`, if any (tests, and hosts that want to style it).
 pub fn menuBarFor(label: []const u8) ?*gtk.GtkWidget {
-    const entry = findWindow(label) orelse return null;
+    lock.acquire();
+    defer lock.release();
+    const entry = findWindowLocked(label) orelse return null;
     return entry.menu_bar;
+}
+
+/// The `GtkAccelGroup` bound to `label`, if registered (tests).
+pub fn accelGroupFor(label: []const u8) ?*gtk.GtkAccelGroup {
+    lock.acquire();
+    defer lock.release();
+    const entry = findWindowLocked(label) orelse return null;
+    return entry.accel_group;
 }
 
 /// Clears the process-global registry (tests keep the fixtures isolated).
 pub fn resetForTesting() void {
-    for (windows.items) |entry| gpa.free(entry.label);
-    windows.clearRetainingCapacity();
-    if (app_snapshot) |old| freeEntries(old);
+    popdown();
+    lock.acquire();
+    var old_windows = windows;
+    windows = .empty;
+    const old_app = app_snapshot;
     app_snapshot = null;
-    var it = window_snapshots.iterator();
+    var old_map = window_snapshots;
+    window_snapshots = .empty;
+    activator = .{};
+    next_uid = 1;
+    lock.release();
+
+    for (old_windows.items) |entry| {
+        if (entry.window_alive) {
+            gtk.gtk_window_remove_accel_group(@ptrCast(entry.window), entry.accel_group);
+        }
+        gtk.g_object_unref(@ptrCast(entry.accel_group));
+        gpa.free(entry.label);
+    }
+    old_windows.deinit(gpa);
+    if (old_app) |old| freeEntries(old);
+    var it = old_map.iterator();
     while (it.next()) |kv| {
         gpa.free(kv.key_ptr.*);
         freeEntries(kv.value_ptr.*);
     }
-    window_snapshots.clearRetainingCapacity();
-    activator = .{};
-    popdown();
-    if (accelerator_group) |group| gtk.g_object_unref(@ptrCast(group));
-    accelerator_group = null;
+    old_map.deinit(gpa);
 }
 
 // ============================================================================
@@ -556,4 +781,29 @@ test "gtk menu rejects a snapshot whose depth skips a level" {
         .{ .kind = .item, .id = "deep", .text = "Deep", .depth = 1 },
     };
     try testing.expectError(error.InvalidMenuDepth, backend().applyAppMenu(.{ .entries = &entries }));
+}
+
+test "gtk menu gives each window a distinct accel group and destroys floating context menus safely" {
+    if (!gtk.ensureInit()) return error.SkipZigTest;
+    resetForTesting();
+    defer resetForTesting();
+
+    const w1 = testWindow() orelse return error.SkipZigTest;
+    defer gtk.gtk_widget_destroy(w1);
+    const w2 = testWindow() orelse return error.SkipZigTest;
+    defer gtk.gtk_widget_destroy(w2);
+
+    try registerWindow("w1", w1);
+    try registerWindow("w2", w2);
+    const g1 = accelGroupFor("w1") orelse return error.NotAttached;
+    const g2 = accelGroupFor("w2") orelse return error.NotAttached;
+    try testing.expect(g1 != g2);
+
+    const entries = [_]menu.Entry{
+        .{ .kind = .item, .id = "open", .text = "_Open", .depth = 0, .accelerator = menu.Accelerator.parse("CmdOrCtrl+O") catch unreachable },
+    };
+    const ctx_menu = try buildContextMenu(&entries);
+    try testing.expectEqual(gtk.MenuItemInfo.Kind.menu, gtk.widgetKind(ctx_menu));
+    destroyContextMenu(ctx_menu);
+    // Windows destroy in LIFO defer before `resetForTesting()` runs, verifying `onWindowDestroy`.
 }

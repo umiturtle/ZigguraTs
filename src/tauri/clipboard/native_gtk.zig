@@ -12,18 +12,16 @@ const gtk = @import("../native_gtk.zig");
 
 const Error = clipboard.ClipboardError;
 
-/// Selection payload kept alive while GTK owns the clipboard (single clipboard per process).
-var owned_html: ?[]u8 = null;
-var owned_alt: ?[]u8 = null;
-/// Backing allocator for the selection payload that GTK keeps borrowing.
-const owned_alloc = std.heap.c_allocator;
+/// Heap payload passed as `user_data` to `gtk_clipboard_set_with_data` and freed in `clearFunc`.
+const HtmlPayload = struct {
+    html: []u8,
+    alt: []u8,
+};
 
-fn releaseOwned() void {
-    if (owned_html) |h| owned_alloc.free(h);
-    if (owned_alt) |a| owned_alloc.free(a);
-    owned_html = null;
-    owned_alt = null;
-}
+/// Backing allocator for the selection payload that GTK owns until `clearFunc`.
+const owned_alloc = std.heap.c_allocator;
+/// Live HTML payload count for leak verification in tests.
+var live_html_payloads: std.atomic.Value(usize) = .init(0);
 
 fn readTextImpl(_: ?*anyopaque, allocator: Allocator) Error![]const u8 {
     if (!gtk.ensureInit()) return error.Unavailable;
@@ -36,7 +34,6 @@ fn setPlainText(text: []const u8, persist: bool) Error!void {
     const text_z = gtk.toZ(owned_alloc, text) catch return error.OutOfMemory;
     defer owned_alloc.free(text_z);
 
-    releaseOwned();
     gtk.gtk_clipboard_set_text(gtk.clipboard(), text_z.ptr, @intCast(text.len));
     // `gtk_clipboard_store` asks the clipboard manager to keep the contents after this process
     // exits. That is right for ordinary text and exactly wrong for `write_secret`.
@@ -60,13 +57,13 @@ fn readHtmlImpl(_: ?*anyopaque, allocator: Allocator) Error![]const u8 {
     return allocator.dupe(u8, ptr[0..@intCast(len)]) catch error.OutOfMemory;
 }
 
-fn getFunc(_: *gtk.GtkClipboard, selection: *gtk.GtkSelectionData, info: c_uint, _: ?*anyopaque) callconv(.c) void {
-    const payload: ?[]const u8 = switch (info) {
-        0 => owned_html,
-        1 => owned_alt,
-        else => null,
+fn getFunc(_: *gtk.GtkClipboard, selection: *gtk.GtkSelectionData, info: c_uint, user_data: ?*anyopaque) callconv(.c) void {
+    const payload: *const HtmlPayload = @ptrCast(@alignCast(user_data orelse return));
+    const bytes: []const u8 = switch (info) {
+        0 => payload.html,
+        1 => payload.alt,
+        else => return,
     };
-    const bytes = payload orelse return;
     const type_atom = switch (info) {
         0 => gtk.gdk_atom_intern_static_string("text/html"),
         else => gtk.gdk_atom_intern_static_string("text/plain;charset=utf-8"),
@@ -74,22 +71,33 @@ fn getFunc(_: *gtk.GtkClipboard, selection: *gtk.GtkSelectionData, info: c_uint,
     _ = gtk.gtk_selection_data_set(selection, type_atom, 8, bytes.ptr, @intCast(bytes.len));
 }
 
-fn clearFunc(_: *gtk.GtkClipboard, _: ?*anyopaque) callconv(.c) void {}
+fn clearFunc(_: *gtk.GtkClipboard, user_data: ?*anyopaque) callconv(.c) void {
+    const payload: *HtmlPayload = @ptrCast(@alignCast(user_data orelse return));
+    owned_alloc.free(payload.html);
+    owned_alloc.free(payload.alt);
+    owned_alloc.destroy(payload);
+    _ = live_html_payloads.fetchSub(1, .acq_rel);
+}
 
 fn writeHtmlImpl(_: ?*anyopaque, html: []const u8, alt_text: ?[]const u8) Error!void {
     if (!gtk.ensureInit()) return error.Unavailable;
 
-    const alloc = owned_alloc;
-    releaseOwned();
-    owned_html = alloc.dupe(u8, html) catch return error.OutOfMemory;
-    errdefer releaseOwned();
-    owned_alt = alloc.dupe(u8, alt_text orelse "") catch return error.OutOfMemory;
+    const payload = owned_alloc.create(HtmlPayload) catch return error.OutOfMemory;
+    errdefer owned_alloc.destroy(payload);
+    const html_copy = owned_alloc.dupe(u8, html) catch return error.OutOfMemory;
+    errdefer owned_alloc.free(html_copy);
+    const alt_copy = owned_alloc.dupe(u8, alt_text orelse "") catch return error.OutOfMemory;
+    errdefer owned_alloc.free(alt_copy);
+    payload.* = .{ .html = html_copy, .alt = alt_copy };
 
     var targets = [2]gtk.GtkTargetEntry{
         .{ .target = @constCast("text/html"), .flags = 0, .info = 0 },
         .{ .target = @constCast("text/plain;charset=utf-8"), .flags = 0, .info = 1 },
     };
-    if (gtk.gtk_clipboard_set_with_data(gtk.clipboard(), &targets, targets.len, getFunc, clearFunc, null) == 0) {
+    _ = live_html_payloads.fetchAdd(1, .monotonic);
+    if (gtk.gtk_clipboard_set_with_data(gtk.clipboard(), &targets, targets.len, getFunc, clearFunc, payload) == 0) {
+        // GTK does not invoke `clear_func` when `gtk_clipboard_set_with_data` returns FALSE.
+        _ = live_html_payloads.fetchSub(1, .acq_rel);
         return error.Failed;
     }
     gtk.gtk_clipboard_store(gtk.clipboard());
@@ -97,7 +105,6 @@ fn writeHtmlImpl(_: ?*anyopaque, html: []const u8, alt_text: ?[]const u8) Error!
 
 fn clearImpl(_: ?*anyopaque) Error!void {
     if (!gtk.ensureInit()) return error.Unavailable;
-    releaseOwned();
     gtk.gtk_clipboard_clear(gtk.clipboard());
     gtk.gtk_clipboard_store(gtk.clipboard());
 }
@@ -138,4 +145,20 @@ test "gtk clipboard round-trips text when a display is available" {
     try std.testing.expectEqualStrings("<b>bold</b>", html);
 
     try backend().clear();
+}
+
+test "gtk clipboard releases HtmlPayload on overwrite and clear" {
+    if (!gtk.ensureInit()) return error.SkipZigTest;
+
+    try backend().clear();
+    try std.testing.expectEqual(@as(usize, 0), live_html_payloads.load(.acquire));
+
+    try backend().writeHtml("<p>one</p>", "one");
+    try std.testing.expectEqual(@as(usize, 1), live_html_payloads.load(.acquire));
+
+    try backend().writeHtml("<p>two</p>", "two");
+    try std.testing.expectEqual(@as(usize, 1), live_html_payloads.load(.acquire));
+
+    try backend().clear();
+    try std.testing.expectEqual(@as(usize, 0), live_html_payloads.load(.acquire));
 }

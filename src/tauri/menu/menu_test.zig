@@ -347,3 +347,392 @@ test "menu stub backend fails closed when no native toolkit is compiled in" {
     try testing.expectError(error.Unavailable, state.backend.applyAppMenu(.{ .entries = entries }));
     try testing.expectError(error.Unavailable, state.backend.popup(null, .{ .entries = entries }, null));
 }
+
+test "repeated set_text and set_icon replace owned buffers without leaking or dangling on scratch reset" {
+    var f = try Fixture.create();
+    defer f.destroy();
+
+    const item = try f.create_("{\"kind\":\"MenuItem\",\"options\":{\"text\":\"initial\",\"icon\":\"/tmp/a.png\"}}");
+    defer testing.allocator.free(item.id);
+    const node = f.state.lookup(item.rid, .MenuItem).?;
+
+    // Reset the RPC arena after every call and verify the node kept independent heap copies.
+    const labels = [_][]const u8{ "first", "second", "third", "final-label" };
+    const icons = [_][]const u8{ "/tmp/1.png", "/tmp/2.png", "/tmp/3.png", "/tmp/final.png" };
+    for (labels, icons) |label, icon_path| {
+        const text_payload = try json("{{\"rid\":{d},\"kind\":\"MenuItem\",\"text\":\"{s}\"}}", .{ item.rid, label });
+        defer testing.allocator.free(text_payload);
+        try f.ok("plugin:menu|set_text", text_payload);
+
+        const icon_payload = try json("{{\"rid\":{d},\"kind\":\"MenuItem\",\"icon\":\"{s}\"}}", .{ item.rid, icon_path });
+        defer testing.allocator.free(icon_payload);
+        try f.ok("plugin:menu|set_icon", icon_payload);
+
+        _ = f.arena.reset(.free_all);
+        try testing.expectEqualStrings(label, node.text);
+        try testing.expectEqualStrings(icon_path, node.icon.?.image.path);
+    }
+
+    // Clearing the icon frees its buffer cleanly.
+    const clear_payload = try json("{{\"rid\":{d},\"kind\":\"MenuItem\",\"icon\":null}}", .{item.rid});
+    defer testing.allocator.free(clear_payload);
+    try f.ok("plugin:menu|set_icon", clear_payload);
+    try testing.expect(node.icon == null);
+    try testing.expect(node.icon_buf == null);
+}
+
+test "duplicate explicit menu id replaces channel key without leaking" {
+    var f = try Fixture.create();
+    defer f.destroy();
+
+    const first = try f.create_("{\"kind\":\"MenuItem\",\"options\":{\"text\":\"One\",\"id\":\"dup\"},\"handler\":\"__CHANNEL__:101\"}");
+    defer testing.allocator.free(first.id);
+    const second = try f.create_("{\"kind\":\"MenuItem\",\"options\":{\"text\":\"Two\",\"id\":\"dup\"},\"handler\":\"__CHANNEL__:202\"}");
+    defer testing.allocator.free(second.id);
+
+    const root = try f.create_("{\"kind\":\"Menu\"}");
+    defer testing.allocator.free(root.id);
+    const set_as = try json("{{\"rid\":{d}}}", .{root.rid});
+    defer testing.allocator.free(set_as);
+    try f.ok("plugin:menu|set_as_app_menu", set_as);
+
+    f.mock.click("dup");
+    try testing.expectEqual(@as(usize, 1), f.host.eval_log.items.len);
+    try testing.expect(std.mem.indexOf(u8, f.host.eval_log.items[0], "runCallback(202,") != null);
+}
+
+test "scoped refresh skips detached menus, unrelated windows, and notifies tray observer with root_rid" {
+    var f = try Fixture.create();
+    defer f.destroy();
+
+    const Observer = struct {
+        count: usize = 0,
+        last_rid: u53 = 0,
+
+        fn onMutate(ctx: ?*anyopaque, _: Allocator, root_rid: u53) menu.MenuError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.count += 1;
+            self.last_rid = root_rid;
+        }
+    };
+    var obs: Observer = .{};
+    f.state.setTrayObserver(.{ .ctx = &obs, .call = Observer.onMutate });
+    defer f.state.clearTrayObserver(&obs);
+
+    const app_item = try f.create_("{\"kind\":\"MenuItem\",\"options\":{\"text\":\"App\"}}");
+    defer testing.allocator.free(app_item.id);
+    const app_root = try f.create_("{\"kind\":\"Menu\"}");
+    defer testing.allocator.free(app_root.id);
+    const add_app = try json("{{\"rid\":{d},\"kind\":\"Menu\",\"items\":[[{d},\"MenuItem\"]]}}", .{ app_root.rid, app_item.rid });
+    defer testing.allocator.free(add_app);
+    try f.ok("plugin:menu|append", add_app);
+    const set_app = try json("{{\"rid\":{d}}}", .{app_root.rid});
+    defer testing.allocator.free(set_app);
+    try f.ok("plugin:menu|set_as_app_menu", set_app);
+
+    const win_a_item = try f.create_("{\"kind\":\"MenuItem\",\"options\":{\"text\":\"A\"}}");
+    defer testing.allocator.free(win_a_item.id);
+    const win_a_root = try f.create_("{\"kind\":\"Menu\"}");
+    defer testing.allocator.free(win_a_root.id);
+    const add_a = try json("{{\"rid\":{d},\"kind\":\"Menu\",\"items\":[[{d},\"MenuItem\"]]}}", .{ win_a_root.rid, win_a_item.rid });
+    defer testing.allocator.free(add_a);
+    try f.ok("plugin:menu|append", add_a);
+    const set_a = try json("{{\"rid\":{d},\"window\":\"win-a\"}}", .{win_a_root.rid});
+    defer testing.allocator.free(set_a);
+    try f.ok("plugin:menu|set_as_window_menu", set_a);
+
+    const win_b_item = try f.create_("{\"kind\":\"MenuItem\",\"options\":{\"text\":\"B\"}}");
+    defer testing.allocator.free(win_b_item.id);
+    const win_b_root = try f.create_("{\"kind\":\"Menu\"}");
+    defer testing.allocator.free(win_b_root.id);
+    const add_b = try json("{{\"rid\":{d},\"kind\":\"Menu\",\"items\":[[{d},\"MenuItem\"]]}}", .{ win_b_root.rid, win_b_item.rid });
+    defer testing.allocator.free(add_b);
+    try f.ok("plugin:menu|append", add_b);
+    const set_b = try json("{{\"rid\":{d},\"window\":\"win-b\"}}", .{win_b_root.rid});
+    defer testing.allocator.free(set_b);
+    try f.ok("plugin:menu|set_as_window_menu", set_b);
+
+    const detached = try f.create_("{\"kind\":\"MenuItem\",\"options\":{\"text\":\"Detached\"}}");
+    defer testing.allocator.free(detached.id);
+
+    // Detached mutation triggers zero backend applies.
+    const before_detached = f.mock.apply_count;
+    const set_detached = try json("{{\"rid\":{d},\"kind\":\"MenuItem\",\"text\":\"StillDetached\"}}", .{detached.rid});
+    defer testing.allocator.free(set_detached);
+    try f.ok("plugin:menu|set_text", set_detached);
+    try testing.expectEqual(before_detached, f.mock.apply_count);
+    try testing.expectEqual(detached.rid, obs.last_rid);
+
+    // Mutating win-b applies exactly once (win-b only; not app_menu or win-a).
+    const before_b = f.mock.apply_count;
+    const obs_before_b = obs.count;
+    const set_b_text = try json("{{\"rid\":{d},\"kind\":\"MenuItem\",\"text\":\"B2\"}}", .{win_b_item.rid});
+    defer testing.allocator.free(set_b_text);
+    try f.ok("plugin:menu|set_text", set_b_text);
+    try testing.expectEqual(before_b + 1, f.mock.apply_count);
+    try testing.expectEqualStrings("B2", f.mock.window_menus.get("win-b").?[0].text);
+    try testing.expectEqualStrings("A", f.mock.window_menus.get("win-a").?[0].text);
+    try testing.expectEqualStrings("App", f.mock.app_menu.?[0].text);
+    try testing.expectEqual(obs_before_b + 1, obs.count);
+    try testing.expectEqual(win_b_root.rid, obs.last_rid);
+}
+
+test "set_as_app_menu and set_as_window_menu preserve previous menu when backend apply fails" {
+    const FailingBackend = struct {
+        fail_app: bool = false,
+        fail_window: bool = false,
+
+        const vtable = menu.Backend.VTable{
+            .apply_app_menu = applyApp,
+            .apply_window_menu = applyWindow,
+            .popup = popup,
+            .set_activator = setActivator,
+        };
+
+        fn backend(self: *@This()) menu.Backend {
+            return .{ .ctx = self, .vtable = &vtable };
+        }
+        fn applyApp(ctx: ?*anyopaque, _: menu.Snapshot) menu.MenuError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.fail_app) return error.Failed;
+        }
+        fn applyWindow(ctx: ?*anyopaque, _: ?[]const u8, _: menu.Snapshot) menu.MenuError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.fail_window) return error.Failed;
+        }
+        fn popup(_: ?*anyopaque, _: ?[]const u8, _: menu.Snapshot, _: ?menu.Position) menu.MenuError!void {}
+        fn setActivator(_: ?*anyopaque, _: menu.Activator) void {}
+    };
+
+    var f = try Fixture.create();
+    defer f.destroy();
+    var failing = FailingBackend{};
+    f.state.backend = failing.backend();
+
+    const app_a = try f.create_("{\"kind\":\"Menu\",\"options\":{\"id\":\"app-a\"}}");
+    defer testing.allocator.free(app_a.id);
+    const app_b = try f.create_("{\"kind\":\"Menu\",\"options\":{\"id\":\"app-b\"}}");
+    defer testing.allocator.free(app_b.id);
+    const win_a = try f.create_("{\"kind\":\"Menu\",\"options\":{\"id\":\"win-a\"}}");
+    defer testing.allocator.free(win_a.id);
+    const win_b = try f.create_("{\"kind\":\"Menu\",\"options\":{\"id\":\"win-b\"}}");
+    defer testing.allocator.free(win_b.id);
+
+    var ctx = rpc.Ctx.init(testing.io, f.arena.allocator());
+    try testing.expect((try Commands.set_as_app_menu(&ctx, &f.state, .{ .rid = app_a.rid })) == null);
+    try testing.expect((try Commands.set_as_window_menu(&ctx, &f.state, .{ .rid = win_a.rid, .window = "main" })) == null);
+    try testing.expectEqual(app_a.rid, f.state.app_menu.?.rid);
+    try testing.expectEqual(win_a.rid, f.state.window_menus.get("main").?.rid);
+
+    failing.fail_app = true;
+    failing.fail_window = true;
+    try testing.expectError(error.Failed, Commands.set_as_app_menu(&ctx, &f.state, .{ .rid = app_b.rid }));
+    try testing.expectEqual(app_a.rid, f.state.app_menu.?.rid);
+    try testing.expectEqualStrings("app-a", f.state.app_menu.?.id);
+
+    try testing.expectError(error.Failed, Commands.set_as_window_menu(&ctx, &f.state, .{ .rid = win_b.rid, .window = "main" }));
+    try testing.expectEqual(win_a.rid, f.state.window_menus.get("main").?.rid);
+    try testing.expectEqualStrings("win-a", f.state.window_menus.get("main").?.id);
+
+    try testing.expectError(error.Failed, Commands.set_as_window_menu(&ctx, &f.state, .{ .rid = win_b.rid, .window = "other" }));
+    try testing.expect(f.state.window_menus.get("other") == null);
+}
+
+test "set_as_app_menu and set_as_window_menu copy replaced menu id into scratch before close" {
+    var f = try Fixture.create();
+    defer f.destroy();
+
+    const app_a = try f.create_("{\"kind\":\"Menu\",\"options\":{\"id\":\"prev-app-menu\"}}");
+    defer testing.allocator.free(app_a.id);
+    const app_b = try f.create_("{\"kind\":\"Menu\",\"options\":{\"id\":\"next-app-menu\"}}");
+    defer testing.allocator.free(app_b.id);
+    const win_a = try f.create_("{\"kind\":\"Menu\",\"options\":{\"id\":\"prev-win-menu\"}}");
+    defer testing.allocator.free(win_a.id);
+    const win_b = try f.create_("{\"kind\":\"Menu\",\"options\":{\"id\":\"next-win-menu\"}}");
+    defer testing.allocator.free(win_b.id);
+
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    var ctx = rpc.Ctx.init(testing.io, scratch.allocator());
+
+    try testing.expect((try Commands.set_as_app_menu(&ctx, &f.state, .{ .rid = app_a.rid })) == null);
+    try testing.expect((try Commands.set_as_window_menu(&ctx, &f.state, .{ .rid = win_a.rid, .window = "main" })) == null);
+
+    const prev_app = (try Commands.set_as_app_menu(&ctx, &f.state, .{ .rid = app_b.rid })).?;
+    try f.resources.closeRid(prev_app[0]);
+    try testing.expectEqual(app_a.rid, prev_app[0]);
+    try testing.expectEqualStrings("prev-app-menu", prev_app[1]);
+
+    const prev_win = (try Commands.set_as_window_menu(&ctx, &f.state, .{ .rid = win_b.rid, .window = "main" })).?;
+    try f.resources.closeRid(prev_win[0]);
+    try testing.expectEqual(win_a.rid, prev_win[0]);
+    try testing.expectEqualStrings("prev-win-menu", prev_win[1]);
+}
+
+test "mid-apply resource close rejects commit, frees cleanly, and restores previous menu" {
+    const ClosingBackend = struct {
+        resources: *ResourceTable,
+        close_rid: u53 = 0,
+        last_app_id: [32]u8 = undefined,
+        last_app_len: usize = 0,
+        last_win_id: [32]u8 = undefined,
+        last_win_len: usize = 0,
+
+        const vtable = menu.Backend.VTable{
+            .apply_app_menu = applyApp,
+            .apply_window_menu = applyWindow,
+            .popup = popup,
+            .set_activator = setActivator,
+        };
+        fn record(buf: *[32]u8, len: *usize, snap: menu.Snapshot) void {
+            const id = if (snap.entries.len > 0) snap.entries[0].id else "";
+            @memcpy(buf[0..id.len], id);
+            len.* = id.len;
+        }
+        fn applyApp(ctx: ?*anyopaque, snap: menu.Snapshot) menu.MenuError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            record(&self.last_app_id, &self.last_app_len, snap);
+            if (self.close_rid != 0) {
+                const rid = self.close_rid;
+                self.close_rid = 0;
+                self.resources.closeRid(rid) catch {};
+            }
+        }
+        fn applyWindow(ctx: ?*anyopaque, _: ?[]const u8, snap: menu.Snapshot) menu.MenuError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            record(&self.last_win_id, &self.last_win_len, snap);
+            if (self.close_rid != 0) {
+                const rid = self.close_rid;
+                self.close_rid = 0;
+                self.resources.closeRid(rid) catch {};
+            }
+        }
+        fn popup(_: ?*anyopaque, _: ?[]const u8, _: menu.Snapshot, _: ?menu.Position) menu.MenuError!void {}
+        fn setActivator(_: ?*anyopaque, _: menu.Activator) void {}
+    };
+
+    var f = try Fixture.create();
+    defer f.destroy();
+    var cb = ClosingBackend{ .resources = &f.resources };
+    f.state.backend = .{ .ctx = &cb, .vtable = &ClosingBackend.vtable };
+
+    const app_a = try f.create_("{\"kind\":\"Menu\",\"options\":{\"items\":[{\"text\":\"A\",\"id\":\"a\"}]}}");
+    defer testing.allocator.free(app_a.id);
+    const app_b = try f.create_("{\"kind\":\"Menu\",\"options\":{\"items\":[{\"text\":\"B\",\"id\":\"b\"}]}}");
+    defer testing.allocator.free(app_b.id);
+    const app_c = try f.create_("{\"kind\":\"Menu\",\"options\":{\"items\":[{\"text\":\"C\",\"id\":\"c\"}]}}");
+    defer testing.allocator.free(app_c.id);
+    const win_a = try f.create_("{\"kind\":\"Menu\",\"options\":{\"items\":[{\"text\":\"WA\",\"id\":\"wa\"}]}}");
+    defer testing.allocator.free(win_a.id);
+    const win_b = try f.create_("{\"kind\":\"Menu\",\"options\":{\"items\":[{\"text\":\"WB\",\"id\":\"wb\"}]}}");
+    defer testing.allocator.free(win_b.id);
+
+    var ctx = rpc.Ctx.init(testing.io, f.arena.allocator());
+    cb.close_rid = app_c.rid;
+    try testing.expectError(error.BadResourceId, Commands.set_as_app_menu(&ctx, &f.state, .{ .rid = app_c.rid }));
+    try testing.expect(f.state.app_menu == null);
+    try testing.expectEqualStrings("", cb.last_app_id[0..cb.last_app_len]);
+
+    try testing.expect((try Commands.set_as_app_menu(&ctx, &f.state, .{ .rid = app_a.rid })) == null);
+    cb.close_rid = app_b.rid;
+    try testing.expectError(error.BadResourceId, Commands.set_as_app_menu(&ctx, &f.state, .{ .rid = app_b.rid }));
+    try testing.expectEqual(app_a.rid, f.state.app_menu.?.rid);
+    try testing.expectEqualStrings("a", cb.last_app_id[0..cb.last_app_len]);
+
+    try testing.expect((try Commands.set_as_window_menu(&ctx, &f.state, .{ .rid = win_a.rid, .window = "main" })) == null);
+    cb.close_rid = win_b.rid;
+    try testing.expectError(error.BadResourceId, Commands.set_as_window_menu(&ctx, &f.state, .{ .rid = win_b.rid, .window = "main" }));
+    try testing.expectEqual(win_a.rid, f.state.window_menus.get("main").?.rid);
+    try testing.expectEqualStrings("wa", cb.last_win_id[0..cb.last_win_len]);
+}
+
+test "concurrent set_as_app_menu and set_as_window_menu keep backend and state consistent" {
+    const YieldBackend = struct {
+        mu: std.Io.Mutex = .init,
+        app_id: [32]u8 = undefined,
+        app_len: usize = 0,
+        win_id: [32]u8 = undefined,
+        win_len: usize = 0,
+
+        const vtable = menu.Backend.VTable{
+            .apply_app_menu = applyApp,
+            .apply_window_menu = applyWindow,
+            .popup = popup,
+            .set_activator = setActivator,
+        };
+        fn record(self: *@This(), buf: *[32]u8, len: *usize, snap: menu.Snapshot) void {
+            std.Thread.yield() catch {};
+            const id = if (snap.entries.len > 0) snap.entries[0].id else "";
+            self.mu.lockUncancelable(testing.io);
+            @memcpy(buf[0..id.len], id);
+            len.* = id.len;
+            self.mu.unlock(testing.io);
+        }
+        fn applyApp(ctx: ?*anyopaque, snap: menu.Snapshot) menu.MenuError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.record(&self.app_id, &self.app_len, snap);
+        }
+        fn applyWindow(ctx: ?*anyopaque, _: ?[]const u8, snap: menu.Snapshot) menu.MenuError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.record(&self.win_id, &self.win_len, snap);
+        }
+        fn popup(_: ?*anyopaque, _: ?[]const u8, _: menu.Snapshot, _: ?menu.Position) menu.MenuError!void {}
+        fn setActivator(_: ?*anyopaque, _: menu.Activator) void {}
+    };
+
+    var f = try Fixture.create();
+    defer f.destroy();
+    var yb = YieldBackend{};
+    f.state.backend = .{ .ctx = &yb, .vtable = &YieldBackend.vtable };
+
+    const m1 = try f.create_("{\"kind\":\"Menu\",\"options\":{\"items\":[{\"text\":\"1\",\"id\":\"m1\"}]}}");
+    defer testing.allocator.free(m1.id);
+    const m2 = try f.create_("{\"kind\":\"Menu\",\"options\":{\"items\":[{\"text\":\"2\",\"id\":\"m2\"}]}}");
+    defer testing.allocator.free(m2.id);
+
+    const Worker = struct {
+        fn run(state: *MenuState, rid: u53) void {
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena.deinit();
+            for (0..40) |_| {
+                _ = arena.reset(.retain_capacity);
+                var ctx = rpc.Ctx.init(testing.io, arena.allocator());
+                _ = Commands.set_as_app_menu(&ctx, state, .{ .rid = rid }) catch unreachable;
+                _ = Commands.set_as_window_menu(&ctx, state, .{ .rid = rid, .window = "main" }) catch unreachable;
+            }
+        }
+    };
+
+    const t1 = try std.Thread.spawn(.{}, Worker.run, .{ &f.state, m1.rid });
+    const t2 = try std.Thread.spawn(.{}, Worker.run, .{ &f.state, m2.rid });
+    t1.join();
+    t2.join();
+
+    const app_child_id = f.state.app_menu.?.children.items[0].id;
+    const win_child_id = f.state.window_menus.get("main").?.children.items[0].id;
+    try testing.expectEqualStrings(app_child_id, yb.app_id[0..yb.app_len]);
+    try testing.expectEqualStrings(win_child_id, yb.win_id[0..yb.win_len]);
+}
+
+test "MenuState and ResourceTable tear down safely in either order with unclosed nested nodes" {
+    inline for ([_]bool{ false, true }) |state_first| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var resources = ResourceTable.init(testing.allocator, testing.io);
+        var state = MenuState.init(testing.allocator, testing.io, &resources);
+        var ctx = rpc.Ctx.init(testing.io, arena.allocator());
+
+        const root = try Commands.new(&ctx, &state, .{ .kind = .Menu, .options = .{ .id = "r" } });
+        const child = try Commands.new(&ctx, &state, .{ .kind = .MenuItem, .options = .{ .id = "c", .text = "hi" } });
+        const spec = [_]menu.Spec{.{ .resource = .{ .rid = child[0], .kind = .MenuItem } }};
+        try Commands.append(&ctx, &state, .{ .rid = root[0], .kind = .Menu, .items = &spec });
+
+        if (state_first) {
+            state.deinit();
+            resources.deinit();
+        } else {
+            resources.deinit();
+            state.deinit();
+        }
+    }
+}

@@ -131,6 +131,41 @@ pub fn utf8ToUtf16ZAlloc(allocator: Allocator, s: []const u8) ![:0]u16 {
     return std.unicode.utf8ToUtf16LeAllocZ(allocator, s);
 }
 
+/// Copies UTF-8 `text` into a fixed NUL-terminated UTF-16 buffer without splitting multi-byte
+/// codepoints or surrogate pairs. Returns the number of `u16` code units written (excluding NUL).
+pub fn copyUtf8ToUtf16ZFixed(dest: []u16, text: []const u8) usize {
+    if (dest.len == 0) return 0;
+    var out: usize = 0;
+    var i: usize = 0;
+    while (i < text.len and out + 1 < dest.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch {
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > text.len) break;
+        const cp = std.unicode.utf8Decode(text[i .. i + seq_len]) catch {
+            i += 1;
+            continue;
+        };
+        if (cp <= 0xFFFF) {
+            dest[out] = @intCast(cp);
+            out += 1;
+        } else if (cp <= 0x10FFFF) {
+            if (out + 2 >= dest.len) break;
+            const adjusted = cp - 0x10000;
+            dest[out] = @intCast(0xD800 + (adjusted >> 10));
+            dest[out + 1] = @intCast(0xDC00 + (adjusted & 0x3FF));
+            out += 2;
+        } else {
+            i += seq_len;
+            continue;
+        }
+        i += seq_len;
+    }
+    dest[out] = 0;
+    return out;
+}
+
 /// `MessageBoxW` button sets.
 pub const MessageBoxButtons = struct {
     pub const ok: u32 = 0x00000000;
@@ -225,4 +260,63 @@ test "UTF-16 conversion round-trips ASCII, Japanese and surrogate pairs" {
         defer alloc.free(back);
         try testing.expectEqualStrings(input, back);
     }
+}
+
+test "copyUtf8ToUtf16ZFixed fits 127 CJK chars into [128]u16 and truncates cleanly" {
+    var dest: [128]u16 = @splat(0xBEEF);
+    var cjk_128: [128 * 3]u8 = undefined;
+    for (0..128) |idx| {
+        @memcpy(cjk_128[idx * 3 .. idx * 3 + 3], "あ");
+    }
+    const cjk_127 = cjk_128[0 .. 127 * 3];
+    try testing.expectEqual(@as(usize, 381), cjk_127.len);
+    const n127 = copyUtf8ToUtf16ZFixed(&dest, cjk_127);
+    try testing.expectEqual(@as(usize, 127), n127);
+    try testing.expectEqual(@as(u16, 0), dest[127]);
+    const back = try utf16ZToUtf8(testing.allocator, @ptrCast(&dest));
+    defer testing.allocator.free(back);
+    try testing.expectEqualStrings(cjk_127, back);
+
+    const n128 = copyUtf8ToUtf16ZFixed(&dest, &cjk_128);
+    try testing.expectEqual(@as(usize, 127), n128);
+    try testing.expectEqual(@as(u16, 0), dest[127]);
+}
+
+test "copyUtf8ToUtf16ZFixed never splits a surrogate pair at the buffer boundary" {
+    var dest: [128]u16 = @splat(0xBEEF);
+    var boundary: [126 + 4]u8 = @splat('a');
+    @memcpy(boundary[126..], "🎉");
+    const n = copyUtf8ToUtf16ZFixed(&dest, &boundary);
+    try testing.expectEqual(@as(usize, 126), n);
+    try testing.expectEqual(@as(u16, 0), dest[126]);
+
+    var fits: [125 + 4]u8 = @splat('a');
+    @memcpy(fits[125..], "🎉");
+    const nf = copyUtf8ToUtf16ZFixed(&dest, &fits);
+    try testing.expectEqual(@as(usize, 127), nf);
+    try testing.expectEqual(@as(u16, 0), dest[127]);
+    const back = try utf16ZToUtf8(testing.allocator, @ptrCast(&dest));
+    defer testing.allocator.free(back);
+    try testing.expectEqualStrings(&fits, back);
+}
+
+test "copyUtf8ToUtf16ZFixed handles empty buffers, empty text, and invalid UTF-8" {
+    var empty: [0]u16 = .{};
+    try testing.expectEqual(@as(usize, 0), copyUtf8ToUtf16ZFixed(&empty, "abc"));
+
+    var tiny: [1]u16 = .{0xFFFF};
+    try testing.expectEqual(@as(usize, 0), copyUtf8ToUtf16ZFixed(&tiny, "abc"));
+    try testing.expectEqual(@as(u16, 0), tiny[0]);
+
+    var dest: [16]u16 = @splat(0xFFFF);
+    try testing.expectEqual(@as(usize, 0), copyUtf8ToUtf16ZFixed(&dest, ""));
+    try testing.expectEqual(@as(u16, 0), dest[0]);
+
+    // Invalid lead/continuation bytes are skipped; valid ASCII after corruption is kept.
+    const corrupted = "a\xff\x80b\xe3\x81";
+    const n = copyUtf8ToUtf16ZFixed(&dest, corrupted);
+    try testing.expectEqual(@as(usize, 2), n);
+    try testing.expectEqual(@as(u16, 'a'), dest[0]);
+    try testing.expectEqual(@as(u16, 'b'), dest[1]);
+    try testing.expectEqual(@as(u16, 0), dest[2]);
 }

@@ -49,29 +49,39 @@ extern int zts_menu_init(void);
 
 @implementation ZtsTrayTarget
 - (void)ztsTrayClicked:(id)sender {
-  if (self.callback == NULL) return;
+  @autoreleasepool {
+    if (self.callback == NULL) return;
 
-  NSEvent *event = [NSApp currentEvent];
-  int button = 0;
-  int type = 0;
-  if (event != nil) {
-    if (event.type == NSEventTypeRightMouseUp || event.type == NSEventTypeRightMouseDown) {
-      button = 1;
-    } else if (event.type == NSEventTypeOtherMouseUp) {
-      button = 2;
+    NSEvent *event = [NSApp currentEvent];
+    int button = 0;
+    int type = 0;
+    if (event != nil) {
+      NSEventType ev_type = event.type;
+      BOOL is_mouse = NO;
+      if (ev_type == NSEventTypeLeftMouseDown || ev_type == NSEventTypeLeftMouseUp) {
+        button = 0;
+        is_mouse = YES;
+      } else if (ev_type == NSEventTypeRightMouseDown || ev_type == NSEventTypeRightMouseUp) {
+        button = 1;
+        is_mouse = YES;
+      } else if (ev_type == NSEventTypeOtherMouseDown || ev_type == NSEventTypeOtherMouseUp) {
+        button = 2;
+        is_mouse = YES;
+      }
+      if (is_mouse && event.clickCount >= 2) type = 1;
     }
-    if (event.clickCount >= 2) type = 1;
-  }
 
-  self.callback(self.context, type, button);
+    // Hold a strong ref before the callback: a re-entrant `remove()` can drop the handle.
+    ZtsTrayHandle *handle = self.handle;
+    self.callback(self.context, type, button);
 
-  // The menu belongs to the item, so show it from here while the event is still current.
-  ZtsTrayHandle *handle = self.handle;
-  if (handle == nil || handle.menu == nil) return;
-  if (button == 1 || (button == 0 && handle.menuOnLeftClick)) {
-    [handle.item popUpStatusItemMenu:handle.menu];
+    // The menu belongs to the item, so show it from here while the event is still current.
+    if (handle == nil || handle.item == nil || handle.menu == nil) return;
+    if (button == 1 || (button == 0 && handle.menuOnLeftClick)) {
+      [handle.item popUpStatusItemMenu:handle.menu];
+    }
+    (void)sender;
   }
-  (void)sender;
 }
 @end
 
@@ -162,80 +172,108 @@ void *zts_tray_new(ZtsTrayEventFn callback, void *ctx, int menu_on_left_click) {
 
 void zts_tray_free(void *raw) {
   if (raw == NULL) return;
-  ZtsTrayHandle *handle = (__bridge_transfer ZtsTrayHandle *)raw;
-  handle.item.button.target = nil;
-  handle.item.button.action = nil;
-  [[NSStatusBar systemStatusBar] removeStatusItem:handle.item];
-  handle.item = nil;
-  handle.menu = nil;
-  handle.target = nil;
+  @autoreleasepool {
+    ZtsTrayHandle *handle = (__bridge_transfer ZtsTrayHandle *)raw;
+    handle.item.button.target = nil;
+    handle.item.button.action = nil;
+    [[NSStatusBar systemStatusBar] removeStatusItem:handle.item];
+    handle.item = nil;
+    handle.menu = nil;
+    handle.target = nil;
+  }
 }
 
 // ---------------------------------------------------------------- properties
 
 void zts_tray_set_menu_on_left_click(void *raw, int enabled) {
   if (raw == NULL) return;
-  ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
-  handle.menuOnLeftClick = enabled != 0;
+  @autoreleasepool {
+    ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
+    handle.menuOnLeftClick = enabled != 0;
+  }
 }
 
 void zts_tray_set_menu(void *raw, void *ns_menu) {
   if (raw == NULL) return;
-  ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
-  handle.menu = (__bridge NSMenu *)ns_menu;
+  @autoreleasepool {
+    ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
+    handle.menu = (__bridge NSMenu *)ns_menu;
+  }
 }
 
 void zts_tray_set_tooltip(void *raw, const char *tooltip) {
   if (raw == NULL) return;
-  ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
-  handle.item.button.toolTip = (tooltip == NULL || *tooltip == '\0') ? nil : zts_string(tooltip);
+  @autoreleasepool {
+    ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
+    handle.item.button.toolTip = (tooltip == NULL || *tooltip == '\0') ? nil : zts_string(tooltip);
+  }
 }
 
 /// AppKit draws `button.title` next to the icon — the closest thing to Tauri's `title`.
 void zts_tray_set_title(void *raw, const char *title) {
   if (raw == NULL) return;
-  ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
-  handle.item.button.title = zts_string(title);
+  @autoreleasepool {
+    ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
+    handle.item.button.title = zts_string(title);
+  }
 }
 
 void zts_tray_set_visible(void *raw, int visible) {
   if (raw == NULL) return;
-  ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
-  handle.item.visible = visible != 0;
+  @autoreleasepool {
+    ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
+    handle.item.visible = visible != 0;
+  }
 }
 
 void zts_tray_set_image_path(void *raw, const char *path, int as_template) {
   if (raw == NULL) return;
-  ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
-  if (path == NULL || *path == '\0') {
-    zts_tray_apply_image(handle, nil, 0);
-    return;
+  @autoreleasepool {
+    ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
+    if (path == NULL || *path == '\0') {
+      zts_tray_apply_image(handle, nil, 0);
+      return;
+    }
+    NSString *file = zts_string(path);
+    NSImage *image = [[NSImage alloc] initWithContentsOfFile:file];
+    zts_tray_apply_image(handle, image, as_template);
   }
-  NSString *file = zts_string(path);
-  NSImage *image = [[NSImage alloc] initWithContentsOfFile:file];
-  zts_tray_apply_image(handle, image, as_template);
 }
 
 /// Raw image bytes as `@tauri-apps/api/image` hands them over (PNG or ICO).
 void zts_tray_set_image_bytes(void *raw, const void *data, size_t len, int as_template) {
   if (raw == NULL) return;
-  ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
-  if (data == NULL || len == 0) {
-    zts_tray_apply_image(handle, nil, 0);
-    return;
+  @autoreleasepool {
+    ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
+    if (data == NULL || len == 0) {
+      zts_tray_apply_image(handle, nil, 0);
+      return;
+    }
+    NSData *bytes = [NSData dataWithBytes:data length:len];
+    NSImage *image = [[NSImage alloc] initWithData:bytes];
+    zts_tray_apply_image(handle, image, as_template);
   }
-  NSData *bytes = [NSData dataWithBytes:data length:len];
-  NSImage *image = [[NSImage alloc] initWithData:bytes];
-  zts_tray_apply_image(handle, image, as_template);
 }
 
 /// `menu.NativeIcon` ordinal → SF Symbol.
 void zts_tray_set_native_image(void *raw, int native_icon, int as_template) {
   if (raw == NULL) return;
-  ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
-  NSString *symbol = zts_symbol_for_native(native_icon);
-  zts_tray_apply_image(handle, zts_symbol_image(symbol, as_template), as_template);
-  handle.symbolName = symbol;
+  @autoreleasepool {
+    ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
+    NSString *symbol = zts_symbol_for_native(native_icon);
+    zts_tray_apply_image(handle, zts_symbol_image(symbol, as_template), as_template);
+    handle.symbolName = symbol;
+  }
+}
+
+/// Updates `NSImage.template` on the current status-item image without replacing it.
+void zts_tray_set_template(void *raw, int as_template) {
+  if (raw == NULL) return;
+  @autoreleasepool {
+    ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
+    NSImage *image = handle.item.button.image;
+    if (image != nil) image.template = as_template ? YES : NO;
+  }
 }
 
 // ---------------------------------------------------------------- introspection
@@ -253,73 +291,93 @@ static char *zts_strdup(NSString *s) {
 
 int zts_tray_is_visible(void *raw) {
   if (raw == NULL) return -1;
-  ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
-  return handle.item.visible ? 1 : 0;
+  @autoreleasepool {
+    ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
+    return handle.item.visible ? 1 : 0;
+  }
 }
 
 char *zts_tray_tooltip(void *raw) {
   if (raw == NULL) return NULL;
-  ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
-  return zts_strdup(handle.item.button.toolTip);
+  @autoreleasepool {
+    ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
+    return zts_strdup(handle.item.button.toolTip);
+  }
 }
 
 char *zts_tray_title(void *raw) {
   if (raw == NULL) return NULL;
-  ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
-  return zts_strdup(handle.item.button.title);
+  @autoreleasepool {
+    ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
+    return zts_strdup(handle.item.button.title);
+  }
 }
 
 char *zts_tray_symbol(void *raw) {
   if (raw == NULL) return NULL;
-  ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
-  return zts_strdup(handle.symbolName);
+  @autoreleasepool {
+    ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
+    return zts_strdup(handle.symbolName);
+  }
 }
 
 int zts_tray_has_image(void *raw) {
   if (raw == NULL) return -1;
-  ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
-  NSImage *image = handle.item.button.image;
-  return image != nil ? 1 : 0;
+  @autoreleasepool {
+    ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
+    NSImage *image = handle.item.button.image;
+    return image != nil ? 1 : 0;
+  }
 }
 
 int zts_tray_is_template(void *raw) {
   if (raw == NULL) return -1;
-  ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
-  NSImage *image = handle.item.button.image;
-  if (image == nil) return -1;
-  return image.isTemplate ? 1 : 0;
+  @autoreleasepool {
+    ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
+    NSImage *image = handle.item.button.image;
+    if (image == nil) return -1;
+    return image.isTemplate ? 1 : 0;
+  }
 }
 
 int zts_tray_image_size(void *raw, double *width, double *height) {
   if (raw == NULL) return 0;
-  ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
-  NSImage *image = handle.item.button.image;
-  if (image == nil) return 0;
-  NSSize size = image.size;
-  if (width != NULL) *width = size.width;
-  if (height != NULL) *height = size.height;
-  return 1;
+  @autoreleasepool {
+    ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
+    NSImage *image = handle.item.button.image;
+    if (image == nil) return 0;
+    NSSize size = image.size;
+    if (width != NULL) *width = size.width;
+    if (height != NULL) *height = size.height;
+    return 1;
+  }
 }
 
 int zts_tray_menu_item_count(void *raw) {
   if (raw == NULL) return -1;
-  ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
-  if (handle.menu == nil) return -1;
-  return (int)[handle.menu numberOfItems];
+  @autoreleasepool {
+    ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
+    if (handle.menu == nil) return -1;
+    return (int)[handle.menu numberOfItems];
+  }
 }
 
 int zts_tray_has_action(void *raw) {
   if (raw == NULL) return -1;
-  ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
-  return (handle.item.button.action != NULL && handle.item.button.target != nil) ? 1 : 0;
+  @autoreleasepool {
+    ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
+    return (handle.item.button.action != NULL && handle.item.button.target != nil) ? 1 : 0;
+  }
 }
 
 /// Drives the real `target`/`action` pair (tests, and hosts that want a synthetic click).
 /// Returns 1 when AppKit dispatched the action.
 int zts_tray_click(void *raw) {
   if (raw == NULL) return 0;
-  ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
-  NSButton *button = handle.item.button;
-  if (button == nil || button.action == NULL) return 0;
-  return [NSApp sendAction:button.action to:button.target from:button] ? 1 : 0;
+  @autoreleasepool {
+    ZtsTrayHandle *handle = (__bridge ZtsTrayHandle *)raw;
+    NSButton *button = handle.item.button;
+    if (button == nil || button.action == NULL) return 0;
+    return [NSApp sendAction:button.action to:button.target from:button] ? 1 : 0;
+  }
 }
